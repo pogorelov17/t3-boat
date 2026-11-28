@@ -73,7 +73,7 @@ docker exec t3-boat-native boat ssh $VM 'ls -l /data/.t3/userdata/secrets/files'
 
 Pass: each relay log shows one `reverse forward started` (no restarts while healthy) and one `delivered secret
 file` line naming a different file; the lead's `defaultModelSelection` and its `codex`/`claudeAgent` instances
-are unchanged (no `config.binaryPath`); the probes print `403`, `404` and `unreachable`; each VM lists only its own
+are unchanged (no `config.binaryPath`); the probes print `403`, `404`, and `000` or `unreachable` (nothing on the VM answers on T3's own port); each VM lists only its own
 delivery file, mode `-rw-------`.
 
 ## 5. Release, then reopen
@@ -81,7 +81,10 @@ delivery file, mode `-rw-------`.
 Ask the lead: "Copy both results into this chat, then release both workers." Pass when the lead ran
 `boat-worker stop` for both VMs, `boat-worker list` shows both `deleted` with a deletion operation, `boat list`
 no longer lists them, the two instances remain in settings with `"enabled": false`, and both rows still open
-their full transcripts, including the secret cards.
+their full transcripts, including the secret cards. Expected with T3 0.1.11: the released Codex child can show
+"The provider event stream closed unexpectedly: the provider process exited with code 0". T3 keeps a Codex app
+server open after its turns and reports any exit of it, including the clean one `boat-worker stop` causes; the
+transcript is not affected. A code other than 0 there is a failure.
 
 ## 6. Restart
 

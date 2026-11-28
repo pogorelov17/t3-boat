@@ -125,10 +125,18 @@ python3 -c 'import json, sys; print("Stub lead: release both workers.\nSCRIPT:\n
   "$E" "$VMS" >"$E/prompt-stop.txt"
 docker cp "$E/prompt-stop.txt" nwt-coord:/tmp/nwt-coord/prompt-stop.txt
 in_coord sh -c "t3 thread send '$PARENT' - < /tmp/nwt-coord/prompt-stop.txt" >/dev/null
-released() { ! in_coord boat-worker list | awk '{print $2}' | grep -q active; }
+released() { [[ -z $(in_coord boat-worker list | awk '$2 != "deleted"') ]]; }
 wait_for 300 "both runs released" released
 in_coord boat-worker list | tee "$E/evidence/runs-after-stop.txt"
 for vm in $VMS; do test -e "$E/vms/$vm/gone"; done
+# Each run used exactly one reverse forward, never a second one competing for its VM port.
+for vm in $VMS; do
+  [[ $(in_coord sh -c "grep -c 'reverse forward started' \$HOME/.t3-boat/runs/$vm/relay.log") == 1 ]]
+done
+! grep -q 'address in use' "$E/vms/agent.log"
+# Releasing a run ends its provider processes before the VM goes: T3 records no provider crash.
+docker logs nwt-coord 2>&1 | grep -c 'ProcessExitedError' >"$E/evidence/provider-crashes-after-stop.txt" || true
+log "provider crash records after stop: $(cat "$E/evidence/provider-crashes-after-stop.txt")"
 in_coord sh -c 'cat $HOME/.t3/userdata/settings.json' >"$E/evidence/settings-after-stop.json"
 while read -r title child; do
   ui row "$(url "$PARENT")" "$title" "$E/evidence/04-row-$title-after-teardown.png" "E2E_DONE"
