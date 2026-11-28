@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -63,7 +64,7 @@ claude auth status 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.st
 # Instructions for a worker started without a playbook role: the lead's brief decides its job.
 WORKER_NOTE = f"""You are a worker on a disposable Boat VM, started by the T3 team lead. Your brief from the lead is your task; it decides what you do, what you deliver and in what form.
 
-- Do all source inspection, edits, project commands, tests, dependency installs, builds and clones here on this VM. You start in a scratch folder; a checkout can be elsewhere under your home. If the brief names a repository, verify that a local checkout's origin matches it before using it, or clone it here.
+- Do all source inspection, edits, project commands, tests, dependency installs, builds and clones here on this VM. You start in an empty folder; a checkout can be elsewhere under your home. If the brief names a repository, verify that a local checkout's origin matches it before using it, or clone it here.
 - Publish nothing the brief does not ask for. If it leaves the form of delivery open, keep your changes on this VM and describe them in your result.
 - You may split your work further only when the brief allows it and your tools support it. Name in your result what you handed on, to whom, and what came back.
 - End with a compact result for the lead. {playbook_skills.REPORTING} Link to details instead of pasting long logs."""
@@ -473,8 +474,32 @@ def exact_model(selector, models):
     return resolved["model"]
 
 
+PROVIDER_GRACE = 15  # Seconds T3 has to close a retired run's sessions before boat-worker ends them.
+
+
+def stop_providers(vm):
+    """Let the run's provider processes end before its VM goes, so T3 records no provider crash for its threads.
+
+    T3 keeps a Codex app server open after its turns; deleting the VM under it reads as a crash. Each process that
+    is still running after the grace period gets SIGTERM, which boat-provider turns into end of input on the VM.
+    """
+    for signum, grace in ((None, PROVIDER_GRACE), (signal.SIGTERM, PROVIDER_GRACE), (signal.SIGKILL, 0)):
+        if signum is not None:
+            for pid in boat_run.providers(vm):
+                try:
+                    os.kill(pid, signum)
+                except ProcessLookupError:
+                    pass
+        deadline = time.monotonic() + grace
+        while boat_run.providers(vm) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if not boat_run.providers(vm):
+            return
+
+
 def end_run(record, remove=False):
-    """Stop everything of a run on this server: it starts nothing more, its relay stops, its instance is retired."""
+    """Stop everything of a run on this server: it starts nothing more, its instance is retired, its provider
+    processes end and its relay stops."""
     record["state"] = "ended"
     record["ended"] = boat_run.now()
     boat_run.save(record)
@@ -486,6 +511,7 @@ def end_run(record, remove=False):
             boat_run.set_instance(record, False)
     except (boat_run.RunError, ProfileError) as error:
         problems.append(str(error))
+    stop_providers(record["vm"])
     boat_relay.stop(record["vm"])
     return problems
 

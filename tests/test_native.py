@@ -319,6 +319,24 @@ class WrapperTests(NativeBase):
         self.assertEqual(out, b"codex-cli 0.172.0\n")
         self.assertEqual(status, 3, process.stderr.read())
 
+    def test_a_stopped_provider_gets_end_of_input_first_and_leaves_no_process_record(self):
+        # T3, or boat-worker stop, ends a provider with SIGTERM: the VM process first sees its input end, as when
+        # T3 closes a session, so it can exit cleanly instead of being killed.
+        self.run_record("bx_term")
+        self.addCleanup(boat_relay.stop, "bx_term")
+        path = self.boat / "vmtools" / "codex"
+        path.write_text("#!/bin/sh\necho ready\ncat >/dev/null\necho clean-exit\n")
+        path.chmod(0o755)
+        process = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, env=dict(os.environ, **{boat_run.RUN_ENV: "bx_term"}))
+        self.assertEqual(process.stdout.readline(), b"ready\n")
+        self.assertEqual(boat_run.providers("bx_term"), [process.pid])
+        process.terminate()
+        self.assertEqual(process.stdout.read(), b"clean-exit\n")
+        self.assertEqual(process.wait(timeout=30), 0)
+        process.stdin.close()
+        self.assertEqual(boat_run.providers("bx_term"), [])
+
     def test_concurrent_probes_share_one_relay_and_one_reverse_forward(self):
         self.run_record("bx_probe")
         self.fake_cli("codex")
@@ -514,6 +532,26 @@ class StartStopTests(NativeBase):
         with patch("sys.stderr"):
             boat_profile.prepare("codex+claude")
         self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], after)
+
+    def test_ending_a_run_stops_its_provider_processes_before_the_vm_goes(self):
+        self.apply("codex")
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)
+        record["state"] = "active"
+        boat_run.save(record)
+        stubborn = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 60"])
+        polite = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(stubborn.kill)
+        procs = boat_run.run_dir("bx_run") / "procs"
+        procs.mkdir()
+        for process in (stubborn, polite):
+            (procs / str(process.pid)).touch()
+        (procs / "999999999").touch()  # A provider that already exited without removing its record.
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "PROVIDER_GRACE", 1):
+            worker.end_run(record)
+        self.assertEqual(polite.wait(timeout=5), -15)
+        self.assertEqual(stubborn.wait(timeout=5), -9)
+        self.assertEqual(boat_run.providers("bx_run"), [])
+        self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
 
     def test_an_instance_boat_worker_did_not_create_is_never_replaced(self):
         self.apply("codex")

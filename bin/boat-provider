@@ -20,6 +20,9 @@ import boat_relay
 import boat_run
 
 
+GRACE = 8  # Seconds a stopped VM process has to exit after its input ends.
+
+
 def fail(message):
     sys.stderr.write(f"T3 Boat worker: {message}\n")
     sys.exit(127)
@@ -53,6 +56,8 @@ def main():
             fail(str(error))
     command = boat_run.provider_command(record, args, os.getcwd(), os.environ)
     child = subprocess.Popen(["boat", "ssh", vm, command], stdin=subprocess.PIPE)
+    boat_run.track(vm, owner)
+    writing = threading.Lock()
 
     def pump():
         source = sys.stdin.buffer
@@ -63,26 +68,42 @@ def main():
                 if found - tokens:
                     register(found - tokens)
                     tokens.update(found)
-                child.stdin.write(line)
-                child.stdin.flush()
-        except (BrokenPipeError, OSError, boat_run.RunError):
+                with writing:
+                    child.stdin.write(line)
+                    child.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError, boat_run.RunError):
             pass
         finally:
+            end_input()
+
+    def end_input():
+        with writing:
             try:
                 child.stdin.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     threading.Thread(target=pump, daemon=True).start()
 
     def stop(signum, _frame):
-        if child.poll() is None:
-            child.send_signal(signum)
+        """End the VM process the way a closed session does, by ending its input; signal it only if it stays."""
+        if child.poll() is not None:
+            return
+        threading.Thread(target=end_input, daemon=True).start()
+
+        def insist():
+            try:
+                child.wait(GRACE)
+            except subprocess.TimeoutExpired:
+                child.send_signal(signum)
+
+        threading.Thread(target=insist, daemon=True).start()
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, stop)
     status = child.wait()
     boat_relay.call(vm, {"op": "release", "owner": owner}, timeout=2)
+    boat_run.track(vm, owner, live=False)
     sys.stderr.flush()
     # T3 can leave standard input open after the provider exits (its `--version` probes do). The reader thread is
     # then still blocked on it, and a normal interpreter exit would abort on that thread's lock instead of

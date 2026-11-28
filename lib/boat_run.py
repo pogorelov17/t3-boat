@@ -105,6 +105,33 @@ def runs(base=None):
     return result
 
 
+def track(vm, pid, live=True, base=None):
+    """Record (or forget) one provider process of the run, so ending the run can wait for it."""
+    path = run_dir(vm, base) / "procs" / str(pid)
+    if live:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.touch()
+    else:
+        path.unlink(missing_ok=True)
+
+
+def providers(vm, base=None):
+    """The run's provider processes still running here; records of exited ones are removed."""
+    alive = []
+    folder = run_dir(vm, base) / "procs"
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        try:
+            os.kill(int(path.name), 0)
+            alive.append(int(path.name))
+        except ValueError:
+            continue
+        except ProcessLookupError:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            alive.append(int(path.name))
+    return alive
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
