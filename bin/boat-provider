@@ -83,7 +83,11 @@ def main():
         signal.signal(signum, stop)
     status = child.wait()
     boat_relay.call(vm, {"op": "release", "owner": owner}, timeout=2)
-    sys.exit(status if status >= 0 else 128 - status)
+    sys.stderr.flush()
+    # T3 can leave standard input open after the provider exits (its `--version` probes do). The reader thread is
+    # then still blocked on it, and a normal interpreter exit would abort on that thread's lock instead of
+    # returning the provider's status, so leave without finalizing it.
+    os._exit(status if status >= 0 else 128 - status)
 
 
 if __name__ == "__main__":

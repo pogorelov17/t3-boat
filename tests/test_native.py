@@ -300,6 +300,25 @@ class WrapperTests(NativeBase):
                 # The process has exited, so its token was released again.
                 self.assertEqual(post(record["remote_port"], token, {"jsonrpc": "2.0", "id": 1})[0], 403)
 
+    def test_the_exit_status_survives_a_provider_that_exits_while_t3_keeps_stdin_open(self):
+        # T3 runs `--version` probes with standard input left open; a reader thread still waiting on it must not
+        # turn the provider's exit into an interpreter abort (status 134).
+        self.run_record("bx_open")
+        self.addCleanup(boat_relay.stop, "bx_open")
+        path = self.boat / "vmtools" / "codex"
+        path.write_text("#!/bin/sh\necho 'codex-cli 0.172.0'\nexit 3\n")
+        path.chmod(0o755)
+        process = subprocess.Popen([ROOT / "bin/boat-provider", "--version"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=dict(os.environ, **{boat_run.RUN_ENV: "bx_open"}))
+        try:
+            out = process.stdout.read()
+            status = process.wait(timeout=60)
+        finally:
+            process.stdin.close()
+        self.assertEqual(out, b"codex-cli 0.172.0\n")
+        self.assertEqual(status, 3, process.stderr.read())
+
     def test_concurrent_probes_share_one_relay_and_one_reverse_forward(self):
         self.run_record("bx_probe")
         self.fake_cli("codex")
