@@ -410,10 +410,29 @@ esac
 MOCK
 chmod +x "$tools/boat"
 cd /data/start-here
-if PATH="$tools:$PATH" boat-worker start $ROLE; then exit 1; fi
+# A role whose assignment has several entries needs one chosen; a native run starts no VM without it.
+instance=
+if [ -n "$ROLE" ]; then
+  profile=$(jq -r .profile /data/profiles/selection.json)
+  entries=$(jq -r --arg role "$ROLE" '.playbook.assignments[$role].entries | length' "/data/profiles/$profile.applied.json")
+  if [ "$entries" -gt 1 ]; then
+    if PATH="$tools:$PATH" boat-worker start $ROLE 2>/dev/null; then exit 1; fi
+    test ! -e "$HOME/worker-script"
+    instance="--instance 1"
+  fi
+fi
+# Native (the default): the VM gets the provider's instructions, the stub folder and no T3 of its own.
+if PATH="$tools:$PATH" boat-worker start $ROLE $instance; then exit 1; fi
 test -e "$HOME/worker-deleted"
 grep -Fq -- "$TEXT" "$HOME/worker-script"
 grep -Fq 'Your result for the lead states only what you observed' "$HOME/worker-script"
+grep -Fq "git config remote.origin.url https://github.com/sample/new-app.git" "$HOME/worker-script"
+! grep -Fq 'npm install' "$HOME/worker-script"
+rm "$HOME/worker-script" "$HOME/worker-deleted"
+# Linked: the VM gets its own T3, enabled for the profile's providers.
+if PATH="$tools:$PATH" boat-worker start --linked $ROLE; then exit 1; fi
+test -e "$HOME/worker-deleted"
+grep -Fq -- "$TEXT" "$HOME/worker-script"
 grep -Fq '"enabled": true' "$HOME/worker-script"
 rm "$HOME/worker-script" "$HOME/worker-deleted"
 SH

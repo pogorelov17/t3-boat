@@ -11,7 +11,7 @@
   <a href="#quick-start">Quick start</a> · <a href="https://github.com/pogorelov17/t3-boat/releases/latest">Latest release ↗</a> · <a href="https://hub.docker.com/r/pogorelov17/t3-boat">Docker Hub ↗</a> · <a href="https://github.com/pogorelov17/agent-playbook">Agent Playbook ↗</a>
 </p>
 
-T3 Boat runs T3 Code in a Docker container on your Linux server. You discuss a task with a team lead in T3, using Codex, Claude or both. When the work touches a repository, the lead writes an explicit brief for an agent on a fresh Boat VM and reports the outcome back in your chat.
+T3 Boat runs T3 Code in a Docker container on your Linux server. You discuss a task with a team lead in T3, using Codex, Claude or both. When the work touches a repository, the lead writes an explicit brief for an agent on a fresh Boat VM and reports the outcome back in your chat. The agent is an ordinary T3 subagent of your chat: its row, questions, secret requests and transcript stay on your server, while its Codex or Claude process runs on the VM.
 
 ```mermaid
 %%{init: {"flowchart": {"curve": "basis", "rankSpacing": 30, "nodeSpacing": 26}}}%%
@@ -26,7 +26,7 @@ flowchart TB
     end
 
     subgraph VM["Disposable Boat VM"]
-        W["Generic agent<br/>does the work in the brief"]:::work
+        W["Worker's Codex or Claude process<br/>does the work in the brief"]:::work
     end
 
     R["Team lead<br/>posts the update, then deletes the VM"]:::lead
@@ -44,6 +44,18 @@ flowchart TB
     style SERVER fill:#f8fafc,stroke:#cbd5e1,color:#64748b
     style VM fill:#f8fafc,stroke:#cbd5e1,stroke-dasharray:5 5,color:#64748b
 ```
+
+## How workers run
+
+The lead starts each worker with `boat-worker start` from the project's stub on your server. It creates one Boat VM, prepares the worker's provider (Codex or Claude) and instructions there, and adds one T3 provider instance named `boat-VM_ID` on your server for that VM only. The lead then delegates with T3's own `delegate_task` to that instance. The result is a normal subagent row in your chat that you can open, answer and reread; only the provider process runs on the VM.
+
+- **Models.** An attached playbook's role assignment decides each worker's provider, model and effort (`boat-worker start ROLE`, with `--instance N` for a role with several entries); a family is resolved to the newest model T3 discovers on that VM. Without a role, a worker runs the lead model unless the lead chooses another for the brief. You never select a provider for a worker; the lead's own model and instances are never changed.
+- **Connection.** Each run has one relay on your server: a single reverse forward from the VM, shared by all of its provider processes and T3's provider checks, to a proxy that passes only T3's `/mcp` endpoint and only for the sessions T3 opened for that run. No other port of your server is reachable from the VM.
+- **Secrets.** When a worker asks for a secret as a file, T3 writes that one file on your server; the relay copies exactly that file to the same path on that worker's VM, atomically, before the worker receives the path. Nothing else is copied, and simultaneous requests never receive each other's file.
+- **Cleanup.** After copying the result into the chat, the lead runs `boat-worker stop VM_ID`. It retires the instance (kept disabled, so the row keeps its name and history), stops the relay, deletes the VM and confirms the deletion. `boat-worker list` shows every run on the server.
+- **Linked workers.** `boat-worker start --linked [ROLE]` keeps the earlier mode, in which the VM runs its own T3 linked as an environment; the lead uses it only when you ask for it.
+
+Acceptance steps for a real server and Boat account are in [docs/native-workers-acceptance.md](docs/native-workers-acceptance.md).
 
 ## Quick start
 

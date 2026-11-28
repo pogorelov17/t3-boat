@@ -152,9 +152,11 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
         "mode.", "",
         (f"You, the T3 team lead, follow the `{lead_role}` guide." if lead_role else
          "Setup assigned you none of these roles: you are the team lead and brief each role's worker yourself."), "",
-        "Start a worker for a role with `boat-worker start ROLE`: its VM receives that role's guide in its provider's "
-        "instruction file before the worker does anything. `boat-worker start` without a role starts a worker that "
-        "has only your brief. The table lists the roles and instance counts that the package's `team.json` declares.",
+        "Start a worker for a role with `boat-worker start ROLE` (add `--instance N` when the role's assignment has "
+        "several entries): its VM receives that role's guide in its provider's instruction file before the worker "
+        "does anything, and the printed `Delegation target` carries the provider, model and effort the assignment "
+        "gives that instance. `boat-worker start` without a role starts a worker that has only your brief. The "
+        "table lists the roles and instance counts that the package's `team.json` declares.",
         "", "| Role | Instances | Guide on this server |", "| --- | --- | --- |",
     ]
     for role, spec in package.roles.items():
@@ -170,9 +172,9 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
         title = f"### Model assignment: `{model_set}`" if model_set else "### Model assignment overrides"
         origin = f"Selected in setup from {data['path']}. " if model_set else ""
         lines += ["", title, "",
-                  origin + "Persistent owner overrides take precedence. Resolve each family to an exact model that "
-                  "`orchestrator_capabilities` lists before you delegate; if none fits, tell the owner before "
-                  "starting the worker.", "",
+                  origin + "Persistent owner overrides take precedence. `boat-worker start ROLE` resolves a family "
+                  "to the newest exact model that T3 discovers on the worker's VM and prints it in the delegation "
+                  "target; if none fits, it deletes the VM again and you tell the owner.", "",
                   "| Role | Instance | T3 provider | Model or family | Effort | Source |",
                   "| --- | --- | --- | --- | --- | --- |"]
         for role, assignment in assignments.items():
