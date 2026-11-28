@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from boat_profile import OPTION, PROVIDERS
+from boat_run import t3_port
 
 SNAPSHOT = Path(__file__).with_name("model_snapshot.mjs")
 MODEL_ID = {
@@ -21,7 +22,7 @@ def provider_snapshot(provider):
             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20,
         ).stdout
         result = subprocess.run(
-            ["node", str(SNAPSHOT), "3773", provider], input=token,
+            ["node", str(SNAPSHOT), str(t3_port()), provider], input=token,
             capture_output=True, check=True, timeout=90,
         )
         return json.loads(result.stdout)

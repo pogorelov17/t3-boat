@@ -1,0 +1,148 @@
+"""Doubles for native worker tests: a Boat CLI whose VMs are folders, and a T3 MCP endpoint.
+
+Everything here is simulated. A "VM" is the folder FAKE_BOAT_ROOT/VM: `boat ssh` runs the command with `sh` and
+HOME set to its `home` folder, with every occurrence of FAKE_BOAT_COORD (this server's home) in the command moved
+under its `coord` folder, so a file written "at the same absolute path on the VM" lands in the VM folder and never
+on the coordinator's copy. `boat forward --reverse` listens on the VM port as the real reverse forward does.
+"""
+import hashlib
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+FAKE_BOAT = r'''#!/usr/bin/env python3
+import json, os, socket, sys, threading, time
+from pathlib import Path
+root, coord = Path(os.environ["FAKE_BOAT_ROOT"]), os.environ["FAKE_BOAT_COORD"]
+args = sys.argv[1:]
+with open(root / "calls", "a") as log:
+    log.write(json.dumps(args[:3]) + "\n")
+if args[0] == "ssh":
+    vm, command = args[1], args[2]
+    if (root / vm / "gone").exists():
+        sys.exit(255)
+    time.sleep(float(os.environ.get("FAKE_BOAT_SSH_DELAY", "0")))
+    home = root / vm / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, HOME=str(home), PATH=str(root / "vmtools") + ":" + os.environ["PATH"])
+    os.execve("/bin/sh", ["sh", "-c", command.replace(coord, str(root / vm / "coord") + coord)], env)
+if args[0] == "forward":
+    vm = args[1]
+    remote = int(args[args.index("--remote") + 1]); local = int(args[args.index("--local") + 1])
+    with open(root / "forwards", "a") as log:
+        log.write(f"{vm} {remote} {local}\n")
+    server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", remote)); server.listen(64)
+    def pipe(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (a, b):
+                try: s.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+    while True:
+        client, _ = server.accept()
+        upstream = socket.create_connection(("127.0.0.1", local))
+        threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+        threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+if args[0] == "delete":
+    (root / args[2]).mkdir(parents=True, exist_ok=True); (root / args[2] / "gone").touch()
+    print(json.dumps({"operation": {"id": "bdop_1", "targetId": args[2], "kind": "sandbox", "status": "completed"}}))
+    sys.exit(0)
+sys.exit(3)
+'''
+
+
+def install_boat(tools, root):
+    tools.mkdir(parents=True, exist_ok=True)
+    (root / "vmtools").mkdir(parents=True, exist_ok=True)
+    (tools / "boat").write_text(FAKE_BOAT)
+    (tools / "boat").chmod(0o755)
+
+
+def vm_path(root, vm, path):
+    """Where a coordinator absolute path lands on a fake VM."""
+    return Path(root) / vm / "coord" / Path(path).relative_to("/")
+
+
+class FakeT3:
+    """T3's `/mcp` endpoint, for the tokens it issued. `request_secret` writes one delivery file per thread and
+    request, named like T3's (32 hex digits), after `delay` seconds, then returns its path."""
+
+    def __init__(self, secrets, delay=0.3, sse=False, answer=None):
+        self.secrets = Path(secrets)
+        self.delay = delay
+        self.sse = sse
+        self.answer = answer
+        self.tokens = {}
+        self.requests = []
+        self.lock = threading.Lock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                token = self.headers.get("Authorization", "")[7:]
+                with fake.lock:
+                    fake.requests.append((self.path, token, self.headers.get("Host")))
+                thread = fake.tokens.get(token)
+                if thread is None:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                message = json.loads(body)
+                params = message.get("params", {})
+                if params.get("name") == "request_secret":
+                    time.sleep(fake.delay)
+                    result = fake.secret(thread, params.get("arguments", {}))
+                else:
+                    result = {"content": [{"type": "text", "text": "pong"}]}
+                reply = {"jsonrpc": "2.0", "id": message.get("id"), "result": result}
+                if fake.sse:
+                    data = b"event: message\ndata: " + json.dumps(reply).encode() + b"\n\n"
+                    kind = "text/event-stream"
+                else:
+                    data, kind = json.dumps(reply).encode(), "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Mcp-Session-Id", "session-" + thread)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+
+    def issue(self, thread):
+        token = hashlib.sha256(("token-" + thread).encode()).hexdigest()
+        self.tokens[token] = thread
+        return token
+
+    def secret(self, thread, arguments):
+        if self.answer is not None:
+            return self.answer(thread, arguments)
+        name = hashlib.sha256(f"{thread}\0{arguments.get('clientRequestId')}".encode()).hexdigest()[:32]
+        self.secrets.mkdir(parents=True, exist_ok=True)
+        path = self.secrets / name
+        path.write_text(f"value-for-{thread}")
+        os.chmod(path, 0o600)
+        value = {"status": "saved", "file": str(path)}
+        return {"structuredContent": value, "content": [{"type": "text", "text": json.dumps(value)}]}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

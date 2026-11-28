@@ -1,0 +1,585 @@
+"""Native worker runs: provider instance, wrapper, relay, secret delivery, start and stop.
+
+These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a double (native_fakes.py). The real
+T3 0.1.11 and real provider flows are exercised separately (see docs/native-workers-acceptance.md).
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import boat_profile
+import boat_relay
+import boat_run
+from native_fakes import FakeT3, install_boat, vm_path
+from packages import write_package
+from test_profile import save as save_profile
+
+worker = SourceFileLoader("boat_worker_native_tests", str(ROOT / "bin/boat-worker")).load_module()
+
+LEAD = {"codex": {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+        "claudeAgent": {"provider": "claudeAgent", "model": "claude-opus-5-5", "effort": "high"}}
+CATALOG = {"codex": {"gpt-6.2-astra": ["low", "high"], "gpt-6.1-astra": ["high"], "gpt-6.2-luna": ["low"]},
+           "claudeAgent": {"claude-opus-5-5": ["high", "max"], "claude-sonnet-5-5": ["high"]}}
+
+
+def snapshot(instance, driver):
+    option = boat_profile.OPTION[driver]
+    return {"providers": [{
+        "instanceId": instance, "driver": driver, "enabled": True, "installed": True, "status": "ready",
+        "auth": {"status": "authenticated"},
+        "models": [{"slug": model, "capabilities": {"optionDescriptors": [{
+            "id": option, "type": "select", "options": [{"id": e} for e in efforts]}]}}
+                   for model, efforts in CATALOG[driver].items()]}]}
+
+
+def post(port, token, payload, path="/mcp"):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=json.dumps(payload).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                 **({"Authorization": "Bearer " + token} if token else {})})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode(), response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as error:
+        return error.code, "", ""
+
+
+def message(text, content_type):
+    if content_type.startswith("text/event-stream"):
+        return json.loads(next(line[5:] for line in text.splitlines() if line.startswith("data:")))
+    return json.loads(text)
+
+
+def secret_call(request_id, label="Deploy key", client="secret-1"):
+    return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
+        "name": "request_secret", "arguments": {"label": label, "reason": "test", "delivery": "file",
+                                                "clientRequestId": client}}}
+
+
+class NativeBase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.boat = self.home / "fakeboat"
+        tools = self.home / "tools"
+        install_boat(tools, self.boat)
+        self.env = {"HOME": str(self.home), "PATH": f"{tools}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1",
+                    "GIT_CONFIG_NOSYSTEM": "1", "FAKE_BOAT_ROOT": str(self.boat), "FAKE_BOAT_COORD": str(self.home)}
+        patcher = patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.t3 = FakeT3(boat_run.secrets_dir())
+        self.addCleanup(self.t3.close)
+        os.environ["T3_BOAT_T3_PORT"] = str(self.t3.port)
+
+    def run_record(self, vm="bx_one", provider="codex", state="active"):
+        record = boat_run.new_record(vm, provider, LEAD[provider]["model"], "high", "a worker",
+                                     self.home / "projects/o/r")
+        record["state"] = state
+        boat_run.save(record)
+        return record
+
+    def relay(self, vm, deliver=None):
+        relay = boat_relay.Relay(vm, deliver=deliver)
+        thread = threading.Thread(target=relay.serve, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (relay.stopping.set(), thread.join(15)))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            record = boat_run.load(vm)
+            if relay.proxy and boat_relay.call(vm, {"op": "ping"}) and self.forward_ready(record["remote_port"]):
+                return relay
+            time.sleep(0.1)
+        self.fail("relay did not start")
+
+    @staticmethod
+    def forward_ready(port):
+        import socket
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return True
+        except OSError:
+            return False
+
+
+class RelayTests(NativeBase):
+    def test_the_vm_reaches_only_mcp_and_only_with_a_token_of_this_run(self):
+        record = self.run_record()
+        self.relay("bx_one")
+        mine, other = self.t3.issue("child-1"), self.t3.issue("lead-thread")
+        port = record["remote_port"]
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t3_thread_list"}}
+        self.assertEqual(post(port, None, ping)[0], 403)
+        self.assertEqual(post(port, mine, ping)[0], 403)  # Issued by T3, but not yet registered for this run.
+        self.assertEqual(boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [mine]})["ok"],
+                         True)
+        self.assertEqual(post(port, mine, ping)[0], 200)
+        self.assertEqual(post(port, other, ping)[0], 403)  # Another thread's token (here, the lead's) is refused.
+        for path in ("/", "/api/auth/websocket-ticket/rpc", "/mcp/../api", "/mcp?x=1", "/.well-known/t3/environment"):
+            self.assertEqual(post(port, mine, ping, path)[0], 404, path)
+        self.assertTrue(all(path == "/mcp" for path, _, _ in self.t3.requests))
+        boat_relay.call("bx_one", {"op": "release", "owner": os.getpid()})
+        self.assertEqual(post(port, mine, ping)[0], 403)
+
+    def test_a_secret_file_reaches_the_vm_atomically_before_the_result_reaches_the_provider(self):
+        for sse in (False, True):
+            with self.subTest(sse=sse):
+                self.t3.sse = sse
+                vm = "bx_sse" if sse else "bx_json"
+                record = self.run_record(vm)
+                self.relay(vm)
+                token = self.t3.issue("child-" + vm)
+                boat_relay.call(vm, {"op": "register", "owner": os.getpid(), "tokens": [token]})
+                os.environ["FAKE_BOAT_SSH_DELAY"] = "0.5"  # A slow copy: the result must still wait for it.
+                status, body, kind = post(record["remote_port"], token, secret_call(7))
+                os.environ.pop("FAKE_BOAT_SSH_DELAY")
+                self.assertEqual(status, 200)
+                reply = message(body, kind)
+                self.assertEqual(reply["id"], 7)
+                path = reply["result"]["structuredContent"]["file"]
+                self.assertEqual(Path(path).parent, boat_run.secrets_dir())
+                delivered = vm_path(self.boat, vm, path)
+                self.assertEqual(delivered.read_text(), f"value-for-child-{vm}")
+                self.assertEqual(delivered.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(delivered.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual([p.name for p in delivered.parent.iterdir()], [delivered.name])  # No .partial left.
+
+    def test_simultaneous_same_label_requests_of_two_runs_each_receive_only_their_own_file(self):
+        records = {vm: self.run_record(vm) for vm in ("bx_left", "bx_right")}
+        tokens = {}
+        for vm in records:
+            self.relay(vm)
+            tokens[vm] = self.t3.issue("child-" + vm)
+            boat_relay.call(vm, {"op": "register", "owner": os.getpid(), "tokens": [tokens[vm]]})
+        self.t3.delay = 1.0
+        replies = {}
+
+        def ask(vm):
+            replies[vm] = post(records[vm]["remote_port"], tokens[vm], secret_call(1, "Same label", "same-id"))
+
+        threads = [threading.Thread(target=ask, args=(vm,)) for vm in records]
+        started = time.monotonic()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertLess(time.monotonic() - started, 1.9)  # Both requests were open at the same time.
+        files = {}
+        for vm, (status, body, kind) in replies.items():
+            self.assertEqual(status, 200)
+            files[vm] = message(body, kind)["result"]["structuredContent"]["file"]
+        self.assertNotEqual(files["bx_left"], files["bx_right"])
+        for vm, other in (("bx_left", "bx_right"), ("bx_right", "bx_left")):
+            folder = vm_path(self.boat, vm, boat_run.secrets_dir())
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), [Path(files[vm]).name])
+            self.assertEqual((folder / Path(files[vm]).name).read_text(), f"value-for-child-{vm}")
+            self.assertFalse((folder / Path(files[other]).name).exists())
+
+    def test_only_a_delivery_file_t3_wrote_is_ever_sent(self):
+        record = self.run_record()
+        sent = []
+        self.relay("bx_one", deliver=sent.append)
+        token = self.t3.issue("child")
+        boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [token]})
+        secrets = boat_run.secrets_dir()
+        secrets.mkdir(parents=True, exist_ok=True)
+        (secrets / ("a" * 32)).write_text("x")
+        os.symlink(secrets / ("a" * 32), secrets / ("b" * 32))
+        (secrets / "notes").write_text("x")
+        outside = self.home / ("c" * 32)
+        outside.write_text("x")
+        for named in ("/etc/passwd", str(outside), str(secrets / ("b" * 32)), str(secrets / "notes"),
+                      str(secrets / ("d" * 32)), str(secrets / ".." / ("c" * 32)), 42):
+            with self.subTest(named=named):
+                self.t3.answer = lambda thread, arguments: {"structuredContent": {"status": "saved", "file": named}}
+                status, body, kind = post(record["remote_port"], token, secret_call(3))
+                reply = message(body, kind)
+                if isinstance(named, str):
+                    self.assertTrue(reply["result"]["isError"])
+                    self.assertNotIn("structuredContent", reply["result"])
+                    self.assertNotIn(named, json.dumps(reply))
+        self.assertEqual(sent, [])
+        # A file the VM merely names in its request is never read: only T3's result decides.
+        self.t3.answer = lambda thread, arguments: {"structuredContent": {"status": "declined"}}
+        payload = secret_call(4)
+        payload["params"]["arguments"]["file"] = str(secrets / ("a" * 32))
+        reply = message(*post(record["remote_port"], token, payload)[1:])
+        self.assertEqual(reply["result"], {"structuredContent": {"status": "declined"}})
+        self.assertEqual(sent, [])
+
+    def test_a_failed_copy_becomes_a_tool_error_instead_of_a_missing_path(self):
+        record = self.run_record()
+
+        def broken(path):
+            raise subprocess.CalledProcessError(255, "boat")
+
+        self.relay("bx_one", deliver=broken)
+        token = self.t3.issue("child")
+        boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [token]})
+        reply = message(*post(record["remote_port"], token, secret_call(5))[1:])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("could not deliver", reply["result"]["content"][0]["text"])
+        log = (boat_run.run_dir("bx_one") / "relay.log").read_text()
+        self.assertNotIn(token, log)
+
+    def test_the_relay_stops_once_the_run_has_ended(self):
+        record = self.run_record()
+        relay = self.relay("bx_one")
+        record["state"] = "ended"
+        boat_run.save(record)
+        deadline = time.monotonic() + 10
+        while boat_relay.call("bx_one", {"op": "ping"}, timeout=1) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertIsNone(boat_relay.call("bx_one", {"op": "ping"}, timeout=1))
+        self.assertFalse(self.forward_ready(record["remote_port"]))
+        self.assertIsNotNone(relay.forward.poll())
+
+
+class WrapperTests(NativeBase):
+    def fake_cli(self, name):
+        """A provider CLI on the fake VM that records its arguments and standard input, then echoes one line."""
+        path = self.boat / "vmtools" / name
+        path.write_text("#!/bin/sh\n"
+                        'printf "%s\\n" "$PWD" "$*" > "$HOME/args-$$"\n'
+                        'cat > "$HOME/stdin-$$"\n'
+                        "echo provider-output\n")
+        path.chmod(0o755)
+
+    def wrapper(self, vm, args, stdin=b"", cwd=None):
+        env = dict(os.environ, **{boat_run.RUN_ENV: vm})
+        return subprocess.run([ROOT / "bin/boat-provider", *args], input=stdin, capture_output=True,
+                              env=env, cwd=cwd or self.home, timeout=60)
+
+    def test_frames_reach_the_vm_with_the_relay_url_and_their_tokens_registered(self):
+        for provider, name in (("codex", "codex"), ("claudeAgent", "claude")):
+            with self.subTest(provider=provider):
+                vm = "bx_" + name
+                record = self.run_record(vm, provider)
+                self.fake_cli(name)
+                token = self.t3.issue("child-" + name)
+                url = f"http://127.0.0.1:{self.t3.port}/mcp"
+                if provider == "codex":
+                    frame = {"id": 2, "method": "thread/start", "params": {"cwd": "/x", "config": {
+                        "mcp_servers.t3-code": {"url": url, "http_headers": {"Authorization": "Bearer " + token}}}}}
+                    args = ["app-server", "-c", "thread_unload_delay_secs=0"]
+                else:
+                    frame = {"type": "control_request", "request": {"subtype": "mcp_set_servers", "servers": {
+                        "t3-code": {"type": "http", "url": url, "headers": {"Authorization": "Bearer " + token}}}}}
+                    args = ["--output-format", "stream-json", "--input-format", "stream-json"]
+                workspace = self.home / "projects/o/r"
+                workspace.mkdir(parents=True, exist_ok=True)
+                stdin = b'{"plain":"frame"}\n' + json.dumps(frame).encode() + b"\n"
+                result = self.wrapper(vm, args, stdin, cwd=workspace)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, b"provider-output\n")
+                home = self.boat / vm / "home"
+                (args_file,) = home.glob("args-*")
+                cwd, argv = args_file.read_text().splitlines()
+                self.assertEqual(cwd, str(vm_path(self.boat, vm, workspace)))  # The same folder, on the VM.
+                self.assertEqual(argv, " ".join(args))
+                (stdin_file,) = home.glob("stdin-*")
+                lines = stdin_file.read_text().splitlines()
+                self.assertEqual(lines[0], '{"plain":"frame"}')
+                relay_url = f"http://127.0.0.1:{record['remote_port']}/mcp"
+                self.assertIn(relay_url, lines[1])
+                self.assertNotIn(url, lines[1])
+                self.assertIn(token, lines[1])  # The token itself still reaches only the provider process.
+                # The process has exited, so its token was released again.
+                self.assertEqual(post(record["remote_port"], token, {"jsonrpc": "2.0", "id": 1})[0], 403)
+
+    def test_concurrent_probes_share_one_relay_and_one_reverse_forward(self):
+        self.run_record("bx_probe")
+        self.fake_cli("codex")
+        results = [None] * 4
+
+        def probe(index):
+            results[index] = self.wrapper("bx_probe", ["app-server", "-c", "thread_unload_delay_secs=0"])
+
+        threads = [threading.Thread(target=probe, args=(index,)) for index in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.addCleanup(boat_relay.stop, "bx_probe")
+        self.assertEqual([r.returncode for r in results], [0] * 4, [r.stderr for r in results])
+        time.sleep(1)
+        forwards = (self.boat / "forwards").read_text().splitlines()
+        self.assertEqual(len(forwards), 1, forwards)
+        self.assertTrue(forwards[0].startswith("bx_probe "))
+
+    def test_probes_of_two_runs_each_reach_only_their_own_vm(self):
+        for vm in ("bx_first", "bx_second"):
+            self.run_record(vm)
+        self.fake_cli("codex")
+        for vm in ("bx_first", "bx_second"):
+            self.addCleanup(boat_relay.stop, vm)
+            self.assertEqual(self.wrapper(vm, ["--version"]).returncode, 0)
+        calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+        ssh = [call[1] for call in calls if call[0] == "ssh"]
+        self.assertEqual(ssh, ["bx_first", "bx_second"])
+        for vm in ("bx_first", "bx_second"):
+            self.assertEqual(len(list((self.boat / vm / "home").glob("args-*"))), 1)
+
+    def test_an_ended_or_unknown_run_starts_nothing(self):
+        self.run_record("bx_done", state="ended")
+        for vm in ("bx_done", "bx_missing", ""):
+            with self.subTest(vm=vm):
+                result = self.wrapper(vm, ["--version"])
+                self.assertEqual(result.returncode, 127)
+                self.assertIn(b"T3 Boat worker:", result.stderr)
+        self.assertFalse((self.boat / "calls").exists())
+
+
+class StartStopTests(NativeBase):
+    def setUp(self):
+        super().setUp()
+        self.package = write_package(self.home / "team", roles={"lead": 1, "maker": 1, "checker": 2}, sets={
+            "duo": {"lead": {"provider": "codex", "family": "astra", "effort": "high"},
+                    "maker": {"provider": "codex", "family": "astra", "effort": "high"},
+                    "checker": [{"provider": "claude", "family": "opus", "effort": "max"},
+                                {"provider": "codex", "family": "luna", "effort": "low"}]}})
+        self.stub = self.home / "projects/o/r"
+        self.stub.mkdir(parents=True)
+        for command in (["git", "init", "-q"], ["git", "config", "remote.origin.url", "https://github.com/o/r.git"],
+                        ["git", "config", "boat.environment", "team"]):
+            subprocess.run(command, cwd=self.stub, check=True)
+        os.chdir(self.stub)
+        self.addCleanup(os.chdir, "/")
+
+    def apply(self, lead, overrides=None):
+        attachment = {"path": str(self.package), "model_set": "duo", "lead_role": "lead"}
+        if overrides:
+            attachment["role_overrides"] = overrides
+        save_profile(self.home, "codex+claude", attachment, LEAD[lead])
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        os.environ["T3_BOAT_PROFILE"] = "codex+claude"
+        boat_profile.select_profile("codex+claude")
+
+    def settings(self):
+        return json.loads(boat_profile.settings_path(self.home).read_text())
+
+    def start(self, *args, **kwargs):
+        scripts = []
+
+        def output(*command, stdin=None):
+            scripts.append(stdin)
+            return ""
+
+        printed = []
+        with patch.object(worker, "provision", return_value="bx_run"), \
+                patch.object(worker, "output", side_effect=output), \
+                patch.object(worker.boat_relay, "ensure") as ensure, \
+                patch.object(worker, "wait_for_tunnel") as tunnel, \
+                patch.object(worker.model_catalog, "provider_snapshot",
+                             side_effect=lambda instance: snapshot(instance, self.driver)), \
+                patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            worker.start_native(*args, **kwargs)
+        ensure.assert_called_once_with("bx_run")
+        tunnel.assert_called_once()
+        target = json.loads(next(line for line in printed if line.startswith("Delegation target: "))[19:])
+        return scripts[0], target, printed
+
+    def test_every_lead_and_worker_provider_combination_routes_only_the_worker_to_the_vm(self):
+        for lead in ("codex", "claudeAgent"):
+            for role, driver, option, model in (("maker", "codex", "reasoningEffort", "gpt-6.2-astra"),
+                                                ("checker", "claudeAgent", "effort", "claude-opus-5-5")):
+                with self.subTest(lead=lead, worker=driver):
+                    boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                    self.apply(lead)
+                    self.driver = driver
+                    script, target, printed = self.start(role, instance=1 if role == "checker" else None)
+                    effort = "max" if role == "checker" else "high"
+                    self.assertEqual(target, {"providerInstanceId": "boat-bx_run", "model": model,
+                                              "options": [{"id": option, "value": effort}]})
+                    settings = self.settings()
+                    # The lead keeps its own model and local instances; only the run's instance reaches the VM.
+                    self.assertEqual(settings["defaultModelSelection"]["instanceId"], lead)
+                    self.assertEqual(settings["defaultModelSelection"]["model"], LEAD[lead]["model"])
+                    for local in ("codex", "claudeAgent"):
+                        self.assertNotIn("config", settings["providerInstances"][local])
+                    instance = settings["providerInstances"]["boat-bx_run"]
+                    self.assertEqual(instance["driver"], driver)
+                    self.assertTrue(instance["enabled"])
+                    self.assertEqual(instance["config"], {"binaryPath": str(ROOT / "bin/boat-provider")})
+                    self.assertEqual(instance["environment"],
+                                     [{"name": "T3_BOAT_RUN", "value": "bx_run", "sensitive": False}])
+                    self.assertIn(f"· {role}", instance["displayName"])
+                    # The VM gets this provider's subscription check and instructions, and no T3 of its own.
+                    self.assertIn("claude auth status" if driver == "claudeAgent" else "codex login status", script)
+                    self.assertNotIn("codex login status" if driver == "claudeAgent" else "claude auth status", script)
+                    self.assertIn("CLAUDE.md" if driver == "claudeAgent" else "AGENTS.md", script)
+                    self.assertNotIn("npm install", script)
+                    self.assertIn(f"ROLE-RULES-{role}", script)
+                    self.assertIn(str(self.stub), script)
+                    self.assertIn(str(boat_run.secrets_dir()), script)
+                    record = boat_run.load("bx_run")
+                    self.assertEqual((record["state"], record["provider"], record["model"]), ("active", driver, model))
+                    self.assertIn("boat-worker stop bx_run", printed[-1])
+
+    def test_a_generic_worker_runs_the_lead_model_and_an_explicit_choice_overrides_it(self):
+        for lead in ("codex", "claudeAgent"):
+            with self.subTest(lead=lead):
+                self.apply(lead)
+                self.driver = lead
+                _, target, _ = self.start()
+                self.assertEqual(target["providerInstanceId"], "boat-bx_run")
+                self.assertEqual(target["model"], LEAD[lead]["model"])
+        self.driver = "codex"
+        _, target, _ = self.start(provider="codex", model="gpt-6.1-astra", effort="high")
+        self.assertEqual(target["model"], "gpt-6.1-astra")
+        self.assertEqual(self.settings()["defaultModelSelection"]["instanceId"], "claudeAgent")
+
+    def test_a_role_selection_that_cannot_run_is_refused_before_any_vm(self):
+        self.apply("codex")
+        for kwargs, message in [({"role": "checker"}, "choose one with --instance 1 to 2"),
+                                ({"role": "checker", "instance": 3}, "--instance must be 1 to 2"),
+                                ({"provider": "codex"}, "together"),
+                                ({"provider": "pi", "model": "m", "effort": "e"}, "--provider must be one of"),
+                                ({"provider": "codex", "model": "a b", "effort": "e"}, "not a model")]:
+            with self.subTest(kwargs=kwargs), patch.object(worker, "provision") as provision, \
+                    self.assertRaisesRegex(ValueError, message):
+                worker.start_native(**kwargs)
+            provision.assert_not_called()
+
+    def test_a_model_the_vm_does_not_offer_deletes_the_vm_and_leaves_no_instance(self):
+        self.apply("codex")
+        self.driver = "codex"
+        real, deleted = subprocess.run, []
+
+        def run(command, *args, **kwargs):
+            if command[:2] == ["boat", "delete"]:
+                return deleted.append(command)
+            return real(command, *args, **kwargs)
+
+        with patch.object(worker.subprocess, "run", side_effect=run), patch.object(worker.boat_relay, "stop"), \
+                self.assertRaisesRegex(RuntimeError, "not available on the VM"):
+            self.start(provider="codex", model="gpt-9-none", effort="high")
+        self.assertEqual(deleted, [["boat", "delete", "--yes", "bx_run"]])
+        self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
+        self.assertEqual(boat_run.load("bx_run")["state"], "ended")
+
+    def test_stop_retires_the_instance_keeps_its_name_and_deletes_the_vm(self):
+        self.apply("claudeAgent")
+        self.driver = "codex"
+        self.start("maker")
+        record = boat_run.load("bx_run")
+        before = self.settings()["providerInstances"]["boat-bx_run"]
+        with patch.object(worker, "delete_check_vm", return_value="bdop_9") as delete, \
+                patch.object(worker.boat_relay, "stop") as stop, patch("builtins.print"):
+            worker.stop("bx_run")
+            worker.stop("bx_run")  # Already released: nothing happens twice.
+        delete.assert_called_once_with("bx_run")
+        stop.assert_called_once_with("bx_run")
+        after = self.settings()["providerInstances"]["boat-bx_run"]
+        self.assertFalse(after["enabled"])
+        self.assertEqual({k: v for k, v in after.items() if k != "enabled"},
+                         {k: v for k, v in before.items() if k != "enabled"})
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+        self.assertEqual(boat_run.load("bx_run")["deletion"], "bdop_9")
+        self.assertEqual(record["instance"], "boat-bx_run")
+        # A container start regenerates the settings and keeps the retired instance.
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], after)
+
+    def test_an_instance_boat_worker_did_not_create_is_never_replaced(self):
+        self.apply("codex")
+        settings = self.settings()
+        settings["providerInstances"]["boat-bx_run"] = {"driver": "codex", "enabled": True}
+        boat_profile.settings_path(self.home).write_text(json.dumps(settings))
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)
+        for action in (lambda: boat_run.set_instance(record, True), lambda: boat_run.remove_instance(record)):
+            with self.assertRaisesRegex(boat_run.RunError, "not created by boat-worker"):
+                action()
+        self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], {"driver": "codex", "enabled": True})
+        lead = dict(record, instance="codex")
+        with self.assertRaisesRegex(boat_run.RunError, "lead instance"):
+            boat_run.set_instance(lead, True)
+
+    def test_the_native_vm_script_prepares_the_folders_t3_names_and_the_instructions(self):
+        vm_home = self.home / "vm"
+        vm_home.mkdir()
+        tools = self.boat / "vmtools"
+        for name, body in (("codex", "echo 'Logged in using ChatGPT'"),
+                           ("claude", 'case "$1" in --version) echo 2.1.330 ;; *) echo \'{"loggedIn":true,'
+                                      '"apiProvider":"firstParty","authMethod":"oauth_token"}\' ;; esac')):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        workspace, secrets = vm_home / "data/projects/o/r", vm_home / "data/.t3/userdata/secrets/files"
+        for provider, file in (("codex", ".codex/AGENTS.md"), ("claudeAgent", ".claude/CLAUDE.md")):
+            with self.subTest(provider=provider):
+                script = worker.native_bootstrap(provider, "THE GUIDE", str(workspace), str(secrets),
+                                                 "https://github.com/o/r.git")
+                subprocess.run(["sh", "-c", script], check=True, capture_output=True,
+                               env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
+                self.assertIn("THE GUIDE", (vm_home / file).read_text())
+                self.assertEqual(secrets.stat().st_mode & 0o777, 0o700)
+                origin = subprocess.run(["git", "-C", str(workspace), "config", "remote.origin.url"],
+                                        capture_output=True, text=True).stdout.strip()
+                self.assertEqual(origin, "https://github.com/o/r.git")
+        with self.assertRaisesRegex(ValueError, "NUL byte"):
+            worker.native_bootstrap("codex", "a\0b", "/w", "/s", "https://github.com/o/r.git")
+
+
+class TranslationTests(unittest.TestCase):
+    record = {"t3_port": 3773, "remote_port": 47123}
+
+    def test_only_t3_mcp_urls_change_and_their_bearer_tokens_are_collected(self):
+        tokens = set()
+        frame = {"a": "http://127.0.0.1:3773/mcp", "b": ["http://localhost:3773/mcp", "http://127.0.0.1:3773/api"],
+                 "c": {"url": "http://127.0.0.1:3773/mcp", "headers": {"Authorization": "Bearer abc"}},
+                 "d": {"url": "http://127.0.0.1:9999/mcp", "headers": {"Authorization": "Bearer other"}},
+                 "e": "see http://127.0.0.1:3773/mcp in text"}
+        line = json.dumps(frame).encode() + b"\n"
+        rewritten = json.loads(boat_run.rewrite_line(line, self.record, tokens))
+        relay = "http://127.0.0.1:47123/mcp"
+        self.assertEqual(rewritten["a"], relay)
+        self.assertEqual(rewritten["b"], [relay, "http://127.0.0.1:3773/api"])
+        self.assertEqual(rewritten["c"]["url"], relay)
+        self.assertEqual(rewritten["d"], frame["d"])
+        self.assertEqual(rewritten["e"], frame["e"])
+        self.assertEqual(tokens, {"abc"})
+        for unchanged in (b"not json /mcp\n", b'{"x":1}\n', b'{"x":"http://127.0.0.1:3774/mcp"}\n'):
+            self.assertIs(boat_run.rewrite_line(unchanged, self.record, tokens), unchanged)
+        argument = json.dumps({"mcpServers": {"t3-code": frame["c"]}})
+        self.assertIn(relay, boat_run.rewrite_arg(argument, self.record, tokens))
+        self.assertEqual(boat_run.rewrite_arg("--model", self.record, tokens), "--model")
+
+    def test_the_vm_command_keeps_arguments_and_passes_only_listed_safe_variables(self):
+        record = {"provider": "claudeAgent"}
+        command = boat_run.provider_command(record, ["-p", "a b; rm -rf /"], "/data/projects/o/r", {
+            "T3CODE_THREAD_ID": "thread-1", "CLAUDE_CODE_ENTRYPOINT": "t3-code", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
+            "OPENAI_API_KEY": "secret"})
+        self.assertIn("exec env T3CODE_THREAD_ID=thread-1 CLAUDE_CODE_ENTRYPOINT=t3-code claude -p 'a b; rm -rf /'",
+                      command)
+        self.assertNotIn("secret", command)
+        unsafe = boat_run.provider_command(record, [], "/w", {"T3CODE_THREAD_ID": "x;y"})
+        self.assertNotIn("T3CODE_THREAD_ID", unsafe)
+
+    def test_a_secret_file_must_be_a_regular_file_t3_named_in_its_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            record = {"secrets_dir": folder}
+            good = Path(folder) / ("e" * 32)
+            good.write_text("x")
+            self.assertEqual(boat_run.secret_file(record, str(good)), str(good))
+            self.assertIsNone(boat_run.secret_file(record, str(good) + ".partial"))
+            self.assertIsNone(boat_run.secret_file(record, folder + "/x/../" + "e" * 32 + "/"))
+            self.assertIsNone(boat_run.secret_file(record, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

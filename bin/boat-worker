@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Provision and link one private Boat VM for one T3 child."""
+"""Provision one private Boat VM for one T3 child.
+
+`boat-worker start` makes a native worker run (lib/boat_run.py): the child thread lives in this server's T3, and
+only its provider process runs on the VM. `boat-worker start --linked` instead runs a second T3 on the VM and links
+it as a T3 environment; children delegated there live in the VM's T3.
+"""
+import argparse
 import json
 import os
 import re
@@ -14,6 +20,10 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import boat_relay
+import boat_run
+import model_catalog
+import model_picker
 import playbook_skills
 from boat_profile import MISSING, PARENT, PROVIDERS, OPTION, ProfileError, read_applied, read_state, runtime_profile, state_lock
 
@@ -240,7 +250,7 @@ def delete_check_vm(vm):
         else:
             operation_id = identity
             if status == "completed":
-                return
+                return operation_id
         if status not in ("pending", "processing", "unconfirmed") or time.monotonic() >= deadline:
             raise RuntimeError(f"Deletion of {vm} is {status}. Check: boat deletion status {operation_id}")
         command = ["boat", "deletion", "status", operation_id, "--json"]
@@ -341,17 +351,203 @@ def worker_plan(role=None):
     return lead, PROVIDERS[profile], label, package["roles"][role]
 
 
-def start(role=None):
-    """Start a worker, optionally for a role of the attached playbook (see worker_plan)."""
-    # The state is read once, under its lock; provisioning runs without it, so setup is never kept waiting.
+
+
+def role_entries(role):
+    """The model entries the applied assignment gives `role`: [] when the team lead chooses, or without a role."""
+    if role is None:
+        return []
+    home = Path.home()
+    with state_lock(home):
+        _, package = read_applied(runtime_profile(home))
+    return (package or {}).get("assignments", {}).get(role, {}).get("entries", [])
+
+
+PROVIDER_NAMES = {"codex": "codex", "claude": "claudeAgent", "claudeAgent": "claudeAgent"}
+
+
+def run_selector(lead, providers, role=None, instance=None, provider=None, model=None, effort=None):
+    """What the run's provider instance runs: {provider, model or family, effort, source}.
+
+    An explicit provider, model and effort (the lead's choice, or an owner's one-off request) come first. Otherwise
+    a role's effective assignment decides, one entry per declared instance; without a role or an assignment, the
+    lead model's own provider, model and effort. A family is resolved to an exact model later, against the models
+    T3 discovers for the run's own provider instance.
+    """
+    explicit = (provider, model, effort)
+    if any(explicit):
+        if not all(explicit):
+            raise ValueError("Give --provider, --model and --effort together, or none of them")
+        if provider not in PROVIDER_NAMES or PROVIDER_NAMES[provider] not in providers:
+            raise ValueError(f"--provider must be one of {', '.join(sorted(set(providers)))} for this profile")
+        for value in (model, effort):
+            if not boat_run.SAFE_VALUE.fullmatch(value):
+                raise ValueError(f"{value!r} is not a model or effort name")
+        return {"provider": PROVIDER_NAMES[provider], "model": model, "effort": effort, "source": "explicit"}
+    entries = role_entries(role)
+    if not entries:
+        if instance is not None:
+            raise ValueError("--instance selects one of a role's model entries; this role has none")
+        return dict(lead, source="lead model")
+    if instance is None:
+        if len(entries) > 1:
+            raise ValueError(f"The {role} role declares {len(entries)} model entries; choose one with --instance "
+                             f"1 to {len(entries)}")
+        instance = 1
+    if not 1 <= instance <= len(entries):
+        raise ValueError(f"--instance must be 1 to {len(entries)} for the {role} role")
+    row = dict(entries[instance - 1], source=f"{role} instance {instance}")
+    if row["provider"] not in providers:
+        raise ValueError(f"The {role} assignment uses {row['provider']}, which this profile does not enable")
+    return row
+
+
+def native_bootstrap(provider, guide, workspace, secrets, origin):
+    """The VM setup script of a native run: the provider CLI with its subscription, its instructions, and the
+    folders whose paths T3 hands the provider here (the project folder and the secret delivery folder)."""
+    if not isinstance(guide, str) or "\0" in guide:
+        raise ValueError("The worker instructions contain a NUL byte or are not text, so no worker can start. "
+                         "Repair the playbook file, then restart the container or rerun t3-boat setup")
+    folders = "".join(f"""
+if ! mkdir -p {shlex.quote(folder)} 2>/dev/null; then
+  sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" {shlex.quote(folder)} || {{
+    echo 'Cannot create {folder} on this VM' >&2; exit 1; }}
+fi
+test -w {shlex.quote(folder)}
+""" for folder in (workspace, secrets))
+    return f"""
+set -eu
+umask 077
+export PATH="$HOME/.local/bin:$PATH"
+mkdir -p "$HOME/t3-worker"
+cd "$HOME/t3-worker"
+{subscription_check("claude" if provider == "claudeAgent" else provider)}
+{worker_instructions(provider, guide)}
+{folders}
+chmod 700 {shlex.quote(secrets)}
+cd {shlex.quote(workspace)}
+git init -q
+git config remote.origin.url {shlex.quote(origin)}
+command -v curl >/dev/null
+"""
+
+
+def wait_for_tunnel(record, attempts=45):
+    """The VM reaches the run's relay: an unauthenticated /mcp request on the VM is refused by the relay (403)."""
+    check = f"curl -s -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{record['remote_port']}/mcp"
+    for _ in range(attempts):
+        try:
+            if boat_run.remote(record["vm"], check, timeout=30).stdout.strip() == b"403":
+                return
+        except subprocess.SubprocessError:
+            pass
+        time.sleep(1)
+    raise RuntimeError(f"The VM {record['vm']} cannot reach the run's relay")
+
+
+def discover(record, attempts=8):
+    """The models T3 discovers for the run's provider instance, through the VM, as {model: [efforts]}."""
+    for attempt in range(attempts):
+        try:
+            response = model_catalog.provider_snapshot(record["instance"])
+            row = next(r for r in response["providers"] if r["instanceId"] == record["instance"])
+            models = model_catalog.selectable_models(record["provider"], row)
+            if models:
+                return models
+        except (ValueError, KeyError, StopIteration, TypeError):
+            pass
+        time.sleep(min(2 + attempt * 2, 10))
+    raise RuntimeError(f"T3 found no usable {record['provider']} models for {record['instance']} on "
+                       f"{record['vm']}; check the VM's subscription login")
+
+
+def exact_model(selector, models):
+    if "model" in selector:
+        if selector["effort"] not in models.get(selector["model"], []):
+            raise RuntimeError(f"{selector['model']} with effort {selector['effort']} is not available on the VM")
+        return selector["model"]
+    resolved = model_picker.resolve(selector, {selector["provider"]: models})
+    if resolved is None:
+        raise RuntimeError(f"No {selector['provider']} {selector['family']} model with effort {selector['effort']} "
+                           "is available on the VM")
+    return resolved["model"]
+
+
+def end_run(record, remove=False):
+    """Stop everything of a run on this server: it starts nothing more, its relay stops, its instance is retired."""
+    record["state"] = "ended"
+    record["ended"] = boat_run.now()
+    boat_run.save(record)
+    problems = []
+    try:
+        if remove:
+            boat_run.remove_instance(record)
+        else:
+            boat_run.set_instance(record, False)
+    except (boat_run.RunError, ProfileError) as error:
+        problems.append(str(error))
+    boat_relay.stop(record["vm"])
+    return problems
+
+
+def start_native(role=None, instance=None, provider=None, model=None, effort=None):
     lead, providers, label, note = worker_plan(role)
-    script = bootstrap(lead, note, providers)  # Built before any VM exists, so a problem here costs none.
-    # Only provision from a configured project stub; nothing on the host fetches origin.
+    selector = run_selector(lead, providers, role, instance, provider, model, effort)
+    origin, environment = stub_binding()
+    workspace = Path.cwd().resolve()
+    script = native_bootstrap(selector["provider"], note, str(workspace), str(boat_run.secrets_dir()), origin)
+    name = "t3-worker-" + uuid.uuid4().hex[:12]
+    print(f"Creating Boat worker {name} for {label}", flush=True)
+    vm = provision(name, environment)
+    print(f"Boat ID: {vm}", flush=True)
+    record = None
+    try:
+        try:
+            output("boat", "ssh", vm, RUN_STDIN, stdin=script)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"Worker setup on {vm} failed with exit status {error.returncode}; "
+                               "see the message above") from None
+        record = boat_run.new_record(vm, selector["provider"], selector.get("model"), selector["effort"], label,
+                                     workspace, role)
+        boat_run.save(record)
+        boat_relay.ensure(vm)
+        wait_for_tunnel(record)
+        record["state"] = "active"
+        boat_run.save(record)
+        boat_run.set_instance(record, True)
+        record["model"] = exact_model(selector, discover(record))
+        boat_run.save(record)
+    except BaseException:
+        if record is not None:
+            end_run(record, remove=True)
+        subprocess.run(["boat", "delete", "--yes", vm], check=True)
+        raise
+    if role:
+        print(f"Installed the {label} guide on {vm}", flush=True)
+    print(f"T3 provider instance: {record['instance']} ({selector['provider']} on {vm}, {selector['source']})",
+          flush=True)
+    print("Delegation target: " + json.dumps(boat_run.target(record), separators=(",", ":")), flush=True)
+    print(f"Release it after the result: boat-worker stop {vm}", flush=True)
+
+
+def stub_binding():
+    """The current project stub's origin URL and Boat environment; nothing on this server fetches origin."""
     binding = subprocess.run(["git", "config", "--local", "--get", "boat.environment"],
                              text=True, capture_output=True)
     environment = binding.stdout.strip()
-    if binding.returncode or not environment or not output("git", "config", "--local", "--get", "remote.origin.url"):
+    origin = subprocess.run(["git", "config", "--local", "--get", "remote.origin.url"],
+                            text=True, capture_output=True).stdout.strip()
+    if binding.returncode or not environment or not origin:
         raise ValueError("Planning is ready in T3. Run t3-boat setup with a GitHub URL to enable coding on Boat.")
+    return origin, environment
+
+
+def start_linked(role=None):
+    """Start a linked worker, optionally for a role of the attached playbook (see worker_plan)."""
+    # The state is read once, under its lock; provisioning runs without it, so setup is never kept waiting.
+    lead, providers, label, note = worker_plan(role)
+    script = bootstrap(lead, note, providers)  # Built before any VM exists, so a problem here costs none.
+    _, environment = stub_binding()
     name = "t3-worker-" + uuid.uuid4().hex[:12]
     print(f"Creating Boat worker {name} for {label}", flush=True)
     vm = provision(name, environment)
@@ -365,13 +561,78 @@ def start(role=None):
         raise
 
 
+def start(role=None):
+    """Start a native worker run (the default of `boat-worker start`)."""
+    start_native(role)
+
+
+def stop(vm):
+    """Release a native run: retire its provider instance, stop its relay, delete its VM and confirm deletion.
+
+    The child threads it ran stay in T3 with their rows and transcripts; nothing new can start for the run.
+    """
+    record = boat_run.load(vm)
+    if record.get("state") == "deleted":
+        print(f"{vm} was already released (deletion {record.get('deletion')})")
+        return
+    for problem in end_run(record):
+        print(f"Warning: {problem}", file=sys.stderr)
+    print(f"Retired T3 provider instance {record['instance']}; its threads keep their history", flush=True)
+    operation = delete_check_vm(vm)
+    record["state"] = "deleted"
+    record["deletion"] = operation
+    boat_run.save(record)
+    print(f"Deleted {vm} (deletion {operation} completed)", flush=True)
+
+
+def list_runs():
+    rows = boat_run.runs()
+    if not rows:
+        print("No native Boat worker runs on this server.")
+    for record in rows:
+        print("\t".join(str(record.get(key) or "-") for key in
+                        ("vm", "state", "instance", "provider", "model", "effort", "role")))
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(prog="boat-worker", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    starter = commands.add_parser("start", help="start a worker, optionally for a playbook role")
+    starter.add_argument("role", nargs="?")
+    starter.add_argument("--linked", action="store_true", help="run T3 on the VM and link it as an environment")
+    starter.add_argument("--instance", type=int, help="the role's model entry, 1 to the declared count")
+    starter.add_argument("--provider")
+    starter.add_argument("--model")
+    starter.add_argument("--effort")
+    stopper = commands.add_parser("stop", help="release a native worker run and delete its VM")
+    stopper.add_argument("vm")
+    commands.add_parser("list", help="list native worker runs on this server")
+    checker = commands.add_parser("verify", help="check Boat access from a temporary VM")
+    checker.add_argument("environment")
+    checker.add_argument("slug", nargs="?")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse(argv)
+    if args.command == "start":
+        if args.linked:
+            if any((args.instance, args.provider, args.model, args.effort)):
+                raise ValueError("--linked workers open with the lead model; --instance, --provider, --model and "
+                                 "--effort apply to native workers")
+            start_linked(args.role)
+        else:
+            start_native(args.role, args.instance, args.provider, args.model, args.effort)
+    elif args.command == "stop":
+        stop(args.vm)
+    elif args.command == "list":
+        list_runs()
+    else:
+        verify(args.environment, args.slug)
+
+
 if __name__ == "__main__":
     try:
-        if len(sys.argv) in (2, 3) and sys.argv[1] == "start":
-            start(*sys.argv[2:])
-        elif len(sys.argv) in (3, 4) and sys.argv[1] == "verify":
-            verify(*sys.argv[2:])
-        else:
-            sys.exit("usage: boat-worker start [ROLE] | verify ENVIRONMENT [OWNER/REPO]")
+        main(sys.argv[1:])
     except (ValueError, OSError, RuntimeError, KeyError, subprocess.CalledProcessError) as exc:
         sys.exit(f"Boat worker: {exc}")
