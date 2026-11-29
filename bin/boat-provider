@@ -120,6 +120,9 @@ def main():
         boat_relay.ensure(vm, cancelled=stopping)
         register()
         command = boat_run.provider_command(record, args, os.getcwd(), os.environ)
+        # The whole VM command passes the final check too, so nothing assembled around the checked arguments (the
+        # folder, the passed variables) can carry a known T3 token to the VM.
+        boat_run.check_clean(command.encode("utf-8", "surrogateescape"), credentials, "the provider command")
         # Launched under the run lock, only while the run is still active and no stop was requested: a retirement
         # that began meanwhile has ended the run, so nothing reaches the VM after it.
         with boat_run.run_lock(vm, f"launch of provider process {owner} of run {vm}"):

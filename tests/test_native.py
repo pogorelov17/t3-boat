@@ -566,6 +566,50 @@ class WrapperTests(NativeBase):
         self.assertNotIn(token, sent)
         self.assertNotIn("after", sent)
 
+    def test_a_refused_argument_or_provider_command_starts_nothing_on_the_vm(self):
+        # In-process, so the final check can be observed: a harmless marker stands for a T3 token. When the final
+        # check refuses an argument (T3's own MCP URL here) or the assembled VM command, the wrapper exits 127,
+        # prints nothing on standard output and never runs `boat ssh`.
+        provider = SourceFileLoader("boat_provider_native_tests", str(ROOT / "bin/boat-provider")).load_module()
+        record = self.run_record("bx_refuse")
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        url, relay = f"http://127.0.0.1:{self.t3.port}/mcp", f"http://127.0.0.1:{record['remote_port']}/mcp"
+        marker = "MARKER-not-a-credential-0002"
+        server = json.dumps({"url": url, "headers": {"Authorization": "Bearer " + marker}})
+        real = boat_run.check_clean
+
+        def refuse_relay_url(data, credentials, what):
+            if data == relay.encode():
+                raise boat_run.RunError(f"{what} refused by the final check")
+            return real(data, credentials, what)
+
+        cases = {"argument": (["app-server", url], patch.object(boat_run, "check_clean", side_effect=refuse_relay_url)),
+                 "command": (["app-server", server], patch.object(boat_run, "provider_command",
+                                                                  return_value="codex --x=" + marker))}
+        for case, (argv, refusing) in cases.items():
+            with self.subTest(case=case), refusing, patch.object(sys, "argv", ["boat-provider", *argv]), \
+                    patch.dict(os.environ, {boat_run.RUN_ENV: "bx_refuse"}), \
+                    patch.object(provider.boat_relay, "ensure"), \
+                    patch.object(provider.boat_relay, "call", return_value={"ok": True}), \
+                    patch.object(provider.subprocess, "Popen", side_effect=AssertionError("boat ssh was launched")) \
+                    as popen, \
+                    patch("sys.stdout") as stdout, patch("sys.stderr") as stderr, \
+                    self.assertRaises(SystemExit) as exited:
+                provider.main()
+            self.assertEqual(exited.exception.code, 127)
+            popen.assert_not_called()
+            stdout.write.assert_not_called()
+            written = "".join(call.args[0] for call in stderr.write.call_args_list)
+            self.assertIn("refused" if case == "argument" else "still held a T3 credential", written)
+            self.assertNotIn(marker, written)
+            self.assertEqual(self.boat_ssh_calls(), [])
+            self.assertEqual(boat_run.providers("bx_refuse"), [])
+
+    def boat_ssh_calls(self):
+        path = self.boat / "calls"
+        return [c for c in map(json.loads, path.read_text().splitlines()) if c[0] == "ssh"] if path.exists() else []
+
     def test_the_exit_status_survives_a_provider_that_exits_while_t3_keeps_stdin_open(self):
         # T3 runs `--version` probes with standard input left open; a reader thread still waiting on it must not
         # turn the provider's exit into an interpreter abort (status 134).
@@ -1756,6 +1800,33 @@ class TranslationTests(unittest.TestCase):
             for clean in (b'{"x": 1,  "y":"\\u0041"}\n', b"plain\n", b'"text"', b"null\n"):
                 with self.subTest(clean=clean):
                     self.assertIs(boat_run.rewrite_line(clean, self.record, self.known()), clean)
+
+    def test_every_argument_passes_the_final_check_exactly_as_returned_t3s_own_mcp_url_included(self):
+        # Structural: whatever path the rewriting takes, every argument's output passes the final check once, and
+        # what was checked is exactly what is returned. T3's own MCP URL, in each spelling, has no shortcut.
+        relay = "http://127.0.0.1:47123/mcp"
+        args = [*sorted(boat_run.mcp_urls(3773)), "--model", "--x=" + self.SENTINEL,
+                json.dumps("http://localhost:3773/mcp"), json.dumps({"url": "http://127.0.0.1:3773/mcp"})]
+        real = boat_run.check_clean
+        for credentials in ({}, self.known()):
+            checked = []
+
+            def counting(data, known, what):
+                checked.append(data)
+                return real(data, known, what)
+
+            with self.subTest(credentials=bool(credentials)), \
+                    patch.object(boat_run, "check_clean", side_effect=counting):
+                out = [boat_run.rewrite_arg(arg, self.record, dict(credentials)) for arg in args]
+                self.assertEqual(out[:3], [relay] * 3)
+                self.assertEqual(json.loads(out[5]), relay)
+                self.assertEqual(json.loads(out[6]), {"url": relay})
+                self.assertEqual(checked, [arg.encode() for arg in out])
+        # A final check that refuses stops every argument, T3's URL first of all.
+        with patch.object(boat_run, "check_clean", side_effect=boat_run.RunError("refused by the final check")):
+            for arg in args:
+                with self.subTest(refused=arg), self.assertRaisesRegex(boat_run.RunError, "final check"):
+                    boat_run.rewrite_arg(arg, self.record, self.known())
 
     def test_a_refused_frame_is_never_written_and_ends_the_stream(self):
         opaque = self.known()[self.SENTINEL]

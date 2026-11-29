@@ -636,14 +636,15 @@ def rewrite_line(line, record, credentials):
 
 def rewrite_arg(arg, record, credentials):
     """One provider argument, rewritten like a frame and passed through the same final check; raises RunError
-    rather than pass a T3 token to the VM."""
-    if arg in mcp_urls(record["t3_port"]):
-        return f"http://127.0.0.1:{record['remote_port']}/mcp"
+    rather than pass a T3 token to the VM. There is no shortcut: every argument, T3's own MCP URL included, leaves
+    only through the final check, and exactly what was checked is returned."""
     out = arg
     try:
         if carries(arg.encode("utf-8", "surrogateescape"), credentials):
             value = decode(arg)
-            if value is not NOT_JSON:
+            if value is NOT_JSON:
+                out, _ = rewrite_value(arg, record, credentials)  # Plain text: T3's URL, or text holding a token.
+            else:
                 value, changed = rewrite_value(value, record, credentials)
                 if changed:
                     out = json.dumps(value, separators=(",", ":"))
