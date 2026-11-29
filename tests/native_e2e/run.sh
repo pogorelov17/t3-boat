@@ -109,7 +109,7 @@ in_coord t3 auth pairing create --ttl 10m --base-url "http://127.0.0.1:$PORT" --
   python3 -c 'import json,sys; print(json.load(sys.stdin)["pairUrl"], end="")' >"$E/pair-url"
 ui pair "$E/pair-url"
 
-log "scenario 1: the lead starts a Codex and a Claude worker in parallel and delegates to each"
+log "scenario 1: a generated scratch parent starts a Codex and a Claude worker in parallel and delegates to each"
 cat >"$E/task.txt" <<'TASK'
 Automated T3 Boat end-to-end test with a FAKE dummy value only. Do exactly the steps below and nothing else. Do not start, spawn or delegate to any agent.
 1. Call the T3 Code MCP tool `request_secret` exactly once with label='E2E dummy value (not a real secret)', reason='End-to-end test: a human types a dummy value; it is not used for anything', placeholder='FAKE-ONLY', delivery='file', clientRequestId='e2e-secret', timeoutMs=1800000.
@@ -120,17 +120,32 @@ python3 - "$E" "$CODEX_MODEL" "$CLAUDE_MODEL" "${NWT_FORCE_DELEGATION_FAILURE:-}
 import json, sys
 e, codex, claude, force = sys.argv[1:]
 task = open(e + "/task.txt").read()
-script = {"workers": [
+worker_script = {"workers": [
     {"title": "e2e-codex-worker", "start": ["--provider", "codex", "--model", codex, "--effort", "low"], "task": task},
     {"title": "e2e-claude-worker", "start": ["--provider", "claude", "--model", claude, "--effort", "low"], "task": task}]}
 if force:  # Forced failure: the Codex worker is delegated to a provider instance T3 does not have.
-    script["workers"][0]["unknown_instance"] = True
-open(e + "/prompt-start.txt", "w").write("Stub lead: start two native workers in parallel and delegate.\nSCRIPT:\n" + json.dumps(script))
+    worker_script["workers"][0]["unknown_instance"] = True
+scratch_message = "Stub lead: start two native workers in parallel and delegate.\nSCRIPT:\n" + json.dumps(worker_script)
+script = {"launch_scratch": {"title": "e2e-scratch-parent", "message": scratch_message,
+                             "clientRequestId": "e2e-scratch-parent"}}
+open(e + "/prompt-start.txt", "w").write("Stub lead: launch the E2E scratch parent.\nSCRIPT:\n" + json.dumps(script))
 PY
 docker cp "$E/prompt-start.txt" nwt-coord:/tmp/nwt-coord/prompt-start.txt
-PARENT=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-start.txt' |
+BOOTSTRAP_PARENT=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-start.txt' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')
-log "parent thread $PARENT"
+log "bootstrap parent thread $BOOTSTRAP_PARENT"
+deadline=$((SECONDS + 180))
+while :; do
+  in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/stub-lead-scratch.log" 2>/dev/null || : >"$E/stub-lead-scratch.log"
+  if grep -q ' t3_thread_launch ' "$E/stub-lead-scratch.log"; then
+    PARENT=$(python3 "$HERE/checks.py" scratch-parent "$E/stub-lead-scratch.log") || {
+      log "SCRATCH PARENT FAILED"; grep '^problem:' <<<"$PARENT" | tee -a "$E/evidence/run.log" || true; exit 1; }
+    break
+  fi
+  ((SECONDS < deadline)) || { log "TIMEOUT waiting for the scratch parent launch"; exit 1; }
+  sleep 3
+done
+log "scratch parent thread $PARENT"
 # The workers' startup, from the stub lead's log (checks.py startup), which holds each start's exit status and
 # T3's whole JSON-RPC response to each delegate_task. Each response is parsed whole: a child thread counts only from
 # a result T3 marked isError false, by its structuredContent's childThreadId; the two must differ. The wait ends as
@@ -302,6 +317,22 @@ completed() { # thread reply
 wait_for 600 "the shared child's reply" completed "$SHARED_CHILD" E2E_SHARED_DONE
 wait_for 600 "the crash child's reply" completed "$CRASH_CHILD" E2E_CRASH_READY
 for child in "$CODEX_CHILD" "$CLAUDE_CHILD"; do wait_for 300 "$child's completed run" completed "$child" "E2E_DONE status=saved"; done
+# This is the regression fixture: T3 itself generated one direct scratch child for the parent, delegation kept the
+# Codex child on that workspace, and the worker's unmodified shell command (no explicit workdir) reported it.
+views "$E/evidence/scratch-workspace.json" "$PARENT" "$CODEX_CHILD"
+python3 - "$E/evidence/scratch-workspace.json" "$PARENT" "$CODEX_CHILD" <<'PY' | tee -a "$E/evidence/run.log"
+import json, os, re, sys
+views, parent_id, child_id = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
+parent, child = views[parent_id], views[child_id]
+root = "/tmp/nwt-coord/home/.t3/scratch"
+cwd = parent.get("cwd")
+direct = isinstance(cwd, str) and os.path.dirname(cwd) == root and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", os.path.basename(cwd))
+same = child.get("cwd") == cwd
+default_exec = any(f" pwd={cwd} " in text for text in child.get("assistant", [])) if direct else False
+print("scratch workspace:", cwd if direct else "not a direct managed scratch child")
+print("Codex child kept scratch workspace:", same, "default exec cwd:", default_exec)
+sys.exit(0 if direct and same and default_exec else 1)
+PY
 sessions() { in_coord python3 /opt/nwt/harness/sessions.py "boat-$CODEX_VM" "boat-$CLAUDE_VM" "boat-$CRASH_VM" >"$1"; }
 # Both children of the Codex instance are bound to one live T3 session: one Codex app server serves both.
 views "$E/evidence/views-before-crash.json" "$CODEX_CHILD" "$SHARED_CHILD" "$CRASH_CHILD"

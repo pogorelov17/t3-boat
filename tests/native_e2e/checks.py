@@ -23,6 +23,8 @@ broken copies of the real evidence (negative controls), which must fail.
                                                    and 3 while they are still starting
   checks.py children STUB_LOG TITLE...             from the same parse, one `TITLE CHILD VM` line per worker once
                                                    all are delegated; exits 1, printing none, otherwise
+  checks.py scratch-parent STUB_LOG                 the one successful structured `t3_thread_launch` result from
+                                                   the bootstrap lead; prints only its scratch thread id
   checks.py threads VIEWS SPEC                     threads.mjs's view of each thread SPEC names ({THREAD: {title,
                                                    banner, reply}}): the error banner T3's client derives is
                                                    shown exactly when `banner` is true (and a clean thread has no
@@ -138,6 +140,7 @@ def mutation(kind, real, broken, vm):
 
 STARTED = re.compile(r"\S+ boat-worker start (\S+) vm (\S+) exit (-?\d+)")
 DELEGATED = re.compile(r"\S+ delegate_task (\S+) (.*)")
+LAUNCHED = re.compile(r"\S+ t3_thread_launch (.*)")
 VM_ID = re.compile(r"bx_[A-Za-z0-9]+")
 # A child thread ID as T3 0.1.11 hands it out (`thread:delegated-task:command%3Amcp%3A...`): one word of URL-safe
 # and percent-encoded characters, so `read title child vm` and the UI's URL take it as it is.
@@ -173,6 +176,28 @@ def child_thread(logged):
     if not isinstance(child, str) or not CHILD_ID.fullmatch(child):
         return None, "its structuredContent has no valid childThreadId"
     return child, None
+
+
+def scratch_parent(text):
+    """(thread id, problems) from exactly one complete, successful structured `t3_thread_launch` log line."""
+    complete = (text or "").split("\n")[:-1]
+    launched = [match[1] for line in complete if (match := LAUNCHED.fullmatch(line))]
+    if len(launched) != 1:
+        return None, [f"{len(launched)} scratch parent launch results, expected one"]
+    try:
+        message = json.loads(launched[0])
+    except ValueError:
+        return None, ["the scratch parent launch response is not JSON"]
+    if not isinstance(message, dict) or "error" in message:
+        return None, ["the scratch parent launch has no successful JSON-RPC response"]
+    result = message.get("result")
+    if not isinstance(result, dict) or result.get("isError") is not False:
+        return None, ["T3 did not mark the scratch parent launch successful"]
+    structured = result.get("structuredContent")
+    thread = structured.get("threadId") if isinstance(structured, dict) else None
+    if not isinstance(thread, str) or not CHILD_ID.fullmatch(thread):
+        return None, ["the scratch parent launch has no valid structured threadId"]
+    return thread, []
 
 
 def parse_startup(text, titles):
@@ -397,6 +422,13 @@ def main(argv):
             print("problem:", problem)
         for row in found:
             print(*row)
+        return 1 if problems else 0
+    elif len(argv) == 2 and argv[0] == "scratch-parent":
+        thread, problems = scratch_parent(read(argv[1]))
+        for problem in problems:
+            print("problem:", problem)
+        if thread is not None:
+            print(thread)
         return 1 if problems else 0
     elif len(argv) >= 2 and argv[0] == "startup":
         state, problems = startup(read(argv[1]), argv[2:])

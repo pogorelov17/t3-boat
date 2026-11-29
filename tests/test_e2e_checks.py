@@ -168,6 +168,13 @@ def delegated(title, child="thread-1", logged=None):
     return f"10:00:02 delegate_task {title} {logged if isinstance(logged, str) else json.dumps(logged)}\n"
 
 
+def launched(thread="thread-scratch-1", is_error=False, **fields):
+    result = {"content": [{"type": "text", "text": "scratch thread launched"}],
+              "structuredContent": {"threadId": thread, "status": "running"}, "isError": is_error}
+    result.update(fields)
+    return "10:00:00 t3_thread_launch " + json.dumps({"jsonrpc": "2.0", "id": 2, "result": result}) + "\n"
+
+
 def both(first="thread-1", second="thread-2"):
     return (started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0], first)
             + delegated(TITLES[1], second))
@@ -258,6 +265,28 @@ class StartupTests(unittest.TestCase):
                 state, problems = checks.startup(started(TITLES[1], status=status), TITLES)
                 self.assertEqual(state, "failed")
                 self.assertEqual(problems, [f"{TITLES[1]}: boat-worker start exited with status {status}"])
+
+
+class ScratchParentTests(unittest.TestCase):
+    def test_one_successful_structured_launch_names_the_scratch_parent(self):
+        self.assertEqual(checks.scratch_parent(launched()), ("thread-scratch-1", []))
+
+    def test_missing_repeated_partial_or_error_launches_fail_closed(self):
+        bad = {
+            "missing": "",
+            "partial": launched().rstrip("\n"),
+            "repeated": launched() + launched("thread-scratch-2"),
+            "reported error": launched(is_error=True),
+            "text only": launched(structuredContent=None),
+            "invalid id": launched("thread scratch"),
+            "rpc error": "10:00:00 t3_thread_launch " + json.dumps({
+                "jsonrpc": "2.0", "id": 2, "error": {"code": -32603, "message": "failed"}}) + "\n",
+        }
+        for name, text in bad.items():
+            with self.subTest(name=name):
+                thread, problems = checks.scratch_parent(text)
+                self.assertIsNone(thread)
+                self.assertTrue(problems)
 
     def test_nothing_yet_or_only_part_is_still_starting(self):
         partial = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0])

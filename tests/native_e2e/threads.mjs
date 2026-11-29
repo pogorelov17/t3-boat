@@ -36,6 +36,7 @@ export function summary(projection) {
   const failure = rootFailure(run, projection.turnItems ?? []);
   return {
     instance,
+    cwd: projection.thread.worktreePath,
     sessions: projection.providerSessions.map(({ id, providerInstanceId, status, lastError }) =>
       ({ id, providerInstanceId, status, lastError })),
     latestRun: run?.status ?? null,
