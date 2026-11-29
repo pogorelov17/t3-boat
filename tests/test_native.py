@@ -302,6 +302,44 @@ class RelayTests(NativeBase):
         self.assertEqual(credentials.token(live), "t-live")
         self.assertIsNone(credentials.token(stale))
 
+    def test_a_credential_is_revoked_at_its_next_use_once_its_process_has_exited(self):
+        credentials = boat_relay.Credentials()
+        child = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(child.kill)
+        opaque = boat_run.new_credential()
+        self.assertTrue(credentials.register(boat_run.identity(child.pid), {opaque: "t-child"}))
+        session = credentials.session_out(opaque, "upstream-1")
+        self.assertEqual((credentials.token(opaque), credentials.session_in(opaque, session)),
+                         ("t-child", "upstream-1"))
+        child.kill()
+        child.wait()
+        # No prune has run: the lookup itself finds the owner gone, and revokes the whole mapping.
+        self.assertIsNone(credentials.session_in(opaque, session))
+        self.assertIsNone(credentials.token(opaque))
+        self.assertIsNone(credentials.session_out(opaque, "upstream-2"))
+        self.assertEqual((credentials.upstream, credentials.sessions, credentials.owners), ({}, {}, {}))
+
+    def test_the_relay_refuses_a_credential_whose_process_has_exited_without_waiting_for_a_prune(self):
+        record = self.run_record()
+        relay = self.relay("bx_one")
+        relay.credentials.prune = lambda: None  # Only the lookup can revoke it here.
+        token = self.t3.issue("child-gone")
+        opaque = boat_run.new_credential()
+        script = ("import json, sys, time; sys.path.insert(0, sys.argv[1]); import boat_relay;"
+                  "print(json.dumps(boat_relay.call('bx_one', {'op': 'register', 'credentials': {sys.argv[2]: "
+                  "sys.argv[3]}})), flush=True); time.sleep(60)")
+        owner = subprocess.Popen([sys.executable, "-c", script, str(ROOT / "lib"), opaque, token],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(owner.kill)
+        self.assertTrue(json.loads(owner.stdout.readline())["ok"])
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        self.assertEqual(post(record["remote_port"], opaque, ping)[0], 200)
+        owner.kill()  # SIGKILL: the process never releases its credential itself.
+        owner.wait()
+        before = len(self.t3.requests)
+        self.assertEqual(post(record["remote_port"], opaque, ping)[0], 403)
+        self.assertEqual(len(self.t3.requests), before)
+
     def test_a_secret_file_reaches_the_vm_atomically_before_the_result_reaches_the_provider(self):
         for sse in (False, True):
             with self.subTest(sse=sse):

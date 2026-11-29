@@ -73,12 +73,15 @@ class Credentials:
     """Opaque credentials of the run's live provider processes, each mapped to that process's T3 token.
 
     An owner is a process incarnation (boat_run.identity): a credential dies with its process, and a later process
-    that reuses the PID never inherits it. Each credential has its own MCP sessions, also under opaque IDs.
+    that reuses the PID never inherits it. Every lookup checks that the owner still runs and revokes the owner's
+    whole mapping (credentials and sessions) as soon as it does not, so a credential of an exited process is never
+    used again, even before the periodic prune. Each credential has its own MCP sessions, also under opaque IDs.
     """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.owners = {}  # (pid, start, boot) -> set of opaque credentials
+        self.owner_of = {}  # opaque credential -> (pid, start, boot)
         self.upstream = {}  # opaque credential -> T3 token
         self.sessions = {}  # opaque credential -> {opaque session ID: T3 session ID}
 
@@ -86,12 +89,13 @@ class Credentials:
         key = (owner["pid"], owner["start"], owner["boot"])
         with self.lock:
             for opaque, token in mapping.items():
-                if opaque in self.upstream and opaque not in self.owners.get(key, ()):
+                if opaque in self.upstream and self.owner_of.get(opaque) != key:
                     return False  # Another process's credential.
             for opaque, token in mapping.items():
                 self.upstream[opaque] = token
                 self.sessions.setdefault(opaque, {})
                 self.owners.setdefault(key, set()).add(opaque)
+                self.owner_of[opaque] = key
         return True
 
     def release(self, owner):
@@ -102,26 +106,41 @@ class Credentials:
         for opaque in self.owners.pop(key, ()):
             self.upstream.pop(opaque, None)
             self.sessions.pop(opaque, None)
+            self.owner_of.pop(opaque, None)
+
+    @staticmethod
+    def _running(key):
+        return boat_run.same_process({"pid": key[0], "start": key[1], "boot": key[2]})
+
+    def _live(self, opaque):
+        """Whether `opaque` belongs to a process that still runs; revokes its owner's mapping when not. Locked."""
+        key = self.owner_of.get(opaque)
+        if key is None:
+            return False
+        if not self._running(key):
+            self._drop(key)
+            return False
+        return True
 
     def prune(self):
         with self.lock:
             for key in list(self.owners):
-                if not boat_run.same_process({"pid": key[0], "start": key[1], "boot": key[2]}):
+                if not self._running(key):
                     self._drop(key)
 
     def token(self, opaque):
         with self.lock:
-            return self.upstream.get(opaque)
+            return self.upstream.get(opaque) if self._live(opaque) else None
 
     def session_in(self, opaque, session):
         """The T3 session behind an opaque session ID this credential was given, else None."""
         with self.lock:
-            return self.sessions.get(opaque, {}).get(session)
+            return self.sessions.get(opaque, {}).get(session) if self._live(opaque) else None
 
     def session_out(self, opaque, upstream):
         """The opaque session ID that stands for T3's session `upstream` towards this credential."""
         with self.lock:
-            sessions = self.sessions.get(opaque)
+            sessions = self.sessions.get(opaque) if self._live(opaque) else None
             if sessions is None:
                 return None
             for mine, theirs in sessions.items():
