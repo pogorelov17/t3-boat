@@ -123,8 +123,36 @@ docker cp "$E/prompt-start.txt" nwt-coord:/tmp/nwt-coord/prompt-start.txt
 PARENT=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-start.txt' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')
 log "parent thread $PARENT"
-two_delegations() { [[ $(in_coord grep -c '^.* delegate_task ' /tmp/nwt-coord/stub-lead.log) == 2 ]]; }
-wait_for 600 "two delegations" two_delegations
+# The workers' startup, from the stub lead's log (checks.py startup). The wait ends as soon as a start or a
+# delegation failed, since no delegation can follow it. A failed or timed-out startup records, before the
+# coordinator is torn down, only the stage each run reached (stage.py: run state, instance in T3's settings, row in
+# T3's provider registry, provider process admitted), redacted, and fails the run. The stage says where a start
+# got to, not why.
+startup() {
+  in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/stub-lead-poll.log" 2>/dev/null || : >"$E/stub-lead-poll.log"
+  python3 "$HERE/checks.py" startup "$E/stub-lead-poll.log" e2e-codex-worker e2e-claude-worker >"$E/startup-poll.txt"
+}
+startup_failed() { # what
+  local named
+  log "STARTUP $1"
+  grep '^problem:' "$E/startup-poll.txt" | tee -a "$E/evidence/run.log" || true
+  named=$(grep -oE ' vm bx_[A-Za-z0-9]+ ' "$E/stub-lead-poll.log" | awk '{print $2}' | sort -u | tr '\n' ' ')
+  # shellcheck disable=SC2086 # One VM ID per word.
+  in_coord python3 /opt/nwt/harness/stage.py $named >"$E/evidence/startup-stage.txt" 2>/dev/null ||
+    echo "the stage could not be read" >>"$E/evidence/startup-stage.txt"
+  log "stage each run reached (redacted):"
+  tee -a "$E/evidence/run.log" <"$E/evidence/startup-stage.txt"
+  exit 1
+}
+deadline=$((SECONDS + 600))
+while :; do
+  rc=0; startup || rc=$?
+  case $rc in
+    0) break ;;
+    3) ((SECONDS < deadline)) || startup_failed "TIMEOUT waiting for two delegations"; sleep 3 ;;
+    *) startup_failed "FAILED: a worker cannot be delegated to (checks.py startup exit $rc)" ;;
+  esac
+done
 in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/evidence/stub-lead.log"
 CHILDREN=$(python3 - "$E/evidence/stub-lead.log" <<'PY'
 import re, sys

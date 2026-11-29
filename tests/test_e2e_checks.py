@@ -146,6 +146,58 @@ class MutationTests(unittest.TestCase):
             result = subprocess.run([*command, str(exact)], capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 2)  # No VM given.
 
+TITLES = ["e2e-codex-worker", "e2e-claude-worker"]
+DELEGATED = ('{"structuredContent": {"childThreadId": "%s", "status": "running"}}')
+
+
+def started(title, vm="bx_sim1", status=0):
+    return f"10:00:01 boat-worker start {title} vm {vm} exit {status}\n"
+
+
+def delegated(title, child="thread-1"):
+    return f"10:00:02 delegate_task {title} " + DELEGATED % child + "\n"
+
+
+class StartupTests(unittest.TestCase):
+    """The wait for the workers' delegations ends at once when a start or a delegation failed."""
+
+    def test_every_worker_delegated_with_its_child_thread_is_delegated(self):
+        text = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0]) + delegated(TITLES[1])
+        self.assertEqual(checks.startup(text, TITLES), ("delegated", []))
+
+    def test_a_start_that_exits_non_zero_fails_at_once_even_while_the_other_still_starts(self):
+        for status in (1, 2, 124, -9):
+            with self.subTest(status=status):
+                state, problems = checks.startup(started(TITLES[1], status=status), TITLES)
+                self.assertEqual(state, "failed")
+                self.assertEqual(problems, [f"{TITLES[1]}: boat-worker start exited with status {status}"])
+
+    def test_a_delegation_without_a_child_thread_fails(self):
+        text = started(TITLES[0]) + f'10:00:02 delegate_task {TITLES[0]} {{"error": "Exception()"}}\n'
+        self.assertEqual(checks.startup(text, TITLES),
+                         ("failed", [f"{TITLES[0]}: delegate_task returned no child thread"]))
+
+    def test_nothing_yet_or_only_part_is_still_starting(self):
+        for text in (None, "", started(TITLES[0]), started(TITLES[0]) + delegated(TITLES[0]),
+                     started(TITLES[0]) + started(TITLES[1]) + delegated(TITLES[0])):
+            with self.subTest(text=text):
+                self.assertEqual(checks.startup(text, TITLES), ("starting", []))
+        self.assertEqual(checks.startup("", []), ("failed", ["no expected workers"]))
+
+    def test_the_command_exits_0_delegated_1_failed_3_starting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "stub-lead.log"
+            command = [sys.executable, str(HARNESS / "checks.py"), "startup", str(log), *TITLES]
+            for text, status in ((started(TITLES[0]), 3), (started(TITLES[0], status=1), 1),
+                                 (started(TITLES[0]) + started(TITLES[1]) + delegated(TITLES[0])
+                                  + delegated(TITLES[1]), 0)):
+                log.write_text(text)
+                with self.subTest(status=status):
+                    self.assertEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, status)
+            log.unlink()
+            self.assertEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, 3)
+
+
 class CommandTests(unittest.TestCase):
     def run_checks(self, *args):
         return subprocess.run([sys.executable, str(HARNESS / "checks.py"), *args], capture_output=True, text=True,

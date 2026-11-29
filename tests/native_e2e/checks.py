@@ -16,6 +16,10 @@ broken copies of the real evidence (negative controls), which must fail.
                                                    row: KIND missing-row (the row removed) or unretired (its
                                                    retirement `retired` made `retirement-failed`); used to vet the
                                                    negative controls' inputs
+  checks.py startup STUB_LOG TITLE...              the stub lead's log of the workers' startup: exits 0 once every
+                                                   worker was delegated to its child thread, 1 as soon as a start
+                                                   exited non-zero or a delegation came back without a child thread
+                                                   (no delegation can follow), and 3 while they are still starting
 """
 import re
 import sys
@@ -114,6 +118,33 @@ def mutation(kind, real, broken, vm):
     return []
 
 
+STARTED = re.compile(r"\S+ boat-worker start (\S+) vm \S+ exit (-?\d+)")
+DELEGATED = re.compile(r"\S+ delegate_task (\S+) (.*)")
+
+
+def startup(text, titles):
+    """(state, problems) of the workers' startup from the stub lead's log: "delegated" once every title was
+    delegated to a child thread, "failed" as soon as one cannot be (its start exited non-zero, or its delegation
+    returned no child thread), else "starting". Missing log text is "starting": the stub has logged nothing yet."""
+    if not titles:
+        return "failed", ["no expected workers"]
+    exits, delegations = {}, {}
+    for line in (text or "").splitlines():
+        if match := STARTED.fullmatch(line):
+            exits[match[1]] = int(match[2])
+        elif match := DELEGATED.fullmatch(line):
+            delegations[match[1]] = "childThreadId" in match[2]
+    problems = []
+    for title in titles:
+        if exits.get(title, 0) != 0:
+            problems.append(f"{title}: boat-worker start exited with status {exits[title]}")
+        elif delegations.get(title) is False:
+            problems.append(f"{title}: delegate_task returned no child thread")
+    if problems:
+        return "failed", problems
+    return ("delegated" if all(delegations.get(title) for title in titles) else "starting"), []
+
+
 def read(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -146,6 +177,12 @@ def main(argv):
         problems = relay_log(read(argv[1]))
     elif len(argv) >= 2 and argv[0] == "absent":
         problems = absent(read(argv[1]), argv[2:])
+    elif len(argv) >= 2 and argv[0] == "startup":
+        state, problems = startup(read(argv[1]), argv[2:])
+        for problem in problems:
+            print("problem:", problem)
+        print(state.upper(), " ".join(argv[2:]))
+        return {"delegated": 0, "failed": 1}.get(state, 3)
     else:
         print(__doc__, file=sys.stderr)
         return 2
