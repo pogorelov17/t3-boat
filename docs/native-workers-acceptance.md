@@ -26,7 +26,9 @@ docker exec t3-boat-native boat forward --help | grep -- --reverse
 ```
 
 Pass: the last command prints the `--reverse` option. If it does not, the bundled Boat CLI is too old for native
-runs: stop and report it.
+runs: stop and report it. With `--reverse`, Boat's `--local` is the port that listens inside the VM and `--remote`
+the port on this server (its help text describes them the other way round); the relay checks the forward event
+Boat prints and refuses a forward whose ports differ, so step 4 verifies the real semantics.
 
 ## 2. Set up with both providers
 
@@ -71,15 +73,15 @@ docker exec t3-boat-native boat ssh $VM 'curl -s -m 5 -o /dev/null -w "%{http_co
 docker exec t3-boat-native boat ssh $VM 'ls -l /data/.t3/userdata/secrets/files'
 ```
 
-Pass: each relay log shows one `reverse forward started` (no restarts while healthy) and one `delivered secret
-file` line naming a different file; the lead's `defaultModelSelection` and its `codex`/`claudeAgent` instances
+Pass: each relay log shows one `reverse forward started` and one `reverse forward ready` (no restarts while
+healthy, no `reverse forward refused`) and one `delivered secret file` line naming a different file; the lead's `defaultModelSelection` and its `codex`/`claudeAgent` instances
 are unchanged (no `config.binaryPath`); the probes print `403`, `404`, and `000` or `unreachable` (nothing on the VM answers on T3's own port); each VM lists only its own
 delivery file, mode `-rw-------`.
 
 ## 5. Release, then reopen
 
 Ask the lead: "Copy both results into this chat, then release both workers." Pass when the lead ran
-`boat-worker stop` for both VMs, `boat-worker list` shows both `deleted` with a deletion operation, `boat list`
+`boat-worker stop` for both VMs, `boat-worker list` shows both `deleted`, `retired` and `deleted:bdop_…`, `boat list`
 no longer lists them, the two instances remain in settings with `"enabled": false`, and both rows still open
 their full transcripts, including the secret cards. Expected with T3 0.1.11: the released Codex child can show
 "The provider event stream closed unexpectedly: the provider process exited with code 0". T3 keeps a Codex app
@@ -94,7 +96,12 @@ transcript is not affected. A code other than 0 there is a failure.
 ## 7. Failure paths (optional)
 
 - Delete one VM in the Boat dashboard while its child waits on a secret card: the child fails, and
-  `boat-worker stop VM` still retires the run (its deletion step reports the VM state).
+  `boat-worker stop VM` still retires the run; `boat-worker list` shows `retired` and the deletion state Boat
+  reported. If the deletion is not confirmed, the command exits non-zero; running it again resumes the same
+  deletion operation and never requests the retirement or a confirmed deletion twice.
+- Ask the lead to start a worker whose brief asks it to call `t3_thread_list` or `t3_project_list` (read-only
+  tools of T3): the child receives a "not available to a Boat worker" tool error, its relay log shows `refused an
+  MCP request`, and no other thread or project appears in its transcript.
 - `boat-worker start --linked` from the stub still prints a linked environment ID and worker project folder.
 
 Clean up with `docker rm -f t3-boat-native && docker volume rm t3-boat-native-data`, and check `boat list`.
