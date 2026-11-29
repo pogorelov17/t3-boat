@@ -223,8 +223,7 @@ def create_vm(name, environment):
     if vm is None:
         vm = find_created_by_name(name)
     if result.returncode:
-        return vm, RuntimeError(f"Boat creation failed with exit status {result.returncode}; worker {vm} is "
-                                "deleted")
+        return vm, RuntimeError(f"Boat creation failed with exit status {result.returncode}")
     return vm, None
 
 
@@ -233,7 +232,9 @@ def provision(name, environment):
     vm, failure = create_vm(name, environment)
     if failure is not None:
         subprocess.run(["boat", "delete", "--yes", vm], check=True)
-        raise failure
+        if isinstance(failure, KeyboardInterrupt):
+            raise failure
+        raise RuntimeError(f"{failure}; worker {vm} deleted")
     return vm
 
 
