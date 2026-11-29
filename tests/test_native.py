@@ -738,7 +738,7 @@ class StartStopTests(NativeBase):
         for process in (stubborn, polite):
             boat_run.track("bx_run", process.pid)
         procs = boat_run.run_dir("bx_run") / "procs"
-        # Records that must never lead to a signal: a bare PID from an older version, and a PID that another
+        # Records that must never lead to a signal: a bare PID without its identity, and a PID that another
         # process now holds (same PID, another start time). Both name a live bystander.
         (procs / str(bystanders[0].pid)).touch()
         reused = boat_run.identity(bystanders[1].pid)
@@ -755,7 +755,7 @@ class StartStopTests(NativeBase):
         self.assertEqual(boat_run.providers("bx_run"), [])
         self.assertFalse((procs / str(bystanders[1].pid)).exists())  # A reused PID's record is dropped.
         self.assertFalse((procs / "999999999").exists())
-        self.assertEqual(boat_run.legacy_providers("bx_run"), [bystanders[0].pid])
+        self.assertEqual(boat_run.unverified_providers("bx_run"), [bystanders[0].pid])
         self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
 
     def test_signals_go_only_to_the_recorded_incarnation_through_a_pidfd(self):

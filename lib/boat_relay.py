@@ -622,7 +622,7 @@ def record_relay(folder, pid):
 def stop(vm, base=None, wait=10):
     """Stop the run's relay, if one runs; it also stops on its own once the run has ended.
 
-    Only the recorded relay incarnation is signalled, through a pidfd. A bare PID from an older version is never
+    Only the recorded relay incarnation is signalled, through a pidfd. A bare PID without its identity is never
     signalled: that relay still stops by itself within seconds once its run is no longer active.
     """
     folder = boat_run.run_dir(vm, base)

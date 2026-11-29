@@ -134,7 +134,7 @@ def _provider_records(vm, base):
 
 def providers(vm, base=None):
     """The run's provider processes still running here, as identities. A record whose process has exited, or whose
-    PID another process now holds, is removed. A bare PID (an older record) is never trusted: see legacy_providers."""
+    PID another process now holds, is removed. A bare PID is never trusted: see unverified_providers."""
     alive = []
     for path, record in _provider_records(vm, base):
         if record is None:
@@ -146,8 +146,8 @@ def providers(vm, base=None):
     return alive
 
 
-def legacy_providers(vm, base=None):
-    """PIDs of bare process records an older version wrote, whose PID is in use. Nothing can tell whether that is
+def unverified_providers(vm, base=None):
+    """PIDs of bare process records (a PID without its identity) whose PID is in use. Nothing can tell whether that is
     still the provider, so they are reported and never signalled; records of unused PIDs are removed."""
     found = []
     for path, record in _provider_records(vm, base):
