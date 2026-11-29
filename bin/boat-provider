@@ -40,8 +40,8 @@ def main():
     owner = os.getpid()
     credentials = {}  # T3's MCP token -> this process's opaque credential; only the latter reaches the VM.
     registered = set()
-    args = [boat_run.rewrite_arg(arg, record, credentials) for arg in sys.argv[1:]]
     try:
+        args = [boat_run.rewrite_arg(arg, record, credentials) for arg in sys.argv[1:]]
         boat_relay.ensure(vm)
     except boat_run.RunError as error:
         fail(str(error))
@@ -74,7 +74,10 @@ def main():
                 with writing:
                     child.stdin.write(line)
                     child.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError, TypeError, boat_run.RunError):
+        except boat_run.RunError as error:
+            # Fail closed: the frame is not sent, and the provider's input ends, as when T3 closes the session.
+            sys.stderr.write(f"T3 Boat worker: {error}\n")
+        except (BrokenPipeError, OSError, ValueError, TypeError):
             pass
         finally:
             end_input()

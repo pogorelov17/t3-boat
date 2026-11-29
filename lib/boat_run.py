@@ -418,17 +418,43 @@ def rewrite(value, record, credentials):
                     walk(item)
 
     def scrub(node):
-        """Replace every remaining occurrence of a known T3 token, in any string, by its opaque credential."""
+        """Replace every remaining occurrence of a known T3 token, in any string, key or value, by its opaque
+        credential. A key that would then equal another key of the same object fails closed: merging the two would
+        change what the frame says, so the frame is refused instead."""
         nonlocal changed
-        items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
-        for key, item in list(items):
-            if isinstance(item, str):
-                clean = scrub_text(item, credentials)
-                if clean != item:
-                    node[key] = clean
-                    changed = True
-            else:
-                scrub(item)
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                if isinstance(item, str):
+                    clean = scrub_text(item, credentials)
+                    if clean != item:
+                        node[index] = clean
+                        changed = True
+                else:
+                    scrub(item)
+        elif isinstance(node, dict):
+            items = list(node.items())
+            if not any(scrub_text(key, credentials) != key for key, _ in items):
+                for key, item in items:
+                    if isinstance(item, str):
+                        clean = scrub_text(item, credentials)
+                        if clean != item:
+                            node[key] = clean
+                            changed = True
+                    else:
+                        scrub(item)
+                return
+            node.clear()
+            for key, item in items:
+                clean_key = scrub_text(key, credentials)
+                if clean_key in node:
+                    raise RunError("a frame from T3 holds a T3 credential in an object key that would collide with "
+                                   "another key once replaced; it was not passed to the VM")
+                if isinstance(item, str):
+                    item = scrub_text(item, credentials)
+                else:
+                    scrub(item)
+                node[clean_key] = item
+            changed = True
 
     walk(value)
     if credentials:
@@ -444,37 +470,54 @@ def scrub_text(text, credentials):
 
 
 def carries(data, credentials):
-    """Whether `data` (bytes) may name T3's MCP endpoint or contain a known T3 token, so it must be decoded."""
-    return b"/mcp" in data or any(token.encode() in data for token in credentials)
+    """Whether `data` (bytes) may name T3's MCP endpoint or contain a known T3 token, so it must be decoded. Any
+    JSON escape counts too, since an escaped character can spell either in a form no byte search finds."""
+    return b"mcp" in data or b"\\" in data or any(token.encode() in data for token in credentials)
+
+
+def leaks(text, credentials):
+    return any(token in text for token in credentials)
 
 
 def rewrite_line(line, record, credentials):
-    """One newline-delimited frame from T3 to the provider, rewritten when it names T3's MCP endpoint."""
+    """One newline-delimited frame from T3 to the provider, rewritten when it names T3's MCP endpoint or holds a
+    known T3 token. Raises RunError, so the frame is never sent, when a T3 token would still reach the VM."""
     if not carries(line, credentials):
         return line
     try:
         value = json.loads(line)
     except ValueError:
         value = None
-    if value is None or not rewrite(value, record, credentials):
-        if any(token.encode() in line for token in credentials):
-            # Not JSON, yet it holds T3's token: never pass it on as it is.
-            return scrub_text(line.decode("utf-8", "replace"), credentials).encode()
+    if value is None:
+        if not leaks(line.decode("utf-8", "replace"), credentials):
+            return line
+        # Not JSON, yet it holds T3's token: never pass it on as it is.
+        out = scrub_text(line.decode("utf-8", "replace"), credentials).encode()
+    elif rewrite(value, record, credentials):
+        out = json.dumps(value, separators=(",", ":")).encode() + (b"\n" if line.endswith(b"\n") else b"")
+    else:
         return line
-    return json.dumps(value, separators=(",", ":")).encode() + (b"\n" if line.endswith(b"\n") else b"")
+    if leaks(out.decode("utf-8", "replace"), credentials):
+        raise RunError("a frame from T3 still held a T3 credential after rewriting; it was not passed to the VM")
+    return out
 
 
 def rewrite_arg(arg, record, credentials):
+    """One provider argument, rewritten like a frame; raises RunError rather than pass a T3 token to the VM."""
     if arg in mcp_urls(record["t3_port"]):
         return f"http://127.0.0.1:{record['remote_port']}/mcp"
-    if "/mcp" in arg and arg.lstrip().startswith(("{", "[")):
+    out = arg
+    if arg.lstrip().startswith(("{", "[")) and carries(arg.encode(), credentials):
         try:
             value = json.loads(arg)
         except ValueError:
             value = None
         if value is not None and rewrite(value, record, credentials):
-            return json.dumps(value, separators=(",", ":"))
-    return scrub_text(arg, credentials)
+            out = json.dumps(value, separators=(",", ":"))
+    out = scrub_text(out, credentials)
+    if leaks(out, credentials):
+        raise RunError("an argument from T3 still held a T3 credential after rewriting; it was not passed to the VM")
+    return out
 
 
 def provider_command(record, args, cwd, environ):

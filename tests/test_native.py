@@ -496,6 +496,38 @@ class WrapperTests(NativeBase):
                 ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
                 self.assertEqual(post(record["remote_port"], credential, ping)[0], 403)
 
+    def test_a_frame_that_cannot_be_made_credential_free_ends_the_input_and_never_reaches_the_vm(self):
+        record = self.run_record("bx_closed")
+        self.addCleanup(boat_relay.stop, "bx_closed")
+        self.fake_cli("codex")
+        token = self.t3.issue("child-closed")
+        start = {"id": 2, "method": "thread/start", "params": {"config": {"mcp_servers.t3-code": {
+            "url": f"http://127.0.0.1:{self.t3.port}/mcp", "http_headers": {"Authorization": "Bearer " + token}}}}}
+        process = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.home,
+                                   env=dict(os.environ, **{boat_run.RUN_ENV: "bx_closed"}))
+        process.stdin.write(json.dumps(start).encode() + b"\n")
+        process.stdin.flush()
+        home = self.boat / "bx_closed" / "home"
+        deadline = time.monotonic() + 30
+        while not any(f.read_text() for f in home.glob("stdin-*")):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        (stdin_file,) = home.glob("stdin-*")
+        (opaque,) = re.findall(r"Bearer (t3b_[A-Za-z0-9_-]{43})", stdin_file.read_text())
+        # T3's token as a key next to the key it would become: refused, and nothing after it is sent either.
+        process.stdin.write(json.dumps({"x": {token: 1, opaque: 2}}).encode() + b"\n" + b'{"after":1}\n')
+        process.stdin.flush()
+        out, err = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 0, err)
+        self.assertEqual(out, b"provider-output\n")
+        self.assertIn(b"T3 Boat worker: a frame from T3 holds a T3 credential in an object key", err)
+        self.assertNotIn(token.encode(), err)
+        sent = stdin_file.read_text()
+        self.assertEqual(len(sent.splitlines()), 1)
+        self.assertNotIn(token, sent)
+        self.assertNotIn("after", sent)
+
     def test_the_exit_status_survives_a_provider_that_exits_while_t3_keeps_stdin_open(self):
         # T3 runs `--version` probes with standard input left open; a reader thread still waiting on it must not
         # turn the provider's exit into an interpreter abort (status 134).
@@ -1028,6 +1060,37 @@ class TranslationTests(unittest.TestCase):
         argument = json.dumps({"mcpServers": {"t3-code": frame["c"]}})
         self.assertIn(relay, boat_run.rewrite_arg(argument, self.record, tokens))
         self.assertEqual(boat_run.rewrite_arg("--model", self.record, tokens), "--model")
+
+    def test_a_known_t3_token_is_removed_from_keys_and_escaped_text_and_a_collision_fails_closed(self):
+        url = "http://127.0.0.1:3773/mcp"
+        tokens = {}
+        frame = {"server": {"url": url, "headers": {"Authorization": "Bearer abc"}}, "abc": {"x-abc-y": "abc"}}
+        out = boat_run.rewrite_line(json.dumps(frame).encode() + b"\n", self.record, tokens)
+        opaque = tokens["abc"]
+        self.assertNotIn(b"abc", out)
+        self.assertEqual(json.loads(out)[opaque], {f"x-{opaque}-y": opaque})
+        self.assertEqual(list(json.loads(out)), ["server", opaque])  # Order is kept.
+        # Later frames: the known token as a key only, and JSON-escaped forms of the token or of T3's URL.
+        for line in (b'{"abc":1}\n', b'{"\\u0061bc":1}\n', b'{"x":"\\u0061bc"}\n', b'["a\\u0062c"]\n'):
+            with self.subTest(line=line):
+                out = boat_run.rewrite_line(line, self.record, tokens)
+                self.assertNotIn("abc", json.loads(out) if isinstance(json.loads(out), list) else
+                                 json.dumps(json.loads(out)))
+                self.assertIn(opaque, json.dumps(json.loads(out)))
+        fresh = {}
+        escaped = json.dumps({"url": url, "headers": {"Authorization": "Bearer xyz"}}).replace("/", "\\/").encode()
+        out = boat_run.rewrite_line(escaped, self.record, fresh)
+        self.assertEqual(json.loads(out)["url"], "http://127.0.0.1:47123/mcp")
+        self.assertNotIn(b"xyz", out)
+        # A key that would become another key once the token is replaced: the frame is refused, never merged.
+        for collision in ({"abc": 1, opaque: 2}, {opaque: 1, "abc": 2}, {"k": {"abc": 1, opaque: 2}},
+                          {"k": [{"x-abc": 1, f"x-{opaque}": 2}]}):
+            with self.subTest(collision=collision), self.assertRaises(boat_run.RunError) as caught:
+                boat_run.rewrite_line(json.dumps(collision).encode(), self.record, tokens)
+            self.assertNotIn("abc", str(caught.exception))
+        self.assertNotIn("abc", boat_run.rewrite_arg(json.dumps({"abc": {"url": url}}), self.record, tokens))
+        with self.assertRaises(boat_run.RunError):
+            boat_run.rewrite_arg(json.dumps({"abc": 1, opaque: 2}), self.record, tokens)
 
     def test_the_vm_command_keeps_arguments_and_passes_only_listed_safe_variables(self):
         record = {"provider": "claudeAgent"}
