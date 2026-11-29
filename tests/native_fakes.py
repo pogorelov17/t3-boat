@@ -59,6 +59,10 @@ if args[0] == "forward":
         upstream = socket.create_connection(("127.0.0.1", coord_port))
         threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
         threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+if args[0] == "new":
+    # What `boat new --json` prints and its exit status, as the test sets them.
+    sys.stdout.write(os.environ.get("FAKE_BOAT_NEW_OUTPUT", ""))
+    sys.exit(int(os.environ.get("FAKE_BOAT_NEW_STATUS", "0")))
 if args[0] == "delete":
     (root / args[2]).mkdir(parents=True, exist_ok=True); (root / args[2] / "gone").touch()
     print(json.dumps({"operation": {"id": "bdop_1", "targetId": args[2], "kind": "sandbox", "status": "completed"}}))

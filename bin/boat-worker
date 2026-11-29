@@ -199,16 +199,17 @@ def find_created_by_name(name):
     raise RuntimeError(f"Could not resolve the creation outcome. Check Boat for VM named {name}")
 
 
-def provision(name, environment):
+def create_vm(name, environment):
+    """Ask Boat for a VM: (VM ID, failure). The ID comes from Boat's events even when `boat new` exits non-zero
+    after it created the VM, else from a lookup by name; `failure` is the exception to raise once that VM has been
+    dealt with (None when the VM is ready). Raises only when no VM can be identified."""
     try:
         result = subprocess.run(
             ["boat", "new", "--json", "--type", "small", "--ttl", "3600", "--no-snapshots",
              "--name", name, "--environment", environment], stdout=subprocess.PIPE, text=True,
         )
-    except KeyboardInterrupt:
-        vm = find_created_by_name(name)
-        subprocess.run(["boat", "delete", "--yes", vm], check=True)
-        raise
+    except KeyboardInterrupt as interrupt:
+        return find_created_by_name(name), interrupt
     vm = None
     for line in result.stdout.splitlines():
         try:
@@ -222,8 +223,17 @@ def provision(name, environment):
     if vm is None:
         vm = find_created_by_name(name)
     if result.returncode:
+        return vm, RuntimeError(f"Boat creation failed with exit status {result.returncode}; worker {vm} is "
+                                "deleted")
+    return vm, None
+
+
+def provision(name, environment):
+    """A ready VM for a linked worker or a check; a VM whose creation failed is deleted before this raises."""
+    vm, failure = create_vm(name, environment)
+    if failure is not None:
         subprocess.run(["boat", "delete", "--yes", vm], check=True)
-        raise RuntimeError(f"Boat creation failed; worker {vm} deleted")
+        raise failure
     return vm
 
 
@@ -639,8 +649,13 @@ def roll_back(record):
     try:
         confirm_deletion(record)
     except BaseException as error:
-        print(f"Warning: the deletion of {vm} is not confirmed ({error}). Run: boat-worker stop {vm}",
-              file=sys.stderr)
+        if (boat_run.run_dir(vm) / "run.json").is_file():
+            print(f"Warning: the deletion of {vm} is not confirmed ({error}). Run: boat-worker stop {vm}",
+                  file=sys.stderr)
+        else:
+            print(f"Warning: {vm} was not deleted, since this server cannot record its deletion ({error}). Delete "
+                  f"it with: boat delete --yes {vm} (Boat also ends it when its one-hour TTL expires)",
+                  file=sys.stderr)
     for problem in problems:
         print(f"Warning: cleanup of {vm} on this server: {problem}. Run: boat-worker stop {vm}", file=sys.stderr)
     try:
@@ -657,13 +672,17 @@ def start_native(role=None, instance=None, provider=None, model=None, effort=Non
     script = native_bootstrap(selector["provider"], note, str(workspace), str(boat_run.secrets_dir()), origin)
     name = "t3-worker-" + uuid.uuid4().hex[:12]
     print(f"Creating Boat worker {name} for {label}", flush=True)
-    vm = provision(name, environment)
+    vm, failure = create_vm(name, environment)
     print(f"Boat ID: {vm}", flush=True)
     record = {"vm": vm, "instance": boat_run.instance_id(vm), "provider": selector["provider"], "state": "starting"}
     try:
         record = boat_run.new_record(vm, selector["provider"], selector.get("model"), selector["effort"], label,
                                      workspace, role)
-        boat_run.save(record)  # Recorded before anything runs on the VM, so a failed start can always be undone.
+        # Recorded before anything else happens to the VM, even when its creation failed, so the rollback below
+        # is tracked and a `boat-worker stop` can always finish it.
+        persist(record)
+        if failure is not None:
+            raise failure
         try:
             output("boat", "ssh", vm, RUN_STDIN, stdin=script)
         except subprocess.CalledProcessError as error:

@@ -683,7 +683,7 @@ class StartStopTests(NativeBase):
             return ""
 
         printed = []
-        with patch.object(worker, "provision", return_value="bx_run"), \
+        with patch.object(worker, "create_vm", return_value=("bx_run", None)), \
                 patch.object(worker, "output", side_effect=output), \
                 patch.object(worker.boat_relay, "ensure") as ensure, \
                 patch.object(worker, "wait_for_tunnel") as tunnel, \
@@ -753,7 +753,7 @@ class StartStopTests(NativeBase):
                                 ({"provider": "codex"}, "together"),
                                 ({"provider": "pi", "model": "m", "effort": "e"}, "--provider must be one of"),
                                 ({"provider": "codex", "model": "a b", "effort": "e"}, "not a model")]:
-            with self.subTest(kwargs=kwargs), patch.object(worker, "provision") as provision, \
+            with self.subTest(kwargs=kwargs), patch.object(worker, "create_vm") as provision, \
                     self.assertRaisesRegex(ValueError, message):
                 worker.start_native(**kwargs)
             provision.assert_not_called()
@@ -804,7 +804,7 @@ class StartStopTests(NativeBase):
                 with deleting, failing, patch("sys.stderr"), \
                         patch.object(worker.boat_relay, "stop", side_effect=OSError("relay folder gone")), \
                         patch.object(worker.boat_run, "remove_instance", side_effect=boat_run.RunError("settings")), \
-                        patch.object(worker, "provision", return_value="bx_run"), \
+                        patch.object(worker, "create_vm", return_value=("bx_run", None)), \
                         patch.object(worker.boat_relay, "ensure"), patch("builtins.print"), \
                         self.assertRaisesRegex(RuntimeError, "setup on bx_run failed|no tunnel"):
                     worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
@@ -814,6 +814,64 @@ class StartStopTests(NativeBase):
                 self.assertEqual(record["retirement"]["status"], "failed")
                 self.assertTrue(any("relay folder gone" in p for p in record["retirement"]["problems"]))
                 self.assertEqual(record["state"], "ended")  # Not "deleted": the local part is still to retry.
+
+    def test_a_vm_that_boat_created_before_its_creation_failed_is_recorded_and_its_deletion_confirmed(self):
+        self.apply("codex")
+        events = [{"event": "created", "id": "bx_half"}, {"event": "error", "error": "the VM did not become ready"}]
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = "".join(json.dumps(event) + "\n" for event in events)
+        os.environ["FAKE_BOAT_NEW_STATUS"] = "1"
+        deleting, calls = self.deletions(("pending", "bdop_12"))
+        saved = []
+        real = boat_run.save
+        with deleting, patch.object(worker.boat_run, "save", side_effect=lambda r, b=None: (saved.append(dict(r)),
+                                                                                           real(r, b))), \
+                patch.object(worker.boat_relay, "stop"), patch("builtins.print"), patch("sys.stderr"), \
+                self.assertRaisesRegex(RuntimeError, "Boat creation failed"):
+            worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+        self.assertEqual(saved[0]["vm"], "bx_half")  # Recorded before the rollback asked Boat for anything.
+        self.assertNotIn("deletion", saved[0])
+        self.assertEqual(calls, [("bx_half", None)])
+        record = boat_run.load("bx_half")
+        self.assertEqual((record["deletion"]["status"], record["deletion"]["operation"]), ("pending", "bdop_12"))
+        boat_calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+        self.assertFalse(any(call[0] == "delete" for call in boat_calls), boat_calls)  # Only the tracked deletion.
+        # The unconfirmed rollback is retryable: stop resumes the recorded operation.
+        deleting, calls = self.deletions(("completed", "bdop_12"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_half")
+        self.assertEqual(calls, [("bx_half", "bdop_12")])
+        self.assertEqual(boat_run.load("bx_half")["state"], "deleted")
+
+    def test_a_start_whose_vm_cannot_be_recorded_requests_no_untracked_deletion_and_says_so(self):
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_nosave"}) + "\n"
+        deleting, calls = self.deletions(("completed", "bdop_14"))
+        saving, _ = self.saving(lambda record, _: True)
+        with deleting, saving, patch.object(worker, "PERSIST_DELAY", 0), patch.object(worker.boat_relay, "stop"), \
+                patch("builtins.print") as printed, \
+                self.assertRaisesRegex(boat_run.RunError, "cannot save the run record of bx_nosave"):
+            worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+        self.assertEqual(calls, [])
+        warned = " ".join(str(call.args[0]) for call in printed.call_args_list if call.kwargs.get("file"))
+        self.assertIn("boat delete --yes bx_nosave", warned)
+
+    def test_an_interrupted_creation_records_the_vm_boat_made_and_rolls_it_back(self):
+        self.apply("codex")
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if command[:2] == ["boat", "new"]:
+                raise KeyboardInterrupt
+            return real(command, *args, **kwargs)
+
+        deleting, calls = self.deletions(("completed", "bdop_13"))
+        with deleting, patch.object(worker.subprocess, "run", side_effect=run), \
+                patch.object(worker, "find_created_by_name", return_value="bx_cut"), \
+                patch.object(worker.boat_relay, "stop"), patch("builtins.print"), patch("sys.stderr"), \
+                self.assertRaises(KeyboardInterrupt):
+            worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+        self.assertEqual(calls, [("bx_cut", None)])
+        self.assertEqual(boat_run.load("bx_cut")["state"], "deleted")
 
     def test_an_unconfirmed_rollback_deletion_is_recorded_and_stop_resumes_that_operation(self):
         self.apply("codex")
@@ -1144,7 +1202,7 @@ class StartStopTests(NativeBase):
         self.apply("codex")
         secret = "ghp_" + "S3cr3t" * 6
         for origin in (f"https://user:{secret}@github.com/o/r.git", f"https://github.com/o/r.git?access_token={secret}"):
-            with self.subTest(origin=origin), patch.object(worker, "provision") as provision, \
+            with self.subTest(origin=origin), patch.object(worker, "create_vm") as provision, \
                     patch("builtins.print") as printed:
                 subprocess.run(["git", "config", "remote.origin.url", origin], cwd=self.stub, check=True)
                 with self.assertRaises((ValueError, RuntimeError)) as caught:
