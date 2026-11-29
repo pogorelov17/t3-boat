@@ -136,7 +136,8 @@ startup_failed() { # what
   local named
   log "STARTUP $1"
   grep '^problem:' "$E/startup-poll.txt" | tee -a "$E/evidence/run.log" || true
-  named=$(grep -oE ' vm bx_[A-Za-z0-9]+ ' "$E/stub-lead-poll.log" | awk '{print $2}' | sort -u | tr '\n' ' ')
+  # A start that failed before Boat made its VM names none; no match must not end the script before the record.
+  named=$( { grep -oE ' vm bx_[A-Za-z0-9]+ ' "$E/stub-lead-poll.log" || true; } | awk '{print $2}' | sort -u | tr '\n' ' ')
   # shellcheck disable=SC2086 # One VM ID per word.
   in_coord python3 /opt/nwt/harness/stage.py $named >"$E/evidence/startup-stage.txt" 2>/dev/null ||
     echo "the stage could not be read" >>"$E/evidence/startup-stage.txt"
