@@ -87,6 +87,65 @@ class LogTests(unittest.TestCase):
         self.assertEqual(checks.absent("x", []), ["no forbidden strings given"])
 
 
+
+class MutationTests(unittest.TestCase):
+    """The negative-control inputs must be exactly the real evidence with one change to the first run's row."""
+    REAL = GOOD.encode()
+    FIRST, OTHER = VMS
+
+    def lines(self, vm=None, retirement=None):
+        return [row(v, retirement=retirement or "retired") if v == vm else row(v) for v in VMS]
+
+    def missing(self, vm):
+        return "".join(line + "\n" for line, v in zip(self.lines(), VMS) if v != vm).encode()
+
+    def unretired(self, vm):
+        return "".join(line + "\n" for line in self.lines(vm, "retirement-failed")).encode()
+
+    def test_the_exact_change_to_the_first_run_passes(self):
+        self.assertEqual(checks.mutation("missing-row", self.REAL, self.missing(self.FIRST), self.FIRST), [])
+        self.assertEqual(checks.mutation("unretired", self.REAL, self.unretired(self.FIRST), self.FIRST), [])
+
+    def test_the_change_to_another_run_no_change_or_an_extra_edit_fails(self):
+        for kind, make in (("missing-row", self.missing), ("unretired", self.unretired)):
+            exact = make(self.FIRST)
+            for label, broken in (("other VM", make(self.OTHER)), ("unchanged", self.REAL),
+                                  ("extra line", exact + row("bx_simcccc").encode() + b"\n"),
+                                  ("other row edited", exact.replace(b"gpt-6.2-astra", b"gpt-6.2-luna")
+                                   if kind == "unretired" else exact.replace(b"low", b"high")),
+                                  ("trailing space", exact.rstrip(b"\n") + b" \n"),
+                                  ("no final newline", exact.rstrip(b"\n")),
+                                  ("CRLF", exact.replace(b"\n", b"\r\n")), ("empty", b""), ("missing", None)):
+                with self.subTest(kind=kind, broken=label):
+                    self.assertTrue(checks.mutation(kind, self.REAL, broken, self.FIRST))
+        both = "".join(row(v, retirement="retirement-failed") + "\n" for v in VMS).encode()
+        self.assertTrue(checks.mutation("unretired", self.REAL, both, self.FIRST))
+        self.assertTrue(checks.mutation("missing-row", self.REAL, b"", self.FIRST))
+
+    def test_real_evidence_without_exactly_one_retired_row_of_the_vm_fails(self):
+        for real in (self.missing(self.FIRST), self.REAL + row(self.FIRST).encode() + b"\n", None):
+            with self.subTest(real=real):
+                self.assertTrue(checks.mutation("missing-row", real, self.missing(self.FIRST), self.FIRST))
+        unretired = self.unretired(self.FIRST)
+        self.assertTrue(checks.mutation("unretired", unretired, unretired, self.FIRST))
+        self.assertTrue(checks.mutation("swap", self.REAL, self.missing(self.FIRST), self.FIRST))
+
+    def test_the_command_reports_the_comparison_by_its_exit_status_also_under_pipefail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real, exact, other = (Path(folder) / name for name in ("real", "exact", "other"))
+            real.write_bytes(self.REAL)
+            exact.write_bytes(self.missing(self.FIRST))
+            other.write_bytes(self.missing(self.OTHER))
+            command = [sys.executable, str(HARNESS / "checks.py"), "mutation", "missing-row", str(real)]
+            for broken, status in ((exact, 0), (other, 1), (real, 1)):
+                with self.subTest(broken=broken.name):
+                    script = 'set -euo pipefail; "$@" | cat >/dev/null'  # A pipeline must not hide the status.
+                    result = subprocess.run(["bash", "-c", script, "bash", *command, str(broken), self.FIRST],
+                                            capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, status, result.stderr)
+            result = subprocess.run([*command, str(exact)], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 2)  # No VM given.
+
 class CommandTests(unittest.TestCase):
     def run_checks(self, *args):
         return subprocess.run([sys.executable, str(HARNESS / "checks.py"), *args], capture_output=True, text=True,

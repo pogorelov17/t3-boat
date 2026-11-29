@@ -221,16 +221,32 @@ cat "$E/evidence/runs-after-stop.txt"
 # Every run has exactly one row, deleted, retired and with a confirmed deletion, and the list command succeeded.
 check "both runs released" released "$E/evidence/runs-after-stop.txt" "$rc" $VMS
 N=$E/negative && mkdir -p "$N"
-read -r first _ <<<"$(tr '\n' ' ' <<<"$VMS")"  # VMS holds one VM ID per line.
-[[ $first =~ ^bx_[A-Za-z0-9]+$ ]] || { log "no first VM ID"; exit 1; }
-must_reject "list command failed" released "$E/evidence/runs-after-stop.txt" 1 $VMS
-grep -v "^$first"$'\t' "$E/evidence/runs-after-stop.txt" >"$N/runs-missing-row.txt" || true
-# Each broken copy differs from the real evidence in exactly the one row of the first run.
-one_row_changed() { [[ $(diff "$E/evidence/runs-after-stop.txt" "$1" | grep -c '^<') == 1 ]] && ! diff "$E/evidence/runs-after-stop.txt" "$1" | grep '^<' | grep -vq "^< $first"$'\t'; }
-one_row_changed "$N/runs-missing-row.txt" || { log "negative control input is not the one missing row"; exit 1; }
+read -r first second _ <<<"$(tr '\n' ' ' <<<"$VMS")"  # VMS holds one VM ID per line.
+[[ $first =~ ^bx_[A-Za-z0-9]+$ && $second =~ ^bx_[A-Za-z0-9]+$ && $first != "$second" ]] || {
+  log "not two distinct VM IDs"; exit 1; }
+REAL=$E/evidence/runs-after-stop.txt
+must_reject "list command failed" released "$REAL" 1 $VMS
+# Each broken copy must be, byte for byte, the real evidence with exactly the intended change to the first run's
+# row: checks.py computes the expected bytes and compares them whole (no diff pipeline, whose status pipefail
+# would decide). The comparison itself must reject the same change to the other run's row, the unchanged
+# evidence, and the intended change plus an unrelated edit.
+grep -v "^$first"$'\t' "$REAL" >"$N/runs-missing-row.txt" || true
+check "negative control input: only $first's row is missing" mutation missing-row "$REAL" "$N/runs-missing-row.txt" "$first"
+sed "s/^\($first\t.*\t\)retired\t/\1retirement-failed\t/" "$REAL" >"$N/runs-unretired.txt"
+check "negative control input: only $first's row is unretired" mutation unretired "$REAL" "$N/runs-unretired.txt" "$first"
+grep -v "^$second"$'\t' "$REAL" >"$N/runs-missing-other-row.txt" || true
+sed "s/^\($second\t.*\t\)retired\t/\1retirement-failed\t/" "$REAL" >"$N/runs-unretired-other.txt"
+{ cat "$N/runs-missing-row.txt"; printf 'bx_extra\tdeleted\n'; } >"$N/runs-missing-row-plus-edit.txt"
+sed 's/\tretired\t/\tretirement-failed\t/' "$REAL" >"$N/runs-unretired-both.txt"
+must_reject "a mutation input that changes the other run's row" mutation missing-row "$REAL" \
+  "$N/runs-missing-other-row.txt" "$first"
+must_reject "a mutation input that unretires the other run" mutation unretired "$REAL" "$N/runs-unretired-other.txt" \
+  "$first"
+must_reject "a mutation input identical to the real evidence" mutation missing-row "$REAL" "$REAL" "$first"
+must_reject "a mutation input with an unrelated edit" mutation missing-row "$REAL" \
+  "$N/runs-missing-row-plus-edit.txt" "$first"
+must_reject "a mutation input that unretires both runs" mutation unretired "$REAL" "$N/runs-unretired-both.txt" "$first"
 must_reject "a run's row is missing" released "$N/runs-missing-row.txt" 0 $VMS
-sed "s/^\($first\t.*\t\)retired\t/\1retirement-failed\t/" "$E/evidence/runs-after-stop.txt" >"$N/runs-unretired.txt"
-one_row_changed "$N/runs-unretired.txt" || { log "negative control input is not the one unretired row"; exit 1; }
 must_reject "a deleted run that is not retired" released "$N/runs-unretired.txt" 0 $VMS
 : >"$N/runs-empty.txt"
 must_reject "no rows" released "$N/runs-empty.txt" 0 $VMS

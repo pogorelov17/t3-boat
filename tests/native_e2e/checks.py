@@ -12,6 +12,10 @@ broken copies of the real evidence (negative controls), which must fail.
   checks.py relay-log LOG_FILE                     one reverse forward started and ready, none refused, and no
                                                    credential in the log
   checks.py absent FILE PATTERN...                 the file exists and contains none of the fixed strings
+  checks.py mutation KIND REAL BROKEN VM          BROKEN is byte for byte REAL with exactly one change to VM's
+                                                   row: KIND missing-row (the row removed) or unretired (its
+                                                   retirement `retired` made `retirement-failed`); used to vet the
+                                                   negative controls' inputs
 """
 import re
 import sys
@@ -79,6 +83,37 @@ def absent(text, patterns):
     return [f"forbidden: {pattern!r} appears {text.count(pattern)} times" for pattern in patterns if pattern in text]
 
 
+MUTATIONS = ("missing-row", "unretired")
+
+
+def mutation(kind, real, broken, vm):
+    """Problems unless `broken` (bytes) is exactly `real` (bytes) with the one change `kind` made to the single row
+    of `vm`. The expected bytes are computed here and compared whole, so the change on another run's row, no
+    change at all, or any additional edit (a line, a byte, a line ending) is a problem."""
+    if kind not in MUTATIONS:
+        return [f"unknown mutation {kind!r}"]
+    if real is None or broken is None:
+        return ["missing real evidence" if real is None else "missing broken copy"]
+    lines = real.split(b"\n")
+    rows = [index for index, line in enumerate(lines) if line.split(b"\t")[0] == vm.encode()]
+    if len(rows) != 1:
+        return [f"{vm}: {len(rows)} rows in the real evidence, expected exactly 1"]
+    (index,) = rows
+    if kind == "missing-row":
+        expected = lines[:index] + lines[index + 1:]
+    else:
+        columns = lines[index].split(b"\t")
+        if len(columns) != len(COLUMNS) or columns[COLUMNS.index("retirement")] != b"retired":
+            return [f"{vm}: its real row is not a retired row of {len(COLUMNS)} columns"]
+        columns[COLUMNS.index("retirement")] = b"retirement-failed"
+        expected = lines[:index] + [b"\t".join(columns)] + lines[index + 1:]
+    expected = b"\n".join(expected)
+    if broken != expected:
+        what = "is the unchanged real evidence" if broken == real else "differs from it in more or other ways"
+        return [f"the broken copy {what}, not exactly the {kind} change to {vm}'s row"]
+    return []
+
+
 def read(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -87,8 +122,21 @@ def read(path):
         return None
 
 
+def read_bytes(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
 def main(argv):
-    if len(argv) >= 3 and argv[0] == "released":
+    if len(argv) == 5 and argv[0] == "mutation":
+        problems = mutation(argv[1], read_bytes(argv[2]), read_bytes(argv[3]), argv[4])
+        if problems and problems[0].startswith("unknown mutation"):
+            print(__doc__, file=sys.stderr)
+            return 2
+    elif len(argv) >= 3 and argv[0] == "released":
         try:
             status = int(argv[2])
         except ValueError:
