@@ -545,55 +545,125 @@ def scrub_text(text, credentials):
     return text
 
 
-def carries(data, credentials):
-    """Whether `data` (bytes) may name T3's MCP endpoint or contain a known T3 token, so it must be decoded. Any
-    JSON escape counts too, since an escaped character can spell either in a form no byte search finds."""
-    return b"mcp" in data or b"\\" in data or any(token.encode() in data for token in credentials)
+def scrub_bytes(data, credentials):
+    """Replace each known T3 token in raw bytes; every other byte, UTF-8 or not, is kept."""
+    for token, opaque in credentials.items():
+        data = data.replace(token.encode(), opaque.encode())
+    return data
+
+
+def rewrite_value(value, record, credentials):
+    """Rewrite one decoded JSON value, the root included: returns (value, changed). A root string (a frame or
+    argument that is one JSON string) is rewritten like any string inside an object or list."""
+    if isinstance(value, str):
+        out = f"http://127.0.0.1:{record['remote_port']}/mcp" if value in mcp_urls(record["t3_port"]) else value
+        out = scrub_text(out, credentials)
+        return out, out != value
+    return value, rewrite(value, record, credentials)
+
+
+NOT_JSON = object()
+
+
+def decode(data):
+    """`data` (bytes or text) decoded as JSON, in any encoding JSON allows (UTF-8, -16 or -32), else NOT_JSON."""
+    try:
+        return json.loads(data)
+    except ValueError:  # Includes UnicodeDecodeError.
+        return NOT_JSON
+
+
+def holds_token(value, credentials):
+    """Whether a decoded JSON value contains a known T3 token in any string: key, value or the root itself."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if leaks(node, credentials):
+                return True
+        elif isinstance(node, dict):
+            stack.extend(node.keys())
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
+
+
+def check_clean(data, credentials, what):
+    """The final check every frame and argument passes before it may reach the VM, whatever the rewriting did:
+    `data` (bytes) must hold no known T3 token, neither as bytes nor anywhere once decoded as JSON (escaped
+    characters and other JSON encodings included). Raises RunError otherwise; the message never holds the token."""
+    if not credentials:
+        return
+    if any(token.encode() in data for token in credentials):
+        clean = False
+    else:
+        value = decode(data)
+        clean = value is NOT_JSON or not holds_token(value, credentials)
+    if not clean:
+        raise RunError(f"{what} from T3 still held a T3 credential after rewriting; it was not passed to the VM")
 
 
 def leaks(text, credentials):
     return any(token in text for token in credentials)
 
 
+def carries(data, credentials):
+    """Whether `data` (bytes) may name T3's MCP endpoint or contain a known T3 token, so it must be decoded. Any
+    JSON escape counts too, since an escaped character can spell either in a form no byte search finds."""
+    return b"mcp" in data or b"\\" in data or any(token.encode() in data for token in credentials)
+
+
 def rewrite_line(line, record, credentials):
     """One newline-delimited frame from T3 to the provider, rewritten when it names T3's MCP endpoint or holds a
-    known T3 token. Raises RunError, so the frame is never sent, when a T3 token would still reach the VM."""
-    if not carries(line, credentials):
-        return line
+    known T3 token, else returned as the very same bytes. Every frame, rewritten or not, then passes check_clean.
+    Raises RunError, so the frame is never sent, when a T3 token would still reach the VM."""
+    out = line
     try:
-        value = json.loads(line)
-    except ValueError:
-        value = None
-    if value is None:
-        if not leaks(line.decode("utf-8", "replace"), credentials):
-            return line
-        # Not JSON, yet it holds T3's token: never pass it on as it is.
-        out = scrub_text(line.decode("utf-8", "replace"), credentials).encode()
-    elif rewrite(value, record, credentials):
-        out = json.dumps(value, separators=(",", ":")).encode() + (b"\n" if line.endswith(b"\n") else b"")
-    else:
-        return line
-    if leaks(out.decode("utf-8", "replace"), credentials):
-        raise RunError("a frame from T3 still held a T3 credential after rewriting; it was not passed to the VM")
+        if carries(line, credentials):
+            value = decode(line)
+            if value is NOT_JSON:
+                out = scrub_bytes(line, credentials)  # Not JSON: never pass a known token on as it is.
+            else:
+                value, changed = rewrite_value(value, record, credentials)
+                if changed:
+                    out = json.dumps(value, separators=(",", ":")).encode() + (b"\n" if line.endswith(b"\n") else b"")
+        check_clean(out, credentials, "a frame")
+    except RecursionError:
+        raise RunError("a frame from T3 is nested too deeply to be checked; it was not passed to the VM") from None
     return out
 
 
 def rewrite_arg(arg, record, credentials):
-    """One provider argument, rewritten like a frame; raises RunError rather than pass a T3 token to the VM."""
+    """One provider argument, rewritten like a frame and passed through the same final check; raises RunError
+    rather than pass a T3 token to the VM."""
     if arg in mcp_urls(record["t3_port"]):
         return f"http://127.0.0.1:{record['remote_port']}/mcp"
     out = arg
-    if arg.lstrip().startswith(("{", "[")) and carries(arg.encode(), credentials):
-        try:
-            value = json.loads(arg)
-        except ValueError:
-            value = None
-        if value is not None and rewrite(value, record, credentials):
-            out = json.dumps(value, separators=(",", ":"))
-    out = scrub_text(out, credentials)
-    if leaks(out, credentials):
-        raise RunError("an argument from T3 still held a T3 credential after rewriting; it was not passed to the VM")
+    try:
+        if carries(arg.encode("utf-8", "surrogateescape"), credentials):
+            value = decode(arg)
+            if value is not NOT_JSON:
+                value, changed = rewrite_value(value, record, credentials)
+                if changed:
+                    out = json.dumps(value, separators=(",", ":"))
+        out = scrub_text(out, credentials)
+        check_clean(out.encode("utf-8", "surrogateescape"), credentials, "an argument")
+    except RecursionError:
+        raise RunError("an argument from T3 is nested too deeply to be checked; it was not passed to the VM") from None
     return out
+
+
+def forward_frames(lines, write, record, credentials, before_write=None):
+    """Pass T3's frames (`lines`, bytes each) to the VM process through `write`. Each frame is rewritten and passes
+    the final check first; `before_write()` (registering new credentials with the relay) runs before it is
+    written. A frame that cannot be made credential-free raises RunError before any byte of it is written, and
+    nothing after it is read or written."""
+    for line in lines:
+        out = rewrite_line(line, record, credentials)
+        if before_write is not None:
+            before_write()
+        write(out)
 
 
 def provider_command(record, args, cwd, environ):

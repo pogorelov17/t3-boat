@@ -138,15 +138,16 @@ def main():
     if stopping.is_set():
         stop_child(signals[-1])  # A stop that arrived while the VM process was being started.
 
+    def write(frame):
+        with writing:
+            child.stdin.write(frame)
+            child.stdin.flush()
+
     def pump():
         source = sys.stdin.buffer
         try:
-            while line := source.readline():
-                line = boat_run.rewrite_line(line, record, credentials)
-                register()
-                with writing:
-                    child.stdin.write(line)
-                    child.stdin.flush()
+            # Every frame passes the final credential check before any byte of it is written.
+            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register)
         except boat_run.RunError as error:
             # Fail closed: the frame is not sent, and the provider's input ends, as when T3 closes the session.
             sys.stderr.write(f"T3 Boat worker: {error}\n")

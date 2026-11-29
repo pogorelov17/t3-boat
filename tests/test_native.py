@@ -1694,6 +1694,87 @@ class TranslationTests(unittest.TestCase):
         with self.assertRaises(boat_run.RunError):
             boat_run.rewrite_arg(json.dumps({"abc": 1, opaque: 2}), self.record, tokens)
 
+    # Harmless sentinels stand for T3 tokens: no real credential is used, and nothing is sent anywhere.
+    SENTINEL = "SENTINEL-not-a-credential-0001"
+
+    def known(self):
+        return {self.SENTINEL: "t3b_" + "s" * 43}
+
+    @staticmethod
+    def escaped(text):
+        return "".join(f"\\u{ord(c):04x}" for c in text)
+
+    def holds(self, data):
+        """Whether `data` (an outbound frame) holds the sentinel, as bytes or anywhere once decoded as JSON."""
+        if self.SENTINEL.encode() in data:
+            return True
+        try:
+            return self.SENTINEL in json.dumps(json.loads(data))
+        except ValueError:
+            return False
+
+    def test_a_root_scalar_frame_or_argument_holding_a_known_token_is_rewritten_plain_or_escaped(self):
+        opaque = self.known()[self.SENTINEL]
+        for line in (json.dumps(self.SENTINEL).encode() + b"\n", f'"{self.escaped(self.SENTINEL)}"\n'.encode(),
+                     f'"x {self.escaped(self.SENTINEL)} y"'.encode()):
+            with self.subTest(line=line):
+                out = boat_run.rewrite_line(line, self.record, self.known())
+                self.assertFalse(self.holds(out), out)
+                self.assertIn(opaque, json.loads(out))
+                self.assertEqual(out.endswith(b"\n"), line.endswith(b"\n"))
+        self.assertEqual(json.loads(boat_run.rewrite_line(b'"http://127.0.0.1:3773/mcp"', self.record, {})),
+                         "http://127.0.0.1:47123/mcp")
+        for arg in (json.dumps(self.SENTINEL), f'"{self.escaped(self.SENTINEL)}"'):
+            with self.subTest(arg=arg):
+                out = boat_run.rewrite_arg(arg, self.record, self.known())
+                self.assertFalse(self.holds(out.encode()), out)
+                self.assertEqual(json.loads(out), opaque)
+        # Not JSON: the token is replaced and every other byte is kept, also bytes that are not UTF-8.
+        raw = b"\xff\xfe " + self.SENTINEL.encode() + b" \x80\n"
+        self.assertEqual(boat_run.rewrite_line(raw, self.record, self.known()), raw.replace(
+            self.SENTINEL.encode(), opaque.encode()))
+
+    def test_every_outbound_frame_and_argument_passes_a_final_check_even_if_rewriting_missed_a_token(self):
+        # Structural: with the rewriting disabled, the final check alone must refuse every form that holds the
+        # sentinel, and pass a clean frame byte for byte.
+        holding = [json.dumps(self.SENTINEL).encode(), f'"{self.escaped(self.SENTINEL)}"'.encode(),
+                   json.dumps({"a": {"b": [self.SENTINEL]}}).encode(), json.dumps({self.SENTINEL: 1}).encode(),
+                   f'{{"k":"{self.escaped(self.SENTINEL)}"}}'.encode(), f'{{"{self.escaped(self.SENTINEL)}":1}}'.encode(),
+                   b"not json " + self.SENTINEL.encode(), json.dumps(self.SENTINEL).encode("utf-16"),
+                   b"null " + self.SENTINEL.encode()]
+        with patch.object(boat_run, "rewrite_value", side_effect=lambda value, *a: (value, False)), \
+                patch.object(boat_run, "scrub_bytes", side_effect=lambda data, *a: data), \
+                patch.object(boat_run, "scrub_text", side_effect=lambda text, *a: text):
+            for line in holding:
+                with self.subTest(line=line), self.assertRaises(boat_run.RunError) as caught:
+                    boat_run.rewrite_line(line, self.record, self.known())
+                self.assertNotIn(self.SENTINEL, str(caught.exception))
+            for arg in (json.dumps(self.SENTINEL), f'"{self.escaped(self.SENTINEL)}"', "--x=" + self.SENTINEL,
+                        json.dumps({"k": [self.SENTINEL]})):
+                with self.subTest(arg=arg), self.assertRaises(boat_run.RunError):
+                    boat_run.rewrite_arg(arg, self.record, self.known())
+            for clean in (b'{"x": 1,  "y":"\\u0041"}\n', b"plain\n", b'"text"', b"null\n"):
+                with self.subTest(clean=clean):
+                    self.assertIs(boat_run.rewrite_line(clean, self.record, self.known()), clean)
+
+    def test_a_refused_frame_is_never_written_and_ends_the_stream(self):
+        opaque = self.known()[self.SENTINEL]
+        written, registered = [], []
+        collision = json.dumps({self.SENTINEL: 1, opaque: 2}).encode() + b"\n"
+        for frames, expected in (([collision, b'{"after":1}\n'], []),
+                                 ([b'{"before":1}\n', collision, b'{"after":1}\n'], [b'{"before":1}\n'])):
+            written.clear()
+            with self.subTest(frames=frames), self.assertRaises(boat_run.RunError):
+                boat_run.forward_frames(iter(frames), written.append, self.record, self.known(),
+                                        lambda: registered.append(1))
+            self.assertEqual(written, expected)  # Zero bytes of the refused frame or of anything after it.
+        with patch.object(boat_run, "rewrite_value", side_effect=lambda value, *a: (value, False)):
+            written.clear()
+            with self.assertRaises(boat_run.RunError):
+                boat_run.forward_frames(iter([json.dumps([self.SENTINEL]).encode()]), written.append, self.record,
+                                        self.known(), lambda: None)
+            self.assertEqual(written, [])
+
     def test_the_vm_command_keeps_arguments_and_passes_only_listed_safe_variables(self):
         record = {"provider": "claudeAgent"}
         command = boat_run.provider_command(record, ["-p", "a b; rm -rf /"], "/data/projects/o/r", {
