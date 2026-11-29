@@ -99,7 +99,9 @@ transcript is not affected. A code other than 0 there is a failure.
   `boat-worker stop VM` still retires the run; `boat-worker list` shows `retired` and the deletion state Boat
   reported. If the deletion is not confirmed, the command exits non-zero; running it again resumes the same
   deletion operation by its ID and never requests the retirement or a confirmed deletion twice. A new deletion is
-  requested only when Boat reports the recorded operation failed. A deletion whose operation ID is unknown is
+  requested only when Boat reports exactly `failed` for the recorded operation of that VM; any other status leaves
+  the outcome unknown (`deletion-unknown` in `boat-worker list`) and is resumed by the same operation ID. Running
+  `boat-worker stop VM` twice at once deletes the VM once: the second waits for the first and reports it released. A deletion whose operation ID is unknown is
   confirmed only when `boat info VM` reports the VM gone (404); otherwise stop exits non-zero, names the VM and the
   unknown outcome, and requests no second deletion. A run is shown `retired`
   only once its provider processes and relay are verified to have stopped; otherwise the command names what still
