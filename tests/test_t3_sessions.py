@@ -22,7 +22,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -198,6 +198,190 @@ class DetachTests(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("t1", problems[0])
 
+    def test_a_failed_detach_of_an_earlier_stop_is_reported_although_its_binding_is_gone(self):
+        t3 = self.t3()
+        t3.session("s1", "boat-bx_a", "ready", [])  # The earlier stop's dispatch removed the binding.
+        t3.effect("effect:earlier:provider-session.detach:s1", "t1", "s1", "failed")
+        t3.session("s9", "boat-bx_b", "ready", [])  # Another run's failure is not this run's problem.
+        t3.effect("effect:other:provider-session.detach:s9", "t9", "s9", "failed")
+        problems = t3_sessions.detach_run_sessions("boat-bx_a", wait=2)
+        self.assertEqual(t3.dispatched, [])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("an earlier detach of session s1 from thread t1 failed", problems[0])
+        self.assertNotIn("s9", problems[0])
+
+    def test_an_earlier_detach_that_fails_during_the_wait_is_reported_and_not_dispatched_again(self):
+        t3 = self.t3()
+        t3.session("s1", "boat-bx_a", "ready", [])
+        t3.effect("effect:earlier:provider-session.detach:s1", "t1", "s1", "running")
+        timer = threading.Timer(0.3, t3.settle, ("effect:earlier:provider-session.detach:s1", "failed"))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        problems = t3_sessions.detach_run_sessions("boat-bx_a", wait=5)
+        self.assertEqual(t3.statuses(), {"effect:earlier:provider-session.detach:s1": "failed"})
+        self.assertEqual(t3.dispatched, [])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("an earlier detach of session s1 from thread t1 failed", problems[0])
+
+    def test_an_earlier_failure_followed_by_a_successful_detach_of_the_same_thread_is_not_reported(self):
+        t3 = self.t3()
+        t3.session("s1", "boat-bx_a", "ready", ["t1"])  # Bound again after the earlier detach failed.
+        t3.effect("effect:earlier:provider-session.detach:s1", "t1", "s1", "failed")
+        self.assertEqual(t3_sessions.detach_run_sessions("boat-bx_a", wait=5), [])
+        self.assertEqual([(t, s) for t, s, _ in t3.dispatched], [("t1", "s1")])
+
+    def clock(self):
+        """A monotonic clock that moves only when the test moves it; returns [now]."""
+        now = [0.0]
+        patcher = patch.object(t3_sessions.time, "monotonic", side_effect=lambda: now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return now
+
+    def read_times(self, now):
+        """The clock reading at each connection to T3's database, with its lock timeout: [(now, timeout)]."""
+        times, real = [], sqlite3.connect
+
+        def spy(*args, **kwargs):
+            if kwargs.get("uri"):  # t3_sessions' read-only connection, not the double's own.
+                times.append((now[0], kwargs.get("timeout")))
+            return real(*args, **kwargs)
+
+        patcher = patch.object(t3_sessions.sqlite3, "connect", side_effect=spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return times
+
+    def test_no_operation_starts_once_the_total_budget_is_spent(self):
+        t3 = FakeT3Sessions(self.home)
+        t3.session("s1", "boat-bx_a", "ready", ["t1"])
+        now = self.clock()
+        reads, started = self.read_times(now), []
+
+        def slow(ops):
+            started.append((now[0], [op["op"] for op in ops]))
+            now[0] += 45
+            return t3.call(ops)
+
+        with patch.object(t3_sessions, "rpc", side_effect=slow):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a")
+        self.assertEqual(started, [(0, ["sessions"])])  # Nothing is dispatched after the budget ran out.
+        self.assertTrue(reads and all(t < 30 and t + timeout <= 30 for t, timeout in reads), reads)
+        self.assertEqual(t3.dispatched, [])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("thread t1 is still attached to session s1", problems[0])
+        self.assertIn("30-second", problems[0])
+
+    def test_a_detach_dispatched_before_the_budget_ran_out_is_reported_unfinished_without_reading_again(self):
+        t3 = FakeT3Sessions(self.home, outcome=None)
+        t3.session("s1", "boat-bx_a", "ready", ["t1"])
+        now = self.clock()
+        reads, started = self.read_times(now), []
+
+        def slow(ops):
+            started.append((now[0], [op["op"] for op in ops]))
+            now[0] += 20
+            return t3.call(ops)
+
+        with patch.object(t3_sessions, "rpc", side_effect=slow):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a")
+        self.assertEqual(started, [(0, ["sessions"]), (20, ["detach"])])
+        self.assertTrue(reads and all(t < 30 and t + timeout <= 30 for t, timeout in reads), reads)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("session s1 from thread t1", problems[0])
+        self.assertIn("30-second", problems[0])
+
+    def test_authentication_and_the_rpc_helper_run_only_within_what_is_left_of_the_budget(self):
+        t3 = FakeT3Sessions(self.home)
+        t3.session("s1", "boat-bx_a", "ready", ["t1"])
+        now, calls = self.clock(), []
+
+        def run(command, **options):
+            budget = json.loads(options["input"]).get("budgetMs") if command[0] == "node" else None
+            calls.append((now[0], command[0], options.get("timeout"), budget))
+            if command[0] == "t3":
+                now[0] += 12
+                return subprocess.CompletedProcess(command, 0, b"token\n", b"")
+            now[0] += 1
+            answers = t3.call(json.loads(options["input"])["ops"])
+            return subprocess.CompletedProcess(command, 0, json.dumps(answers).encode(), b"")
+
+        with patch.object(t3_sessions.subprocess, "run", side_effect=run), \
+                patch.object(t3_sessions.boat_run, "t3_port", return_value=1):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a")
+        self.assertEqual(problems, [])
+        self.assertEqual([c[1] for c in calls], ["t3", "node", "t3", "node"])
+        for start, _, timeout, budget in calls:
+            self.assertLess(start, 30)
+            self.assertLessEqual(start + timeout, 30)
+            if budget is not None:
+                self.assertLessEqual(start + budget / 1000, 30)
+
+        # Authentication that uses up the budget starts nothing after it.
+        t3.session("s2", "boat-bx_a", "ready", ["t2"])
+        now[0], calls[:] = 0, []
+
+        def slow_token(command, **options):
+            calls.append((now[0], command[0]))
+            now[0] += 31
+            return subprocess.CompletedProcess(command, 0, b"token\n", b"")
+
+        with patch.object(t3_sessions.subprocess, "run", side_effect=slow_token), \
+                patch.object(t3_sessions.boat_run, "t3_port", return_value=1):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a")
+        self.assertEqual(calls, [(0, "t3")])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("thread t2 is still attached to session s2", problems[0])
+
+    def test_a_detach_batch_ended_by_the_budget_is_reported_as_unconfirmed_and_one_never_sent_as_still_attached(self):
+        for ended_in, expected in (("node", "T3 did not confirm the detach of session s1 from thread t1 in time"),
+                                   ("t3", "thread t1 is still attached to session s1 (ready)")):
+            with self.subTest(ended_in=ended_in):
+                home = self.home / ended_in
+                t3 = FakeT3Sessions(home, outcome=None)
+                t3.session("s1", "boat-bx_a", "ready", ["t1"])
+                now, runs = self.clock(), []
+
+                def run(command, **options):
+                    ops = json.loads(options["input"])["ops"] if command[0] == "node" else []
+                    runs.append((command[0], [op["op"] for op in ops]))
+                    detaching = len(runs) >= 3
+                    now[0] += 30 if detaching and command[0] == ended_in else 1
+                    if detaching and command[0] == "node":
+                        raise subprocess.TimeoutExpired(command, options["timeout"])
+                    out = b"token\n" if command[0] == "t3" else json.dumps(t3.call(ops)).encode()
+                    return subprocess.CompletedProcess(command, 0, out, b"")
+
+                with patch.object(t3_sessions.subprocess, "run", side_effect=run), \
+                        patch.object(t3_sessions.boat_run, "t3_port", return_value=1):
+                    problems = t3_sessions.detach_run_sessions("boat-bx_a", home)
+                self.assertEqual(runs[:3], [("t3", []), ("node", ["sessions"]), ("t3", [])])
+                self.assertEqual(len(runs), 4 if ended_in == "node" else 3)  # No helper starts after the limit.
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(expected, problems[0])
+                self.assertIn("30-second", problems[0])
+
+    def test_effect_waits_and_database_reads_are_bounded_by_what_is_left_of_the_budget(self):
+        t3 = self.t3(outcome=None)  # The detach effect never finishes.
+        t3.session("s1", "boat-bx_a", "ready", ["t1"])
+        now = self.clock()
+        reads, sleeps = self.read_times(now), []
+
+        def sleep(seconds):
+            sleeps.append((now[0], seconds))
+            now[0] += max(seconds, 0.7)  # A poll that takes longer than asked, as on a loaded host.
+
+        with patch.object(t3_sessions.time, "sleep", side_effect=sleep):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a")
+        self.assertTrue(sleeps)
+        self.assertTrue(all(start + seconds <= 30 for start, seconds in sleeps), sleeps)
+        self.assertTrue(reads and all(t < 30 and t + timeout <= 30 for t, timeout in reads), reads)
+        self.assertGreater(max(t for t, _ in reads), 25)  # It kept polling until close to the limit.
+        self.assertEqual(len(t3.dispatched), 1)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("pending", problems[0])
+        self.assertIn("30-second", problems[0])
+
     def test_a_second_run_finds_nothing_left_and_dispatches_nothing(self):
         t3 = self.t3()
         t3.session("s1", "boat-bx_a", "ready", ["t1", "t2"])
@@ -291,8 +475,9 @@ class FakeRpcServer:
                 while (frame := self.frame()) is not None:
                     request = json.loads(frame)
                     fake.requests.append(request)
-                    self.send(json.dumps({"_tag": "Exit", "requestId": request["id"],
-                                          "exit": answer(request["tag"], request["payload"])}))
+                    exit = answer(request["tag"], request["payload"])
+                    if exit is not None:  # None: T3 never answers this request.
+                        self.send(json.dumps({"_tag": "Exit", "requestId": request["id"], "exit": exit}))
                 self.close_connection = True
 
             def frame(self):
@@ -375,13 +560,98 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(server.requests, [])
 
     def test_an_unknown_or_malformed_operation_is_refused_before_anything_is_sent(self):
-        for op in ({"op": "delete-thread", "threadId": "t1"}, {"op": "sessions", "threadId": "t 1"},
+        # T3's IDs are trimmed, non-blank strings (TrimmedNonEmptyString in T3 0.1.11's contracts): one T3 would
+        # trim names another thread, so it is refused, like a blank one or one that is not valid Unicode.
+        for op in ({"op": "delete-thread", "threadId": "t1"}, {"op": "sessions", "threadId": " t1"},
+                   {"op": "sessions", "threadId": "t1\n"}, {"op": "sessions", "threadId": ""},
+                   {"op": "sessions", "threadId": "\ud800"}, {"op": "sessions", "threadId": 7},
                    {"op": "detach", "threadId": "t1", "providerSessionId": "s1"}):
             server, result = self.helper(lambda tag, payload: {"_tag": "Success", "value": {}},
                                          [{"op": "sessions", "threadId": "t1"}, op])
             self.assertEqual(result.returncode, 1)
             self.assertEqual((server.requests, result.stdout), ([], b""))
 
+
+    def test_long_percent_encoded_child_ids_of_unicode_client_request_ids_are_accepted(self):
+        # T3 derives a child's ID from its delegate_task clientRequestId (at most 256 UTF-16 code units, any
+        # Unicode) by percent-encoding it twice; T3 sets no length limit on thread IDs.
+        for key in ("日本語のレビュー" * 5, "日" * 256, "😀" * 128):
+            command = "command:mcp:00000000-0000-4000-8000-000000000001:delegate-task:" + quote(key, safe="")
+            child = "thread:delegated-task:" + quote(command, safe="")
+            with self.subTest(length=len(child)):
+                server, result = self.helper(
+                    lambda tag, payload: {"_tag": "Success", "value": {"providerSessions": []}},
+                    [{"op": "sessions", "threadId": child},
+                     {"op": "detach", "threadId": child, "providerSessionId": "s1", "commandId": "c1"}])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([r["payload"]["threadId"] for r in server.requests], [child, child])
+        self.assertEqual(len("thread:delegated-task:" + quote("command:mcp:00000000-0000-4000-8000-000000000001:"
+                                                              "delegate-task:" + quote("日本語のレビュー" * 5, safe=""),
+                                                              safe="")), 693)  # The reviewer's child.
+
+    def test_within_its_budget_it_answers_what_was_sent_and_sends_nothing_once_the_budget_is_spent(self):
+        def answer(tag, payload):
+            return None if payload["providerSessionId"] == "s-slow" else {"_tag": "Success", "value": {"sequence": 1}}
+
+        ops = [{"op": "detach", "threadId": "t1", "providerSessionId": session, "commandId": command}
+               for session, command in (("s1", "c1"), ("s-slow", "c2"), ("s3", "c3"))]
+        server = FakeRpcServer("t3-session", answer)
+        self.addCleanup(server.close)
+        started = time.monotonic()
+        result = subprocess.run(["node", str(t3_sessions.HELPER), str(server.port)], capture_output=True,
+                                input=json.dumps({"bearer": "t3-session", "ops": ops, "budgetMs": 1500}).encode(),
+                                timeout=30)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [{"ok": True, "sequence": 1}, {"ok": False, "error": "NoAnswer"},
+                                                     {"ok": False, "error": "NotSent"}])
+        self.assertEqual([r["payload"]["providerSessionId"] for r in server.requests], ["s1", "s-slow"])
+
+
+@unittest.skipUnless(node_has_websocket(), "needs Node.js with a global WebSocket (Node 22 or later)")
+class DetachThroughTheHelperTests(unittest.TestCase):
+    """detach_run_sessions with the real RPC helper (lib/t3_sessions.mjs), against a WebSocket double of T3's RPC
+    endpoint that answers from FakeT3Sessions."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        patcher = patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("T3CODE_HOME", None)
+
+    def test_valid_bindings_are_dispatched_in_one_batch_beside_a_long_child_id_and_an_id_t3_would_not_accept(self):
+        t3 = FakeT3Sessions(self.home, delay=0.1)
+
+        def answer(tag, payload):
+            if tag == "orchestration.getThreadProjection":
+                return {"_tag": "Success", "value": {"providerSessions": t3.sessions(payload["threadId"])["sessions"]}}
+            reply = t3.detach(payload)
+            if reply["ok"]:
+                return {"_tag": "Success", "value": {"sequence": reply["sequence"]}}
+            return {"_tag": "Failure", "cause": {"_tag": "Fail", "error": {"_tag": reply["error"]}}}
+
+        server = FakeRpcServer("t3-session", answer)
+        self.addCleanup(server.close)
+        command = ("command:mcp:00000000-0000-4000-8000-000000000001:delegate-task:"
+                   + quote("日本語のレビュー" * 5, safe=""))
+        child = "thread:delegated-task:" + quote(command, safe="")
+        t3.session("s-shared", "boat-bx_a", "ready", [child, "t-short"])
+        t3.session("s-odd", "boat-bx_a", "ready", [" t-padded"])  # T3 would trim it to another thread's ID.
+        with patch.object(t3_sessions, "session_token", return_value="t3-session"), \
+                patch.object(t3_sessions.boat_run, "t3_port", return_value=server.port):
+            problems = t3_sessions.detach_run_sessions("boat-bx_a", wait=10)
+        self.assertEqual(len(server.tickets), 2)  # One helper run confirms, one dispatches: both bindings each.
+        dispatched = [r["payload"] for r in server.requests if r["tag"] == "orchestration.dispatchCommand"]
+        self.assertEqual(sorted(p["threadId"] for p in dispatched), sorted([child, "t-short"]))
+        self.assertEqual({p["providerSessionId"] for p in dispatched}, {"s-shared"})
+        self.assertNotIn(" t-padded", [r["payload"]["threadId"] for r in server.requests])
+        self.assertEqual(set(t3.statuses().values()), {"succeeded"})
+        self.assertEqual(t3.bound(), [(" t-padded", "s-odd")])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("' t-padded'", problems[0])
 
 if __name__ == "__main__":
     unittest.main()
