@@ -32,6 +32,28 @@ wait_for() { # seconds description command...
   done
 }
 ui() { (cd "$HERE" && timeout 300 node ui.mjs "$@") | tee -a "$E/evidence/ui.log"; }
+# Fail-closed row checks (evidence.mjs): a positive check must exit 0; a negative control must exit 1 (the evidence
+# does not match, not an error) and name the expected reason. Anything else ends the run.
+verify() { ui verify "$1" "$E/evidence/$2.png"; log "verified: $2"; }
+must_fail() {
+  local out rc
+  set +e; out=$( (cd "$HERE" && timeout 300 node ui.mjs verify "$1" "$E/evidence/$2.png") 2>&1); rc=$?; set -e
+  printf '%s\n' "$out" | tee -a "$E/evidence/ui.log"
+  if [[ $rc != 1 ]] || ! grep -qF -- "$3" <<<"$out"; then
+    log "NEGATIVE CONTROL $2 DID NOT FAIL AS REQUIRED (exit $rc)"; exit 1
+  fi
+  log "negative control failed as required: $2 ($3)"
+}
+verify_rows() { # label
+  while read -r title child vm; do verify "$E/expect/$title.json" "$1-$title"; done <"$E/children.txt"
+}
+negative_controls() { # label
+  local codex=e2e-codex-worker claude=e2e-claude-worker
+  must_fail "$E/expect/swapped-$codex.json" "$1-neg-swapped-digest-$codex" "assistant reported sha256_16="
+  must_fail "$E/expect/swapped-$claude.json" "$1-neg-swapped-digest-$claude" "assistant reported sha256_16="
+  must_fail "$E/expect/wrong-row-$codex.json" "$1-neg-wrong-row-$codex" "not the child thread"
+  must_fail "$E/expect/prompt-only.json" "$1-neg-prompt-only" "no assistant-authored E2E_DONE line"
+}
 url() { python3 -c 'import sys, urllib.parse; print(f"http://127.0.0.1:{sys.argv[1]}/{sys.argv[2]}/" + urllib.parse.quote(sys.argv[3], safe=""))' "$PORT" "$ENVIRONMENT" "$1"; }
 cleanup() {
   docker rm -f nwt-coord >/dev/null 2>&1 || true
@@ -88,24 +110,26 @@ import re, sys
 text = open(sys.argv[1]).read()
 for title in ("e2e-codex-worker", "e2e-claude-worker"):
     line = next(l for l in text.splitlines() if f"delegate_task {title} " in l)
-    print(title, re.search(r'childThreadId\\"?:\\"?([^"\\]+)', line).group(1))
+    vm = next(l for l in text.splitlines() if f"boat-worker start {title} vm " in l).split(" vm ")[1].split()[0]
+    print(title, re.search(r'childThreadId\\"?:\\"?([^"\\]+)', line).group(1), vm)
 PY
 )
+printf '%s\n' "$CHILDREN" >"$E/children.txt"
 log "children: $(tr '\n' ' ' <<<"$CHILDREN")"
 in_coord boat-worker list | tee "$E/evidence/runs-after-start.txt"
 VMS=$(awk '$2 == "active" {print $1}' "$E/evidence/runs-after-start.txt")
 [[ $(wc -w <<<"$VMS") == 2 ]] || { log "expected two active runs"; exit 1; }
 ui shot "$(url "$PARENT")" "$E/evidence/01-parent-rows.png" "e2e-claude-worker"
 i=0
-while read -r title child; do
+while read -r title child vm; do
   i=$((i + 1))
   value="FAKE-${title}-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   printf '%s' "$value" >"$E/dummy-$title"
   printf '%s %s\n' "$title" "$(printf '%s' "$value" | sha256sum | cut -c1-16)" >>"$E/evidence/expected-sha256_16.txt"
   ui answer "$(url "$child")" "FAKE-ONLY" "$E/dummy-$title" "$E/evidence/02-$i-$title-secret-saved.png"
 done <<<"$CHILDREN"
-done_child() { in_coord t3 thread show "$1" | grep -q 'E2E_DONE'; }
-while read -r title child; do
+done_child() { in_coord t3 thread show "$1" | grep -q 'E2E_DONE status='; }
+while read -r title child vm; do
   wait_for 600 "$title result" done_child "$child"
   in_coord t3 thread show "$child" >"$E/evidence/thread-$title.txt"
   grep -h 'E2E_DONE' "$E/evidence/thread-$title.txt" | tail -1 | tee -a "$E/evidence/results.txt"
@@ -118,7 +142,50 @@ s = json.load(sys.stdin)
 print(json.dumps({"defaultModelSelection": s.get("defaultModelSelection"), "providerInstances": {
     k: {f: v.get(f) for f in ("driver", "enabled", "displayName", "config")} for k, v in s["providerInstances"].items()}}, indent=1))
 ' >"$E/evidence/settings-while-running.json"
-ui row "$(url "$PARENT")" "e2e-codex-worker" "$E/evidence/03-row-codex-running.png" "E2E_DONE"
+# The expected evidence of each child: its own thread, the VM its run got, and the length and digest of the dummy
+# value typed into its own card. Negative controls reuse them wrongly: swapped digests, the other row, and a
+# thread that carries a valid line only in its user prompt.
+cat >"$E/prompt-only.txt" <<'TEXT'
+Negative control for the row check: this user prompt alone carries a valid result line.
+TEXT
+python3 - "$E" "$PORT" "$ENVIRONMENT" "$PARENT" <<'PY'
+import hashlib, json, os, sys, urllib.parse
+e, port, environment, parent = sys.argv[1:]
+url = lambda thread: f"http://127.0.0.1:{port}/{environment}/" + urllib.parse.quote(thread, safe="")
+os.makedirs(e + "/expect", exist_ok=True)
+rows = [line.split() for line in open(e + "/children.txt") if line.strip()]
+expected = {}
+for title, child, vm in rows:
+    value = open(f"{e}/dummy-{title}", "rb").read()
+    expected[title] = {"label": title, "parentUrl": url(parent), "rowText": title, "childUrl": url(child), "vm": vm,
+                       "bytes": len(value), "sha256_16": hashlib.sha256(value).hexdigest()[:16], "status": "saved"}
+for title, value in expected.items():
+    json.dump(value, open(f"{e}/expect/{title}.json", "w"))
+(a, b) = list(expected)
+for one, other in ((a, b), (b, a)):
+    json.dump(dict(expected[one], label="swapped digest", sha256_16=expected[other]["sha256_16"]),
+              open(f"{e}/expect/swapped-{one}.json", "w"))
+    json.dump(dict(expected[one], label="wrong row", rowText=other), open(f"{e}/expect/wrong-row-{one}.json", "w"))
+codex = expected["e2e-codex-worker"]
+line = (f"E2E_DONE status=saved vm={codex['vm']} pwd=/tmp/nwt-coord/home/projects/sample/repo "
+        f"bytes={codex['bytes']} sha256_16={codex['sha256_16']}")
+with open(e + "/prompt-only.txt", "a") as handle:
+    handle.write(line + "\n")
+json.dump(dict(codex, label="prompt only", parentUrl=None, rowText=None), open(e + "/expect/prompt-only.json", "w"))
+PY
+docker cp "$E/prompt-only.txt" nwt-coord:/tmp/nwt-coord/prompt-only.txt
+PROMPT_ONLY=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-only.txt' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')
+stub_replied() { in_coord t3 thread show "$PROMPT_ONLY" | grep -q 'received turn'; }
+wait_for 120 "the prompt-only control thread" stub_replied
+in_coord t3 thread show "$PROMPT_ONLY" | grep -qF "$(tail -1 "$E/prompt-only.txt")"  # The line is in its prompt.
+python3 - "$E/expect/prompt-only.json" "$(url "$PROMPT_ONLY")" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1])); value["childUrl"] = sys.argv[2]; json.dump(value, open(sys.argv[1], "w"))
+PY
+log "row checks right after the run"
+verify_rows 03-after-run
+negative_controls 03-after-run
 
 log "scenario 2: the lead releases both workers; rows and transcripts stay"
 python3 -c 'import json, sys; print("Stub lead: release both workers.\nSCRIPT:\n" + json.dumps({"stop": sys.argv[2].split()}), end="")' \
@@ -132,23 +199,28 @@ for vm in $VMS; do test -e "$E/vms/$vm/gone"; done
 # Each run used exactly one reverse forward, never a second one competing for its VM port.
 for vm in $VMS; do
   [[ $(in_coord sh -c "grep -c 'reverse forward started' \$HOME/.t3-boat/runs/$vm/relay.log") == 1 ]]
+  # Boat's forward event confirmed the VM port and the relay port (the real CLI's --local/--remote semantics).
+  [[ $(in_coord sh -c "grep -c 'reverse forward ready' \$HOME/.t3-boat/runs/$vm/relay.log") == 1 ]]
+  ! in_coord grep -q 'reverse forward refused' "/tmp/nwt-coord/home/.t3-boat/runs/$vm/relay.log"
+  log "$vm: MCP requests refused by the relay: $(in_coord sh -c "grep -c 'refused an MCP request' \$HOME/.t3-boat/runs/$vm/relay.log || true")"
 done
 ! grep -q 'address in use' "$E/vms/agent.log"
 # Releasing a run ends its provider processes before the VM goes: T3 records no provider crash.
 docker logs nwt-coord 2>&1 | grep -c 'ProcessExitedError' >"$E/evidence/provider-crashes-after-stop.txt" || true
 log "provider crash records after stop: $(cat "$E/evidence/provider-crashes-after-stop.txt")"
 in_coord sh -c 'cat $HOME/.t3/userdata/settings.json' >"$E/evidence/settings-after-stop.json"
-while read -r title child; do
-  ui row "$(url "$PARENT")" "$title" "$E/evidence/04-row-$title-after-teardown.png" "E2E_DONE"
-done <<<"$CHILDREN"
+log "row checks after the VMs were deleted"
+verify_rows 04-after-deletion
 
 log "scenario 3: restart the coordinator; rows and transcripts stay"
 docker restart nwt-coord >/dev/null
 wait_for 90 "coordinator T3 after restart" curl -fs "http://127.0.0.1:$PORT/.well-known/t3/environment"
 sleep 10
-while read -r title child; do
-  ui row "$(url "$PARENT")" "$title" "$E/evidence/05-row-$title-after-restart.png" "E2E_DONE"
+log "row checks after the coordinator restart"
+verify_rows 05-after-restart
+negative_controls 05-after-restart
+while read -r title child vm; do
   in_coord t3 thread show "$child" >"$E/evidence/thread-$title-after-restart.txt"
-done <<<"$CHILDREN"
+done <"$E/children.txt"
 docker logs nwt-coord >"$E/evidence/coordinator.log" 2>&1
 log "done; evidence in $E/evidence"

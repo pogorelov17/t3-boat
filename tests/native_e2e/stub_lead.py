@@ -78,10 +78,10 @@ class Mcp:
 def start_worker(spec):
     result = subprocess.run(["boat-worker", "start", *spec.get("start", [])], capture_output=True, text=True,
                             timeout=900)
-    log("boat-worker start", spec.get("title"), "exit", result.returncode)
     lines = result.stdout.splitlines()
     target = next((json.loads(line[19:]) for line in lines if line.startswith("Delegation target: ")), None)
     vm = next((line.split(": ", 1)[1] for line in lines if line.startswith("Boat ID: ")), None)
+    log("boat-worker start", spec.get("title"), "vm", vm, "exit", result.returncode)
     return {"title": spec.get("title"), "vm": vm, "target": target, "exit": result.returncode,
             "stdout": result.stdout[-1500:], "stderr": result.stderr[-1500:]}
 
@@ -188,7 +188,8 @@ def main():
                 log("delegate_task", spec["title"], json.dumps(payload)[:800])
                 summary.append(f"{spec['title']}: VM {run['vm']} target {json.dumps(run['target'])}")
         else:
-            summary.append("received turn %d: %s" % (turns, text[:500].replace("\n", " ")))
+            # Never echo the turn: the row check must see only what an assistant itself wrote.
+            summary.append("received turn %d" % turns)
         reply = "[stub lead] " + "; ".join(summary)
         assistant([{"type": "text", "text": reply}])
         out({"type": "result", "subtype": "success", "is_error": False, "duration_ms": int((time.time() - started) * 1000),
