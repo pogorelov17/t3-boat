@@ -404,7 +404,8 @@ cat > "$tools/boat" <<'MOCK'
 case "$1 $2" in
   'new --json') echo '{"event":"ready","id":"bx_worker"}' ;;
   'ssh bx_worker') cat > "$HOME/worker-script"; exit 1 ;;
-  'delete --yes') test "$3" = bx_worker && touch "$HOME/worker-deleted" ;;
+  'delete --yes') test "$3" = bx_worker && touch "$HOME/worker-deleted" &&
+    echo '{"operation":{"id":"bdop_smoke","targetId":"bx_worker","kind":"sandbox","status":"completed"}}' ;;
   *) exit 1 ;;
 esac
 MOCK
@@ -428,6 +429,9 @@ grep -Fq -- "$TEXT" "$HOME/worker-script"
 grep -Fq 'Your result for the lead states only what you observed' "$HOME/worker-script"
 grep -Fq "git config remote.origin.url https://github.com/sample/new-app.git" "$HOME/worker-script"
 ! grep -Fq 'npm install' "$HOME/worker-script"
+# The failed start deleted its VM, Boat confirmed it, and the run was retired on this server.
+jq -e '.state == "deleted" and .retirement.status == "done" and .deletion.status == "confirmed"
+  and .deletion.operation == "bdop_smoke"' "$HOME/.t3-boat/runs/bx_worker/run.json" >/dev/null
 rm "$HOME/worker-script" "$HOME/worker-deleted"
 # Linked: the VM gets its own T3, enabled for the profile's providers.
 if PATH="$tools:$PATH" boat-worker start --linked $ROLE; then exit 1; fi

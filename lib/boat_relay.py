@@ -204,6 +204,23 @@ def review_body(body):
     return False, replies if batch else replies[0], {}
 
 
+def names(body):
+    """What a request body asks for, for the log: each method, and a tools/call's tool name. Names only, and only
+    plain ones; never an argument or ID."""
+    try:
+        message = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return "not JSON"
+    found = []
+    for item in (message if isinstance(message, list) else [message])[:8]:
+        method = item.get("method") if isinstance(item, dict) else None
+        params = item.get("params") if isinstance(item, dict) else None
+        tool = params.get("name") if method == "tools/call" and isinstance(params, dict) else None
+        found.append(" ".join(value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,64}", value)
+                              else "?" for value in (method, tool) if value is not None) or "?")
+    return ", ".join(found) or "?"
+
+
 def result_file(result):
     """The `file` a request_secret result names, from its structured content or its JSON text content."""
     if not isinstance(result, dict):
@@ -389,7 +406,7 @@ class Relay:
                 if self.command == "POST":
                     forward, refusal, kinds = review_body(body)
                     if not forward:
-                        log(relay.folder, "refused an MCP request a Boat worker may not make")
+                        log(relay.folder, f"refused an MCP request a Boat worker may not make: {names(body)}")
                         return self.answer(refusal) if refusal is not None else self.deny(403)
                 token = relay.credentials.token(opaque)
                 if token is None:

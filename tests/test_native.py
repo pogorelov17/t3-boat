@@ -255,6 +255,10 @@ class RelayTests(NativeBase):
         self.assertEqual(post(port, mine, {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})[0], 403)
         self.assertEqual(post(port, mine, [])[0], 403)
         self.assertEqual(len(self.t3.received), before)
+        log = (boat_run.run_dir("bx_one") / "relay.log").read_text()
+        self.assertIn("refused an MCP request a Boat worker may not make: tools/call t3_thread_send", log)
+        self.assertIn("refused an MCP request a Boat worker may not make: resources/read", log)
+        self.assertNotIn("lead", log)  # Names only; never arguments.
         # Allowed: the protocol, notifications, and the own-thread tools.
         self.assertEqual(post(port, mine, {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
         self.assertEqual(message(*post(port, mine, tool("send_to_user", {"message": "hello"}))[1:])["result"],
