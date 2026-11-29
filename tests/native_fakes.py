@@ -65,8 +65,8 @@ if args[0] == "new":
     sys.exit(int(os.environ.get("FAKE_BOAT_NEW_STATUS", "0")))
 def gone(vm):
     (root / vm).mkdir(parents=True, exist_ok=True); (root / vm / "gone").touch()
-def operation(op, vm, status):
-    print(json.dumps({"operation": {"id": op, "targetId": vm, "kind": "sandbox", "status": status}}))
+def operation(op, vm, status, kind="sandbox"):
+    print(json.dumps({"operation": {"id": op, "targetId": vm, "kind": kind, "status": status}}))
 def refuse(status, code, text):
     print(json.dumps({"code": code, "error": text, "event": "error", "status": status}))
     sys.exit(1)
@@ -92,7 +92,8 @@ if args[0] == "delete":
     operation(op, vm, status)
     sys.exit(0)
 if args[0] == "deletion" and args[1] == "status":
-    # An operation reports its recorded status; FAKE_BOAT_ROOT/ops/OP.next is the status it reaches next.
+    # An operation reports its recorded status; FAKE_BOAT_ROOT/ops/OP.next is the status it reaches next. A test
+    # may record an "id" or "kind" for OP, which Boat then reports instead of OP's own (an answer about another).
     path = root / "ops" / args[2]
     if not path.exists():
         refuse(404, "not_found", "not found (404)")
@@ -104,7 +105,7 @@ if args[0] == "deletion" and args[1] == "status":
         later.unlink()
     if data["status"] == "completed":
         gone(data["vm"])
-    operation(args[2], data["vm"], data["status"])
+    operation(data.get("id", args[2]), data["vm"], data["status"], data.get("kind", "sandbox"))
     sys.exit(0)
 if args[0] == "info":
     # Boat's answer for one sandbox: 404 once it is deleted; 403 when FAKE_BOAT_ROOT/info-forbidden exists.

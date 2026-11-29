@@ -66,6 +66,10 @@ DELETION_FIELDS = {"status", "operation", "at", "previous", "error", "evidence"}
 # The statuses a deletion is recorded in before Boat named its operation: requested (its answer never arrived),
 # failed (how earlier versions recorded that) and confirmed (Boat reported the VM gone).
 WITHOUT_OPERATION = ("requested", "failed", "confirmed")
+# The fields of a confirmed deletion: as this server records it (with the evidence that confirmed it), and as
+# versions before that recorded it (a completed operation's ID only). No version records a confirmation with an error.
+CONFIRMED_FIELDS = {"status", "operation", "at", "previous", "evidence"}
+EARLIER_CONFIRMED_FIELDS = {"status", "operation", "at"}
 
 
 def home():
@@ -189,10 +193,11 @@ def retirement_problem(retirement):
 
 def deletion_problem(deletion):
     """What makes `deletion` differ from every deletion record this server writes, or None. Earlier versions wrote
-    no `previous` or `evidence`, and recorded Boat's own status for an operation."""
+    no `previous` or `evidence`, and recorded Boat's own status for an operation (such as `requested`), which is
+    resumed by that operation's ID."""
     if not isinstance(deletion, dict) or not {"status", "operation", "at"} <= set(deletion) <= DELETION_FIELDS:
         return "its deletion does not hold a status, operation and time"
-    status, operation, evidence = deletion["status"], deletion["operation"], deletion.get("evidence")
+    status, operation = deletion["status"], deletion["operation"]
     if not _typed(status, str) or not DELETION_STATUS.fullmatch(status):
         return "its deletion status is not one this server records"
     if not (operation is None or (_typed(operation, str) and OPERATION_ID.fullmatch(operation))):
@@ -202,14 +207,31 @@ def deletion_problem(deletion):
             not isinstance(previous, list) or \
             not all(_typed(op, str) and OPERATION_ID.fullmatch(op) for op in previous):
         return "its deletion time, error or previous operations are not ones this server records"
-    if operation is None and status not in WITHOUT_OPERATION or operation is not None and status == "requested":
+    if operation is None and status not in WITHOUT_OPERATION:
         return f"its deletion status {status!r} contradicts its operation"
     if status == "confirmed":
-        if evidence not in (("operation", None) if operation else ("absent",)):
-            return "its deletion's confirmation does not agree with its operation"
+        if not (confirmed(deletion) or earlier_confirmation(deletion)):
+            return "its deletion's confirmation does not agree with its operation, or lacks its evidence"
     elif "evidence" in deletion:
         return "its deletion holds confirmation evidence but is not confirmed"
     return None
+
+
+def confirmed(deletion):
+    """Whether `deletion` is a confirmation as this server records it: with the evidence that confirmed it, Boat's
+    completed operation (by its ID) or Boat reporting that the VM no longer exists (without one)."""
+    return isinstance(deletion, dict) and set(deletion) == CONFIRMED_FIELDS and deletion["status"] == "confirmed" \
+        and deletion["evidence"] == ("operation" if deletion["operation"] is not None else "absent")
+
+
+def earlier_confirmation(deletion):
+    """Whether `deletion` is a confirmation as versions before evidence recorded it: status, a Boat operation ID and
+    the time, nothing else. Those versions recorded a pending operation in the very same fields, so this shape is
+    also what such a record becomes when only its status is changed: it is not proof until Boat reports that
+    operation completed (see boat-worker's confirm_deletion)."""
+    return isinstance(deletion, dict) and set(deletion) == EARLIER_CONFIRMED_FIELDS and \
+        deletion["status"] == "confirmed" and _typed(deletion["operation"], str) and \
+        bool(OPERATION_ID.fullmatch(deletion["operation"]))
 
 
 def save(record, base=None):

@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1996,6 +1997,9 @@ class StartStopTests(NativeBase):
                      state="ended", ended=at, retirement={"status": "done", "at": at, "problems": []})
         legacy_released = dict(ended, state="deleted")
         del legacy_released["retirement"]
+        # An earlier version's confirmation counts once Boat reports that very operation completed (see
+        # test_a_confirmation_an_earlier_version_saved_counts_only_once_boat_reports_that_operation_completed).
+        self.boat_operation("bdop_4", "completed")
         cases = [  # (record, Boat shows the VM, expected deletion calls, final state)
             (dict(ended, deletion={"status": "confirmed", "operation": "bdop_4", "at": at}), True, [], "deleted"),
             (legacy_released, True, [], "deleted"),
@@ -2017,6 +2021,194 @@ class StartStopTests(NativeBase):
                     worker.stop("bx_run")
                 self.assertEqual(calls, expected)
                 self.assertEqual(boat_run.load("bx_run")["state"], state)
+
+    # The deletion records the writer of 4edd889 (an earlier version of this server) saved, captured by running
+    # that version's own confirm_deletion and released with Boat's answers canned (requested, pending until the wait
+    # ended, completed): its every distinct save, with only the times left out. Its run records hold these fields.
+    WRITER_4EDD889_FIELDS = ["created", "deletion", "effort", "ended", "instance", "label", "model", "provider",
+                             "remote_port", "retirement", "role", "secrets_dir", "state", "t3_port", "version", "vm",
+                             "workspace"]
+    WRITER_4EDD889 = {
+        "requested, before Boat answered": ("ended", {"operation": None, "status": "requested"}),
+        "Boat's raw requested, with its operation": ("ended", {"operation": "bdop_1", "status": "requested"}),
+        "Boat's raw pending": ("ended", {"operation": "bdop_1", "status": "pending"}),
+        "pending when the wait ended": ("ended", {"error": "Deletion of bx_run is pending. Check: boat deletion "
+                                                           "status bdop_1", "operation": "bdop_1", "status": "pending"}),
+        "failed, without its operation": ("ended", {"error": "Deletion of bx_run is requested. Check: boat deletion "
+                                                             "status bdop_1", "operation": None, "status": "failed"}),
+        "Boat's raw completed": ("ended", {"operation": "bdop_1", "status": "completed"}),
+        "confirmed": ("ended", {"operation": "bdop_1", "status": "confirmed"}),
+        "released": ("deleted", {"operation": "bdop_1", "status": "confirmed"}),
+    }
+
+    def historical(self, name):
+        """Save the run record the writer of 4edd889 saved in state `name` (WRITER_4EDD889); returns it."""
+        state, deletion = self.WRITER_4EDD889[name]
+        at = boat_run.now()
+        record = dict(boat_run.new_record("bx_run", "codex", "fixture", "low", "fixture", self.stub), state=state,
+                      ended=at, retirement={"status": "done", "at": at, "problems": []}, deletion=dict(deletion, at=at))
+        self.assertEqual(sorted(record), self.WRITER_4EDD889_FIELDS)
+        boat_run.save(record)
+        return record
+
+    def boat_operation(self, op, status, **answer):
+        """Make the Boat double hold deletion operation `op` of bx_run in `status`; `answer` may name the VM, kind
+        or ID Boat reports for it instead (an answer about another operation)."""
+        (self.boat / "ops").mkdir(parents=True, exist_ok=True)
+        (self.boat / "ops" / op).write_text(json.dumps(dict({"vm": "bx_run", "status": status}, **answer)))
+
+    def boat_deletion_calls(self):
+        """Every deletion request, deletion status query and VM query made to the Boat double, in order."""
+        path = self.boat / "calls"
+        calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [call[:3] for call in calls if call[0] in ("delete", "deletion", "info")]
+
+    def release_spies(self):
+        """Patches that count every local retirement step a release could take, and Boat's answer about the VM."""
+        return [patch.object(owner, name) for owner, name in [
+            (worker.boat_relay, "stop"), (worker, "stop_providers"), (worker.boat_run, "set_instance"),
+            (worker.boat_run, "remove_instance"), (worker, "vm_absent")]]
+
+    def test_every_deletion_record_the_4edd889_writer_saved_is_trusted(self):
+        for name in self.WRITER_4EDD889:
+            with self.subTest(saved=name):
+                record = self.historical(name)
+                self.assertEqual(boat_run.saved("bx_run"), record)
+
+    def test_an_operation_an_earlier_version_saved_as_requested_is_resumed_by_its_id_never_deleted_again(self):
+        # 4edd889 saved Boat's own status: `requested`, with the operation Boat named. A retry checks that operation
+        # with Boat (the real delete_check_vm against the Boat double) and requests no second deletion.
+        self.historical("Boat's raw requested, with its operation")
+        self.boat_operation("bdop_1", "completed")
+        with patch.object(worker.time, "sleep"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"],
+                          record["deletion"]["evidence"]), ("deleted", "confirmed", "bdop_1", "operation"))
+
+    def test_a_requested_operation_that_boat_reports_failed_is_retried_once_and_others_never(self):
+        # Boat's exact `failed` for that operation of that VM is still the proof that allows one new deletion.
+        self.historical("Boat's raw requested, with its operation")
+        self.boat_operation("bdop_1", "failed")
+        with patch.object(worker.time, "sleep"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"], ["delete", "--yes", "bx_run"]])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["operation"], record["deletion"]["previous"]),
+                         ("deleted", "bdop_2", ["bdop_1"]))
+
+    def test_a_requested_operation_with_an_answer_about_another_is_kept_and_resumed_later(self):
+        # An answer about another VM, kind or operation proves nothing: nothing is requested, the operation is kept,
+        # and the record it leaves is trusted by the next stop, which resumes the same operation.
+        for answer in ({"vm": "bx_other"}, {"kind": "snapshot"}, {"id": "bdop_2"}):
+            with self.subTest(answer=answer):
+                (self.boat / "calls").unlink(missing_ok=True)
+                self.historical("Boat's raw requested, with its operation")
+                self.boat_operation("bdop_1", "completed", **answer)
+                with patch.object(worker.time, "sleep"), patch("builtins.print"), \
+                        self.assertRaisesRegex(RuntimeError, "unexpected deletion operation"):
+                    worker.stop("bx_run")
+                record = boat_run.saved("bx_run")
+                self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
+                                 ("ended", "requested", "bdop_1"))
+                self.boat_operation("bdop_1", "completed")
+                with patch.object(worker.time, "sleep"), patch("builtins.print"):
+                    worker.stop("bx_run")
+                self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]] * 2)
+                self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_confirmation_an_earlier_version_saved_counts_only_once_boat_reports_that_operation_completed(self):
+        # 4edd889 saved a confirmation as status, operation and time only: also what its pending record becomes
+        # when only its status is flipped. Before a release counts it, one read-only query of that operation must
+        # report it completed, for this VM and kind. Any other answer changes nothing and requests nothing.
+        path = boat_run.run_dir("bx_run") / "run.json"
+        no_proof = {"pending": ("pending", {}), "failed": ("failed", {}), "unknown": ("cancelled", {}),
+                    "spelled otherwise": ("Completed", {}), "another VM": ("completed", {"vm": "bx_other"}),
+                    "another kind": ("completed", {"kind": "snapshot"}), "another operation": ("completed", {"id": "bdop_2"}),
+                    "no such operation": (None, {})}
+        for name in ("confirmed", "released"):
+            for case, (status, answer) in no_proof.items():
+                with self.subTest(saved=name, boat=case):
+                    (self.boat / "calls").unlink(missing_ok=True)
+                    shutil.rmtree(self.boat / "ops", ignore_errors=True)
+                    self.historical(name)
+                    if status is not None:
+                        self.boat_operation("bdop_1", status, **answer)
+                    before = self.evidence()
+                    with contextlib.ExitStack() as patches:
+                        spies = [patches.enter_context(patcher) for patcher in self.release_spies()]
+                        patches.enter_context(patch("builtins.print"))
+                        with self.assertRaisesRegex(RuntimeError, "bdop_1"):
+                            worker.stop("bx_run")
+                    self.assertEqual(self.evidence(), before)
+                    self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]])
+                    for spy in spies:
+                        spy.assert_not_called()
+            with self.subTest(saved=name, boat="completed"):
+                (self.boat / "calls").unlink(missing_ok=True)
+                self.historical(name)
+                self.boat_operation("bdop_1", "completed")
+                printing, printed = self.printing()
+                with printing:
+                    worker.stop("bx_run")
+                    worker.stop("bx_run")  # Now confirmed with its evidence: no further query.
+                self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]])
+                record = json.loads(path.read_text())
+                self.assertEqual((record["state"], record["deletion"]), ("deleted", {
+                    "status": "confirmed", "operation": "bdop_1", "at": record["deletion"]["at"], "previous": [],
+                    "evidence": "operation"}))
+                self.assertTrue(any("already released (deletion bdop_1)" in line for line in printed), printed)
+
+    def test_a_pending_deletion_flipped_to_confirmed_is_refused_and_changes_nothing(self):
+        # The reviewer's scenario: a stop leaves Boat's operation pending (with its error and previous operations).
+        # Its status alone is then flipped to confirmed, with no evidence or a null one, and also with the run
+        # flipped to released. A stop or a rollback must not count that: the record keeps its bytes, nothing local
+        # is retired and Boat is not asked anything. Also for the earlier version's pending record with its error.
+        record = boat_run.new_record("bx_run", "codex", "fixture", "low", "fixture", self.stub)
+        boat_run.save(record)
+        deleting, calls = self.deletions(("pending", "bdop_1"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"), \
+                self.assertRaisesRegex(RuntimeError, "pending"):
+            worker.stop("bx_run")
+        pending = boat_run.load("bx_run")
+        self.assertEqual((pending["state"], pending["retirement"]["status"], pending["deletion"]["status"],
+                          pending["deletion"]["previous"], "error" in pending["deletion"]),
+                         ("ended", "done", "pending", [], True))
+        flips = {"no evidence": {"status": "confirmed"}, "null evidence": {"status": "confirmed", "evidence": None}}
+        path = boat_run.run_dir("bx_run") / "run.json"
+        sources = {"this server's pending record": pending,
+                   "4edd889's pending record with its error": self.historical("pending when the wait ended")}
+        for source, saved in sources.items():
+            for flip, change in flips.items():
+                for state in ("ended", "deleted"):
+                    with self.subTest(source=source, flip=flip, state=state):
+                        (self.boat / "calls").unlink(missing_ok=True)
+                        corrupted = dict(saved, state=state, deletion=dict(saved["deletion"], **change))
+                        path.write_text(json.dumps(corrupted, indent=2, sort_keys=True) + "\n")
+                        before = self.evidence()
+                        with self.assertRaises(boat_run.BadRecord):
+                            boat_run.saved("bx_run")
+                        deleting, calls = self.deletions(("completed", "bdop_1"))
+                        with contextlib.ExitStack() as patches:
+                            spies = [patches.enter_context(patcher) for patcher in self.release_spies()]
+                            for patcher in (deleting, patch("builtins.print"), patch("sys.stderr")):
+                                patches.enter_context(patcher)
+                            with self.assertRaises(boat_run.BadRecord):
+                                worker.stop("bx_run")
+                            worker.roll_back(dict(record))
+                        self.assertEqual(self.evidence(), before)
+                        self.assertEqual(calls, [])
+                        self.assertEqual(self.boat_deletion_calls(), [])
+                        for spy in spies:
+                            spy.assert_not_called()
+        # The genuine pending record, restored, is resumed by its operation: no second deletion.
+        boat_run.save(pending)
+        deleting, calls = self.deletions(("completed", "bdop_1"))
+        with deleting, patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", "bdop_1")])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
 
     @staticmethod
     def corruptions(record):
@@ -2097,14 +2289,23 @@ class StartStopTests(NativeBase):
             yield "deletion evidence that is not written", variant(put("deletion", "evidence", "maybe"))
             if deletion["status"] != "confirmed":
                 yield "confirmation evidence of an unconfirmed deletion", variant(put("deletion", "evidence", "operation"))
+                # Only the step that confirms a deletion writes `confirmed`, always with its evidence and never with
+                # an error: a status flipped to it, with no evidence or a null one, confirms nothing.
+                yield "a status flipped to confirmed", variant(put("deletion", "status", "confirmed"))
+                yield "a status flipped to confirmed with null evidence", variant(
+                    lambda copy: copy["deletion"].update(status="confirmed", evidence=None))
+                if state == "ended":
+                    yield "released by a status flipped to confirmed", variant(
+                        lambda copy: (copy.update(state="deleted"), copy["deletion"].update(status="confirmed")))
+            else:
+                yield "a confirmation with null evidence", variant(put("deletion", "evidence", None))
+                yield "a confirmation with an error", variant(put("deletion", "error", "Deletion of bx_run is pending"))
             if deletion["operation"] is None:
                 yield "a pending deletion without its ID", variant(put("deletion", "status", "pending"))
                 if deletion["status"] == "confirmed":
                     yield "confirmed by an operation without its ID", variant(put("deletion", "evidence", "operation"))
-            else:
-                yield "a request with an operation ID", variant(put("deletion", "status", "requested"))
-                if deletion["status"] == "confirmed":
-                    yield "confirmed absent with an operation ID", variant(put("deletion", "evidence", "absent"))
+            elif deletion["status"] == "confirmed":
+                yield "confirmed absent with an operation ID", variant(put("deletion", "evidence", "absent"))
             if state == "deleted":
                 yield "released without its deletion", variant(drop("deletion"))
                 pending = {"status": "pending", "operation": deletion["operation"] or "bdop_9",

@@ -262,6 +262,19 @@ class DeletionFailed(RuntimeError):
         self.operation, self.status = operation, status
 
 
+def reported_operation(stdout, vm, operation_id=None):
+    """The ID and status of the deletion operation Boat reported in `stdout` (`boat delete` or `boat deletion status`
+    with --json). Raises ValueError, TypeError or KeyError for anything but an answer about a sandbox deletion of
+    `vm` (and, with `operation_id`, about that very operation)."""
+    operation = json.loads(stdout)["operation"]
+    identity = operation["id"]
+    if (operation["targetId"] != vm or operation["kind"] != "sandbox"
+            or not isinstance(identity, str) or not OPERATION_ID.fullmatch(identity)
+            or (operation_id and identity != operation_id)):
+        raise ValueError("unexpected deletion operation")
+    return identity, operation.get("status")
+
+
 def delete_check_vm(vm, operation_id=None, progress=None):
     """Delete `vm` and wait until Boat confirms that exact deletion; returns its operation ID.
 
@@ -283,13 +296,7 @@ def delete_check_vm(vm, operation_id=None, progress=None):
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
                                     text=True, check=True, timeout=20)
-            operation = json.loads(result.stdout)["operation"]
-            identity = operation["id"]
-            if (operation["targetId"] != vm or operation["kind"] != "sandbox"
-                    or not isinstance(identity, str) or not OPERATION_ID.fullmatch(identity)
-                    or (operation_id and identity != operation_id)):
-                raise ValueError("unexpected deletion operation")
-            status = operation.get("status")
+            identity, status = reported_operation(result.stdout, vm, operation_id)
         except (ValueError, TypeError, KeyError) as exc:
             raise RuntimeError(f"Boat returned an unexpected deletion operation for {vm}. Check Boat.") from exc
         except subprocess.SubprocessError as exc:
@@ -690,7 +697,8 @@ def confirm_deletion(record):
     the first did not take effect: Boat reporting that the recorded operation failed. A request whose operation ID
     is unknown (Boat never answered, or the ID could not be saved) is reconciled with Boat's answer about the VM;
     unless Boat reports the VM gone, its outcome stays unknown and this raises, requesting nothing. Writes are
-    retried; a confirmation that still cannot be recorded raises instead of being reported."""
+    retried; a confirmation that still cannot be recorded raises instead of being reported. A confirmation an earlier
+    version recorded without its evidence counts only once Boat reports its operation completed (confirm_earlier)."""
     vm = record["vm"]
     # Only a record without any deletion is proof that none was requested; one that is not a deletion record this
     # server writes may have lost the outcome of a request, so nothing is requested from it.
@@ -701,7 +709,7 @@ def confirm_deletion(record):
                                  f"{boat_run.run_dir(vm) / 'run.json'}")
     deletion = record.get("deletion") or {}
     if deletion.get("status") == "confirmed":
-        return deletion.get("operation")
+        return confirm_earlier(record) if boat_run.earlier_confirmation(deletion) else deletion["operation"]
     operation = deletion.get("operation")
     operation = operation if isinstance(operation, str) and OPERATION_ID.fullmatch(operation) else None
     previous = [op for op in deletion.get("previous") or [] if isinstance(op, str)]
@@ -755,6 +763,28 @@ def reconcile(record, deletion, previous):
                        f"boat delete --yes {vm}")
 
 
+def confirm_earlier(record):
+    """Count a confirmation an earlier version recorded (boat_run.earlier_confirmation) only on Boat's own proof:
+    one read-only `boat deletion status` of that very operation reports it `completed`, for this VM. The confirmation
+    is then recorded with that evidence. Any other answer, or none, raises and leaves the record as it is: it names
+    the deletion confirmed, so nothing is requested from it, and nothing replaces it."""
+    vm, operation = record["vm"], record["deletion"]["operation"]
+    try:
+        result = subprocess.run(["boat", "deletion", "status", operation, "--json"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=20)
+        status = reported_operation(result.stdout, vm, operation)[1]
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError):
+        status, seen = None, "Boat gave no answer about that operation of this VM"
+    else:
+        seen = "Boat reports " + shown_status(status)
+    if status != "completed":
+        raise RuntimeError(f"The deletion of {vm} was recorded as confirmed by an earlier version of T3 Boat, without "
+                           f"the evidence this version records, and {seen}, so it is not counted. Nothing was changed "
+                           f"and no deletion is requested. Check: boat deletion status {operation}; once it reports "
+                           f"completed, run boat-worker stop {vm} again")
+    return finish_deletion(record, operation)
+
+
 def finish_deletion(record, operation):
     """Record a deletion Boat confirmed: by its completed operation, or (operation None) by reporting the VM gone."""
     vm = record["vm"]
@@ -775,8 +805,7 @@ def finish_deletion(record, operation):
 def released(record):
     """Mark a run released once both its local retirement and its VM deletion are done, and record it; raises
     when that cannot be recorded, so a release is never reported that this server did not save."""
-    if (record.get("retirement") or {}).get("status") == "done" and \
-            (record.get("deletion") or {}).get("status") == "confirmed":
+    if (record.get("retirement") or {}).get("status") == "done" and boat_run.confirmed(record.get("deletion")):
         try:
             persist(dict(record, state="deleted"))
             record["state"] = "deleted"
@@ -969,6 +998,8 @@ def stop(vm):
 def release(record):
     vm = record["vm"]
     if record.get("state") == "deleted":
+        if boat_run.earlier_confirmation(record.get("deletion")):
+            confirm_earlier(record)  # Raises, changing nothing, unless Boat reports that operation completed.
         print(f"{vm} was already released (deletion {(record.get('deletion') or {}).get('operation')})")
         return
     problems = []
