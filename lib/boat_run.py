@@ -330,6 +330,23 @@ def secret_file(record, value):
     return path
 
 
+# The GitHub repository forms T3 Boat setup accepts (bin/t3-boat repo_slug): HTTPS or SSH, no credentials.
+GITHUB_REPOSITORY = re.compile(r"(?:https://github\.com/|git@github\.com:)([a-z0-9][a-z0-9-]*)/([a-z0-9_.-]+?)(?:\.git)?/?",
+                               re.IGNORECASE | re.ASCII)
+
+
+def canonical_origin(value):
+    """The repository identity a worker VM receives: `https://github.com/OWNER/REPO.git`, from a stub origin in
+    one of the forms setup accepts. Anything else, such as a URL that carries a user, token, query or fragment, is
+    refused, and the refusal never repeats the value, since it may hold a credential."""
+    match = GITHUB_REPOSITORY.fullmatch(value) if isinstance(value, str) else None
+    if match is None or match[2].lower() in (".", "..", ".git"):
+        raise RunError("The project stub's origin is not a GitHub repository URL of the form "
+                       "https://github.com/OWNER/REPO.git without credentials, query or fragment (its value is not "
+                       "shown, since it may hold a credential). Register the repository again with t3-boat setup")
+    return f"https://github.com/{match[1]}/{match[2]}.git"
+
+
 def mcp_urls(port):
     return {f"http://{host}:{port}/mcp" for host in ("127.0.0.1", "localhost", "[::1]")}
 

@@ -420,6 +420,7 @@ def native_bootstrap(provider, guide, workspace, secrets, origin):
     if not isinstance(guide, str) or "\0" in guide:
         raise ValueError("The worker instructions contain a NUL byte or are not text, so no worker can start. "
                          "Repair the playbook file, then restart the container or rerun t3-boat setup")
+    origin = boat_run.canonical_origin(origin)  # Never a credential-bearing URL on the VM.
     folders = "".join(f"""
 if ! mkdir -p {shlex.quote(folder)} 2>/dev/null; then
   sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" {shlex.quote(folder)} || {{

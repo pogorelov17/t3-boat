@@ -935,6 +935,26 @@ class StartStopTests(NativeBase):
         with self.assertRaisesRegex(boat_run.RunError, "lead instance"):
             boat_run.set_instance(lead, True)
 
+    def test_a_stub_origin_with_credentials_is_refused_before_any_vm_and_never_shown(self):
+        self.apply("codex")
+        secret = "ghp_" + "S3cr3t" * 6
+        for origin in (f"https://user:{secret}@github.com/o/r.git", f"https://github.com/o/r.git?access_token={secret}"):
+            with self.subTest(origin=origin), patch.object(worker, "provision") as provision, \
+                    patch("builtins.print") as printed:
+                subprocess.run(["git", "config", "remote.origin.url", origin], cwd=self.stub, check=True)
+                with self.assertRaises((ValueError, RuntimeError)) as caught:
+                    worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+                provision.assert_not_called()
+                self.assertNotIn("S3cr3t", str(caught.exception) + repr(printed.call_args_list))
+        # An accepted form reaches the VM only as its canonical, credential-free URL.
+        subprocess.run(["git", "config", "remote.origin.url", "git@github.com:o/r.git"], cwd=self.stub, check=True)
+        self.driver = "codex"
+        script, _, _ = self.start(provider="codex", model="gpt-6.2-astra", effort="high")
+        self.assertIn("git config remote.origin.url https://github.com/o/r.git", script)
+        self.assertNotIn("git@github.com", script)
+        with self.assertRaises(boat_run.RunError):
+            worker.native_bootstrap("codex", "guide", "/w", "/s", f"https://u:{secret}@github.com/o/r.git")
+
     def test_the_native_vm_script_prepares_the_folders_t3_names_and_the_instructions(self):
         vm_home = self.home / "vm"
         vm_home.mkdir()
@@ -1019,6 +1039,25 @@ class TranslationTests(unittest.TestCase):
         self.assertNotIn("secret", command)
         unsafe = boat_run.provider_command(record, [], "/w", {"T3CODE_THREAD_ID": "x;y"})
         self.assertNotIn("T3CODE_THREAD_ID", unsafe)
+
+    def test_the_vm_gets_only_a_canonical_credential_free_github_origin(self):
+        for given in ("https://github.com/o/r.git", "https://github.com/o/r", "https://GitHub.com/o/r.git/",
+                      "git@github.com:o/r.git", "git@GITHUB.COM:o/r"):
+            with self.subTest(given=given):
+                self.assertEqual(boat_run.canonical_origin(given), "https://github.com/o/r.git")
+        self.assertEqual(boat_run.canonical_origin("https://github.com/Owner-1/Repo_2.x.git"),
+                         "https://github.com/Owner-1/Repo_2.x.git")
+        secret = "ghp_" + "S3cr3t" * 6
+        for refused in (f"https://user:{secret}@github.com/o/r.git", f"https://{secret}@github.com/o/r.git",
+                        f"https://x-access-token:{secret}@github.com/o/r", f"https://github.com/o/r.git?token={secret}",
+                        f"https://github.com/o/r.git#{secret}", f"ssh://git:{secret}@github.com/o/r.git",
+                        f"https://github.com@{secret}.example/o/r.git", f"http://github.com/o/{secret}",
+                        "https://gitlab.com/o/r.git", "https://github.com/o/r/tree/main", "https://github.com/o/..",
+                        f"https://github.com/o/r.git\n{secret}", "", None):
+            with self.subTest(refused=refused), self.assertRaises(boat_run.RunError) as caught:
+                boat_run.canonical_origin(refused)
+            self.assertNotIn(secret, str(caught.exception))
+            self.assertNotIn("S3cr3t", str(caught.exception))
 
     def test_a_secret_file_must_be_a_regular_file_t3_named_in_its_folder(self):
         with tempfile.TemporaryDirectory() as folder:
