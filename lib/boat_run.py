@@ -37,6 +37,11 @@ SECRET_FILE = re.compile(r"[0-9a-f]{32}")
 # Environment T3 sets for a provider process that the VM's process also needs; values are checked before use.
 PASSED_ENV = ("T3CODE_THREAD_ID", "CLAUDE_CODE_ENTRYPOINT")
 SAFE_VALUE = re.compile(r"[A-Za-z0-9._:/@+-]{1,256}")
+# T3 0.1.11 builds a scratch folder name from an ISO date, ASCII title words and a thread ID. Keeping the same
+# character and size envelope means a provider frame can select only one T3-shaped direct child of the managed
+# scratch root; it cannot turn this preparation into a general mkdir facility.
+SCRATCH_FOLDER = re.compile(r"[a-z0-9][a-z0-9-]{0,127}", re.ASCII)
+CODEX_CWD_METHODS = frozenset(("thread/start", "thread/resume", "thread/fork", "turn/start"))
 
 
 class RunError(RuntimeError):
@@ -745,6 +750,65 @@ def decode(data):
         return NOT_JSON
 
 
+def managed_scratch_cwd(cwd):
+    """`cwd` when it is exactly one T3-shaped child of this coordinator's managed scratch root, else None.
+
+    T3's root is `<baseDir>/scratch`; in the production image baseDir is `$HOME/.t3`. This is deliberately lexical:
+    the VM-side preparation separately proves that the fixed root and selected child do not resolve through a
+    symlink. Other paths keep their existing behaviour and are never created here.
+    """
+    if not isinstance(cwd, str):
+        return None
+    root = os.path.abspath(os.path.join(home(), ".t3", "scratch"))
+    name = os.path.basename(cwd)
+    if (not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd or os.path.dirname(cwd) != root
+            or not SCRATCH_FOLDER.fullmatch(name) or os.path.join(root, name) != cwd):
+        return None
+    return cwd
+
+
+def codex_scratch_cwd(record, line):
+    """The managed scratch cwd a Codex workspace-setting request names, or None for every other frame."""
+    if record.get("provider") != "codex":
+        return None
+    value = decode(line)
+    if not isinstance(value, dict) or value.get("method") not in CODEX_CWD_METHODS:
+        return None
+    params = value.get("params")
+    return managed_scratch_cwd(params.get("cwd")) if isinstance(params, dict) else None
+
+
+def scratch_prepare_command(cwd):
+    """A VM command that creates one already-validated scratch child without following a symlink.
+
+    The absolute path is kept: Codex sees the same T3-selected workspace identity on the coordinator and VM. The
+    command uses no sudo and copies nothing. `realpath -e` checks every existing component after creation; an
+    existing symlink at either the fixed root or child is refused.
+    """
+    if managed_scratch_cwd(cwd) is None:
+        raise RunError("a provider frame did not name one managed T3 scratch workspace")
+    root = os.path.dirname(cwd)
+    return (f"umask 077; root={shlex.quote(root)}; target={shlex.quote(cwd)}; "
+            'mkdir -p -- "$root" || exit 1; '
+            '[ ! -L "$root" ] && [ "$(realpath -e -- "$root")" = "$root" ] || exit 1; '
+            'if [ -e "$target" ] || [ -L "$target" ]; then '
+            '  [ -d "$target" ] && [ ! -L "$target" ] || exit 1; '
+            'else mkdir -- "$target" || exit 1; fi; '
+            '[ "$(realpath -e -- "$target")" = "$target" ] || exit 1; chmod 700 -- "$target"')
+
+
+def prepare_scratch(record, cwd):
+    """Synchronously prove `cwd` ready on this run's VM, before its Codex request may be forwarded."""
+    try:
+        command = scratch_prepare_command(cwd)
+        remote(record["vm"], command, timeout=20)
+    except (KeyError, OSError, subprocess.SubprocessError, RunError):
+        # Do not repeat a provider-supplied path or a Boat answer: either could contain terminal control text or a
+        # credential. The caller ends the provider input, so the refused frame and every later one stay local.
+        raise RunError("the worker VM could not prepare its T3 scratch workspace; the frame was not passed to "
+                       "the provider") from None
+
+
 def holds_token(value, credentials):
     """Whether a decoded JSON value contains a known T3 token in any string: key, value or the root itself."""
     stack = [value]
@@ -827,12 +891,14 @@ def rewrite_arg(arg, record, credentials):
     return out
 
 
-def forward_frames(lines, write, record, credentials, before_write=None):
+def forward_frames(lines, write, record, credentials, before_write=None, before_frame=None):
     """Pass T3's frames (`lines`, bytes each) to the VM process through `write`. Each frame is rewritten and passes
     the final check first; `before_write()` (registering new credentials with the relay) runs before it is
     written. A frame that cannot be made credential-free raises RunError before any byte of it is written, and
     nothing after it is read or written."""
     for line in lines:
+        if before_frame is not None:
+            before_frame(line)
         out = rewrite_line(line, record, credentials)
         if before_write is not None:
             before_write()

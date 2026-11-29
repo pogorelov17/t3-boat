@@ -148,9 +148,18 @@ def main():
 
     def pump():
         source = sys.stdin.buffer
+        prepared = set()
+
+        def prepare(frame):
+            cwd = boat_run.codex_scratch_cwd(record, frame)
+            if cwd is None or cwd in prepared:
+                return
+            boat_run.prepare_scratch(record, cwd)
+            prepared.add(cwd)
+
         try:
             # Every frame passes the final credential check before any byte of it is written.
-            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register)
+            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register, prepare)
         except boat_run.RunError as error:
             # Fail closed: the frame is not sent, and the provider's input ends, as when T3 closes the session.
             sys.stderr.write(f"T3 Boat worker: {error}\n")

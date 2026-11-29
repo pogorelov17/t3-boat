@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -537,6 +538,100 @@ class WrapperTests(NativeBase):
                 # The process has exited, so its credential was released again.
                 ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
                 self.assertEqual(post(record["remote_port"], credential, ping)[0], 403)
+
+    def test_codex_scratch_workspaces_exist_before_start_resume_fork_and_turn_reach_the_vm(self):
+        vm = "bx_scratch"
+        self.run_record(vm)
+        scratch = self.home / ".t3/scratch"
+        first, second = scratch / "2026-11-29-first-1234abcd", scratch / "2026-11-29-second-5678efab"
+        first_on_vm, second_on_vm = vm_path(self.boat, vm, first), vm_path(self.boat, vm, second)
+        cli = self.boat / "vmtools/codex"
+        cli.write_text(
+            "#!/bin/sh\n"
+            'out="$HOME/received"\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 31\n'
+            'test -d ' + shlex.quote(str(first_on_vm)) + ' || exit 41\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 32\n'
+            'test -d ' + shlex.quote(str(first_on_vm)) + ' || exit 42\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 33\n'
+            'test -d ' + shlex.quote(str(second_on_vm)) + ' || exit 43\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 34\n'
+            'test -d ' + shlex.quote(str(second_on_vm)) + ' || exit 44\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 35\n')
+        cli.chmod(0o755)
+        frames = [
+            {"id": 1, "method": "thread/start", "params": {"cwd": str(first)}},
+            {"id": 2, "method": "thread/resume", "params": {"threadId": "one", "cwd": str(first)}},
+            {"id": 3, "method": "thread/fork", "params": {"threadId": "one", "cwd": str(second)}},
+            {"id": 4, "method": "turn/start", "params": {"threadId": "two", "cwd": str(second), "input": []}},
+            {"id": 5, "method": "turn/start", "params": {"threadId": "two", "cwd": None, "input": []}},
+        ]
+        result = self.wrapper(vm, ["app-server"], b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line) for line in (self.boat / vm / "home/received").read_text().splitlines()],
+                         frames)
+        self.assertTrue(first_on_vm.is_dir())
+        self.assertTrue(second_on_vm.is_dir())
+        self.assertNotEqual(first_on_vm, second_on_vm)
+        calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+        preparations = [call[2] for call in calls if call[:2] == ["ssh", vm] and "target=" in call[2]]
+        self.assertEqual(len(preparations), 2)  # start/resume and fork/turn each share their one prepared cwd.
+
+    def test_existing_scratch_folder_is_kept_and_ordinary_or_unrelated_cwds_are_not_created(self):
+        vm = "bx_existingscratch"
+        self.run_record(vm)
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch"
+        existing = scratch / "2026-11-29-existing-1234abcd"
+        existing_on_vm = vm_path(self.boat, vm, existing)
+        existing_on_vm.mkdir(parents=True)
+        marker = existing_on_vm / "kept"
+        marker.write_text("yes")
+        project = self.home / "projects/o/r"
+        nested = scratch / "nested/not-a-t3-thread-folder"
+        frames = [
+            {"id": 1, "method": "thread/resume", "params": {"threadId": "one", "cwd": str(existing)}},
+            {"id": 2, "method": "thread/start", "params": {"cwd": str(project)}},
+            {"id": 3, "method": "thread/start", "params": {"cwd": str(nested)}},
+            {"id": 4, "method": "config/read", "params": {"cwd": str(scratch / "unrelated")}},
+        ]
+        result = self.wrapper(vm, ["app-server"], b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(marker.read_text(), "yes")
+        self.assertFalse(vm_path(self.boat, vm, nested).exists())
+        self.assertFalse(vm_path(self.boat, vm, scratch / "unrelated").exists())
+        (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+        self.assertEqual([json.loads(line) for line in stdin_file.read_text().splitlines()], frames)
+
+    def test_a_scratch_symlink_or_prepare_failure_refuses_the_frame_and_every_frame_after_it(self):
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch"
+        target = scratch / "2026-11-29-linked-1234abcd"
+        frames = [
+            {"id": 1, "method": "thread/start", "params": {"cwd": str(target)}},
+            {"id": 2, "method": "turn/start", "params": {"threadId": "one", "cwd": str(target), "input": []}},
+        ]
+        for kind, vm in (("root", "bx_scratchrootlink"), ("child", "bx_scratchchildlink")):
+            with self.subTest(kind=kind):
+                self.run_record(vm)
+                root_on_vm = vm_path(self.boat, vm, scratch)
+                target_on_vm = vm_path(self.boat, vm, target)
+                outside = self.boat / vm / "outside"
+                outside.mkdir(parents=True)
+                if kind == "root":
+                    root_on_vm.parent.mkdir(parents=True)
+                    root_on_vm.symlink_to(outside, target_is_directory=True)
+                else:
+                    target_on_vm.parent.mkdir(parents=True)
+                    target_on_vm.symlink_to(outside, target_is_directory=True)
+                result = self.wrapper(vm, ["app-server"],
+                                      b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(b"could not prepare its T3 scratch workspace", result.stderr)
+                self.assertNotIn(str(target).encode(), result.stderr)
+                (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+                self.assertEqual(stdin_file.read_bytes(), b"")
+                self.assertEqual(list(outside.iterdir()), [])
 
     def test_a_frame_that_cannot_be_made_credential_free_ends_the_input_and_never_reaches_the_vm(self):
         record = self.run_record("bx_closed")
@@ -3054,6 +3149,30 @@ class TranslationTests(unittest.TestCase):
                 boat_run.forward_frames(iter([json.dumps([self.SENTINEL]).encode()]), written.append, self.record,
                                         self.known(), lambda: None)
             self.assertEqual(written, [])
+
+    def test_only_codex_workspace_requests_name_a_direct_managed_scratch_child(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
+            root = Path(folder) / ".t3/scratch"
+            scratch = root / "2026-11-29-thread-1234abcd"
+            methods = ("thread/start", "thread/resume", "thread/fork", "turn/start")
+            for method in methods:
+                frame = json.dumps({"id": 1, "method": method, "params": {"cwd": str(scratch)}}).encode()
+                with self.subTest(method=method):
+                    self.assertEqual(boat_run.codex_scratch_cwd({"provider": "codex"}, frame), str(scratch))
+            refused = [
+                ({"provider": "claudeAgent"}, {"method": "thread/start", "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": "config/read", "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root)}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root / "a/b")}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root / "a/../b")}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": None}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": 7}}),
+            ]
+            for record, frame in refused:
+                with self.subTest(frame=frame):
+                    self.assertIsNone(boat_run.codex_scratch_cwd(record, json.dumps(frame).encode()))
+            for not_json in (b"not json", b"[]", b"null"):
+                self.assertIsNone(boat_run.codex_scratch_cwd({"provider": "codex"}, not_json))
 
     def test_the_vm_command_keeps_arguments_and_passes_only_listed_safe_variables(self):
         record = {"provider": "claudeAgent"}
