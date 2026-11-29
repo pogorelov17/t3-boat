@@ -552,6 +552,15 @@ class HelperTests(unittest.TestCase):
             "type": "provider-session.detach", "commandId": "c1", "threadId": child, "providerSessionId": "s1",
             "reason": "client-requested"})
 
+    def test_it_writes_the_complete_response_when_stdout_is_a_pipe(self):
+        session = {"id": "shared-session", "providerInstanceId": "boat-bx_a", "status": "ready"}
+        ops = [{"op": "sessions", "threadId": f"thread-{i}"} for i in range(1500)]
+        reply = {"_tag": "Success", "value": {"providerSessions": [session]}}
+        server, result = self.helper(lambda tag, payload: reply, ops)
+        self.assertEqual(len(server.requests), len(ops))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [{"ok": True, "sessions": [session]}] * len(ops))
+
     def test_a_refused_session_token_prints_nothing_and_fails(self):
         server, result = self.helper(lambda tag, payload: {"_tag": "Success", "value": {}},
                                      [{"op": "sessions", "threadId": "t1"}], bearer="wrong")
