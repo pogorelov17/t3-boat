@@ -180,6 +180,11 @@ class StartupTests(unittest.TestCase):
 
     def test_every_worker_delegated_to_its_own_child_thread_is_delegated(self):
         self.assertEqual(checks.startup(both(), TITLES), ("delegated", []))
+        # T3 0.1.11's own form of a child thread ID: percent-encoded and longer than a UUID (synthetic values).
+        real_form = ["thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-00000000000" + str(n)
+                     + "%3Adelegate-task%3Astub-" + title for n, title in enumerate(TITLES)]
+        self.assertEqual(checks.children(both(*real_form), TITLES),
+                         ([(TITLES[0], real_form[0], "bx_sim1"), (TITLES[1], real_form[1], "bx_sim2")], []))
         self.assertEqual(checks.children(both(), TITLES),
                          ([(TITLES[0], "thread-1", "bx_sim1"), (TITLES[1], "thread-2", "bx_sim2")], []))
 

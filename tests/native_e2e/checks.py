@@ -125,8 +125,9 @@ def mutation(kind, real, broken, vm):
 STARTED = re.compile(r"\S+ boat-worker start (\S+) vm (\S+) exit (-?\d+)")
 DELEGATED = re.compile(r"\S+ delegate_task (\S+) (.*)")
 VM_ID = re.compile(r"bx_[A-Za-z0-9]+")
-# A child thread ID as T3 hands it out: one word, safe in a URL path segment and in `read title child vm`.
-CHILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+# A child thread ID as T3 0.1.11 hands it out (`thread:delegated-task:command%3Amcp%3A...`): one word of URL-safe
+# and percent-encoded characters, so `read title child vm` and the UI's URL take it as it is.
+CHILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:%-]{0,511}")
 
 
 def child_thread(logged):
