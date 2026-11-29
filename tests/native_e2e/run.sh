@@ -268,12 +268,13 @@ CLAUDE_VM=$(field e2e-claude-worker 3); CLAUDE_CHILD=$(field e2e-claude-worker 2
 cat >"$E/task-short.txt" <<'TASK'
 Automated T3 Boat end-to-end test. Do not use any tool and do not start, spawn or delegate to any agent. Reply with exactly one line: REPLY
 TASK
-python3 - "$E" "$CODEX_MODEL" "$CODEX_VM" <<'PY'
+python3 - "$E" "$CODEX_MODEL" "$CODEX_VM" "$STUB" <<'PY'
 import json, sys
-e, codex, vm = sys.argv[1:]
+e, codex, vm, stub = sys.argv[1:]
 task = open(e + "/task-short.txt").read()
 target = {"providerInstanceId": "boat-" + vm, "model": codex, "options": [{"id": "reasoningEffort", "value": "low"}]}
-script = {"workers": [{"title": "e2e-codex-crash", "start": ["--provider", "codex", "--model", codex, "--effort", "low"],
+script = {"workers": [{"title": "e2e-codex-crash", "cwd": stub,
+                       "start": ["--provider", "codex", "--model", codex, "--effort", "low"],
                        "task": task.replace("REPLY", "E2E_CRASH_READY")}],
           "delegate": [{"title": "e2e-codex-shared", "target": target, "task": task.replace("REPLY", "E2E_SHARED_DONE")}]}
 open(e + "/prompt-more.txt", "w").write("Stub lead: start one more worker and delegate a second child.\nSCRIPT:\n" + json.dumps(script))
