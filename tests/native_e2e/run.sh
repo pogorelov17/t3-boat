@@ -128,7 +128,8 @@ while read -r title child vm; do
   printf '%s %s\n' "$title" "$(printf '%s' "$value" | sha256sum | cut -c1-16)" >>"$E/evidence/expected-sha256_16.txt"
   ui answer "$(url "$child")" "FAKE-ONLY" "$E/dummy-$title" "$E/evidence/02-$i-$title-secret-saved.png"
 done <<<"$CHILDREN"
-done_child() { in_coord t3 thread show "$1" | grep -q 'E2E_DONE status='; }
+# Output is captured before grep: `cmd | grep -q` under pipefail fails with SIGPIPE when grep stops reading early.
+done_child() { local out; out=$(in_coord t3 thread show "$1") && grep -q 'E2E_DONE status=' <<<"$out"; }
 while read -r title child vm; do
   wait_for 600 "$title result" done_child "$child"
   in_coord t3 thread show "$child" >"$E/evidence/thread-$title.txt"
@@ -176,9 +177,9 @@ PY
 docker cp "$E/prompt-only.txt" nwt-coord:/tmp/nwt-coord/prompt-only.txt
 PROMPT_ONLY=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-only.txt' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')
-stub_replied() { in_coord t3 thread show "$PROMPT_ONLY" | grep -q 'received turn'; }
+stub_replied() { local out; out=$(in_coord t3 thread show "$PROMPT_ONLY") && grep -q 'received turn' <<<"$out"; }
 wait_for 120 "the prompt-only control thread" stub_replied
-in_coord t3 thread show "$PROMPT_ONLY" | grep -qF "$(tail -1 "$E/prompt-only.txt")"  # The line is in its prompt.
+grep -qF -- "$(tail -1 "$E/prompt-only.txt")" <<<"$(in_coord t3 thread show "$PROMPT_ONLY")"  # The line is in its prompt.
 python3 - "$E/expect/prompt-only.json" "$(url "$PROMPT_ONLY")" <<'PY'
 import json, sys
 value = json.load(open(sys.argv[1])); value["childUrl"] = sys.argv[2]; json.dump(value, open(sys.argv[1], "w"))
