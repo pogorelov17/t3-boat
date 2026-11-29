@@ -322,7 +322,7 @@ class RelayTests(NativeBase):
                 self.assertEqual(delivered.read_text(), f"value-for-child-{vm}")
                 self.assertEqual(delivered.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(delivered.parent.stat().st_mode & 0o777, 0o700)
-                self.assertEqual([p.name for p in delivered.parent.iterdir()], [delivered.name])  # No .partial left.
+                self.assertEqual([p.name for p in delivered.parent.iterdir()], [delivered.name])  # No staging file is left.
 
     def test_simultaneous_same_label_requests_of_two_runs_each_receive_only_their_own_file(self):
         records = {vm: self.run_record(vm) for vm in ("bx_left", "bx_right")}
@@ -1029,6 +1029,54 @@ class TranslationTests(unittest.TestCase):
             self.assertIsNone(boat_run.secret_file(record, str(good) + ".partial"))
             self.assertIsNone(boat_run.secret_file(record, folder + "/x/../" + "e" * 32 + "/"))
             self.assertIsNone(boat_run.secret_file(record, None))
+
+
+class DeliveryTests(unittest.TestCase):
+    """The VM command that publishes one secret file (boat_run.deliver_command), run here with `sh`."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.folder = self.root / "secrets/files"
+        self.path = self.folder / ("f" * 32)
+
+    def deliver(self, stdin=subprocess.PIPE, env=None):
+        return subprocess.Popen(["sh", "-c", boat_run.deliver_command(str(self.path))], stdin=stdin,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+    def test_concurrent_copies_of_one_file_stage_privately_and_publish_it_whole(self):
+        first, second = b"A" * 4096 + b"-first", b"B" * 1024 + b"-second"
+        slow = self.deliver()
+        slow.stdin.write(first[:2048])
+        slow.stdin.flush()
+        time.sleep(0.5)  # The slow copy is half written when the second copy of the same file runs from start to end.
+        fast = self.deliver()
+        fast.communicate(second, timeout=30)
+        time.sleep(0.2)
+        slow.stdin.write(first[2048:])
+        slow.stdin.close()
+        slow.wait(timeout=30)
+        self.assertEqual((fast.returncode, slow.returncode), (0, 0))
+        self.assertEqual(self.path.read_bytes(), first)  # The last copy to finish, whole; never a mixture.
+        self.assertEqual([p.name for p in self.folder.iterdir()], [self.path.name])  # No staging file is left.
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_copy_removes_only_its_own_staging_file(self):
+        self.folder.mkdir(parents=True)
+        self.path.write_bytes(b"published")
+        strangers = {f".{self.path.name}.partial": b"another copy", f".{self.path.name}.AbCdEfGhIj": b"another"}
+        for name, data in strangers.items():
+            (self.folder / name).write_bytes(data)
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "cat").write_text("#!/bin/sh\nprintf half\nexit 1\n")  # The copy breaks after part of the file.
+        (tools / "cat").chmod(0o755)
+        process = self.deliver(subprocess.DEVNULL, env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"))
+        process.wait(timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(self.path.read_bytes(), b"published")  # The published file is never partly replaced.
+        self.assertEqual({p.name: p.read_bytes() for p in self.folder.iterdir() if p != self.path}, strangers)
 
 
 if __name__ == "__main__":

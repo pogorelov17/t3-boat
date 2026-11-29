@@ -298,11 +298,19 @@ def remote(vm, command, stdin=None, timeout=None, capture=True):
 
 
 def deliver_command(path):
-    """The VM command that writes standard input to `path` atomically, readable only by the VM user."""
+    """The VM command that writes standard input to `path` atomically, readable only by the VM user.
+
+    Each copy stages into a staging file of its own (`mktemp`, in the same folder) and publishes it with one
+    rename, so concurrent or retried copies of the same file never write into each other's file, and `path` is
+    always either its previous content or one whole copy. A copy that fails removes only its own staging file.
+    """
     folder, name = os.path.split(path)
-    partial = os.path.join(folder, f".{name}.partial")
-    return (f"umask 077; mkdir -p {shlex.quote(folder)} && chmod 700 {shlex.quote(folder)} && "
-            f"cat > {shlex.quote(partial)} && mv -f {shlex.quote(partial)} {shlex.quote(path)}")
+    staging = shlex.quote(os.path.join(folder, f".{name}.XXXXXXXXXX"))
+    return (f"umask 077; mkdir -p {shlex.quote(folder)} && chmod 700 {shlex.quote(folder)} || exit 1; "
+            f"staged=$(mktemp {staging}) || exit 1; "
+            """trap 'rm -f "$staged"; exit 1' HUP INT TERM; """
+            f'if cat > "$staged" && mv -f "$staged" {shlex.quote(path)}; then staged=; exit 0; fi; '
+            'rm -f "$staged"; exit 1')
 
 
 def secret_file(record, value):
