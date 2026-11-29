@@ -221,12 +221,16 @@ cat "$E/evidence/runs-after-stop.txt"
 # Every run has exactly one row, deleted, retired and with a confirmed deletion, and the list command succeeded.
 check "both runs released" released "$E/evidence/runs-after-stop.txt" "$rc" $VMS
 N=$E/negative && mkdir -p "$N"
-first=${VMS%% *}
+read -r first _ <<<"$(tr '\n' ' ' <<<"$VMS")"  # VMS holds one VM ID per line.
+[[ $first =~ ^bx_[A-Za-z0-9]+$ ]] || { log "no first VM ID"; exit 1; }
 must_reject "list command failed" released "$E/evidence/runs-after-stop.txt" 1 $VMS
 grep -v "^$first"$'\t' "$E/evidence/runs-after-stop.txt" >"$N/runs-missing-row.txt" || true
+# Each broken copy differs from the real evidence in exactly the one row of the first run.
+one_row_changed() { [[ $(diff "$E/evidence/runs-after-stop.txt" "$1" | grep -c '^<') == 1 ]] && ! diff "$E/evidence/runs-after-stop.txt" "$1" | grep '^<' | grep -vq "^< $first"$'\t'; }
+one_row_changed "$N/runs-missing-row.txt" || { log "negative control input is not the one missing row"; exit 1; }
 must_reject "a run's row is missing" released "$N/runs-missing-row.txt" 0 $VMS
 sed "s/^\($first\t.*\t\)retired\t/\1retirement-failed\t/" "$E/evidence/runs-after-stop.txt" >"$N/runs-unretired.txt"
-! cmp -s "$N/runs-unretired.txt" "$E/evidence/runs-after-stop.txt" || { log "negative control input unchanged"; exit 1; }
+one_row_changed "$N/runs-unretired.txt" || { log "negative control input is not the one unretired row"; exit 1; }
 must_reject "a deleted run that is not retired" released "$N/runs-unretired.txt" 0 $VMS
 : >"$N/runs-empty.txt"
 must_reject "no rows" released "$N/runs-empty.txt" 0 $VMS
