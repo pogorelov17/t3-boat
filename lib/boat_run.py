@@ -43,6 +43,17 @@ class RunError(RuntimeError):
     pass
 
 
+class NoRecord(RunError):
+    """This server has no saved record of the run."""
+
+
+class BadRecord(RunError):
+    """The run's saved record exists but cannot be read, or is not a valid record of the run."""
+
+
+STATES = ("starting", "active", "ended", "deleted")
+
+
 def home():
     return Path.home()
 
@@ -84,11 +95,31 @@ def load(vm, base=None):
     try:
         record = json.loads(path.read_text())
     except FileNotFoundError:
-        raise RunError(f"No Boat worker run {vm} on this server") from None
+        raise NoRecord(f"No Boat worker run {vm} on this server") from None
     except (OSError, ValueError) as error:
-        raise RunError(f"{path}: cannot be read: {error}") from None
+        raise BadRecord(f"{path}: cannot be read: {error}") from None
     if not isinstance(record, dict) or record.get("vm") != vm:
-        raise RunError(f"{path}: not a run record for {vm}")
+        raise BadRecord(f"{path}: not a run record for {vm}")
+    return record
+
+
+def saved(vm, missing_ok=False, base=None):
+    """The run's saved record, read now, for a release that decides from it what is left to do. Raises BadRecord
+    when the record cannot be read or is not one this server writes (its state, retirement or deletion is not
+    what a step records), since it may hold outcomes, such as a confirmed deletion, that a copy would lose. A
+    missing record raises NoRecord, or gives None with `missing_ok` (a start whose first record was never saved)."""
+    try:
+        record = load(vm, base)
+    except NoRecord:
+        if missing_ok:
+            return None
+        raise
+    path = run_dir(vm, base) / "run.json"
+    if record.get("state") not in STATES:
+        raise BadRecord(f"{path}: the run's state {record.get('state')!r} is not one this server records")
+    for part in ("retirement", "deletion"):
+        if part in record and not isinstance(record[part], dict):
+            raise BadRecord(f"{path}: the run's {part} is not a record this server writes")
     return record
 
 

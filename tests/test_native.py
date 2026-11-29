@@ -1700,6 +1700,163 @@ class StartStopTests(NativeBase):
         self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
         self.assertFalse(any("Delegation target" in line for line in printed), printed)
 
+    # A saved run record that cannot be trusted (unreadable, invalid, or gone after the start saved it) may hold a
+    # confirmed deletion. A release never replaces it with an older copy and never requests a deletion from it.
+
+    SPOILED = {"truncated": b'{"vm": "bx_run", "state": "del', "not an object": b"[]\n",
+               "another run": b'{"vm": "bx_other", "state": "deleted"}\n',
+               "unknown state": b'{"vm": "bx_run", "state": "paused"}\n',
+               "deletion not an object": b'{"vm": "bx_run", "state": "ended", "deletion": "confirmed"}\n'}
+
+    def spoilings(self):
+        return ([] if os.geteuid() == 0 else ["unreadable"]) + ["missing", *self.SPOILED]
+
+    @staticmethod
+    def spoil(how):
+        """Make the run's saved record untrustworthy in way `how`, its folder still writable; returns a function
+        that puts the original back."""
+        path = boat_run.run_dir("bx_run") / "run.json"
+        original = path.read_bytes()
+        if how == "unreadable":
+            path.chmod(0)
+        elif how == "missing":
+            path.unlink()
+        else:
+            path.write_bytes(StartStopTests.SPOILED[how])
+        return lambda: (path.unlink(missing_ok=True), path.write_bytes(original), path.chmod(0o600))
+
+    @staticmethod
+    def evidence():
+        """The saved record as it is on disk: its bytes and inode identity, or None when there is none."""
+        path = boat_run.run_dir("bx_run") / "run.json"
+        try:
+            status = path.stat()
+        except FileNotFoundError:
+            return None
+        mode = status.st_mode & 0o777
+        path.chmod(0o600)
+        try:
+            data = path.read_bytes()
+        finally:
+            path.chmod(mode)
+        return status.st_ino, status.st_mtime_ns, data
+
+    def test_a_rollback_after_a_stop_released_the_run_never_trusts_an_unreadable_or_invalid_record(self):
+        # The stop releases the run (one confirmed deletion) while the start waits for T3's catalog. The saved record
+        # then becomes unreadable, invalid or disappears, its folder still writable. The start fails, and its
+        # rollback must neither rewrite that record from the start's older copy nor request another deletion.
+        self.apply("codex")
+        for how in self.spoilings():
+            with self.subTest(spoiled=how):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                deleting, calls = self.deletions(("completed", "bdop_1"))
+                discovering, resume = threading.Event(), threading.Event()
+
+                def catalog_after_the_stop(instance):
+                    discovering.set()
+                    self.assertTrue(resume.wait(60))
+                    return snapshot(instance, "codex")
+
+                printing, printed = self.printing()
+                with contextlib.ExitStack() as patches:
+                    for patcher in [*self.starting(catalog_after_the_stop), deleting, printing,
+                                    patch.object(worker.boat_relay, "stop")]:
+                        patches.enter_context(patcher)
+                    starting, started = self.in_thread(worker.start_native, "maker")
+                    self.assertTrue(discovering.wait(30))
+                    worker.stop("bx_run")
+                    self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+                    restore = self.spoil(how)
+                    before = self.evidence()
+                    resume.set()
+                    starting.join(60)
+                    self.assertIsNotNone(started.get("error"))  # The start fails: `boat-worker start` exits non-zero.
+                    self.assertEqual(self.evidence(), before)  # Not rewritten, not replaced, not recreated.
+                    self.assertEqual(calls, [("bx_run", None)])
+                    self.assertTrue(any("was not rolled back" in line and "boat-worker stop bx_run" in line
+                                        for line in printed), printed)
+                    # A stop on the spoiled record also changes nothing and fails.
+                    with self.assertRaises(boat_run.RunError):
+                        worker.stop("bx_run")
+                    self.assertEqual(self.evidence(), before)
+                    self.assertEqual(calls, [("bx_run", None)])
+                    # Once the record reads again, a stop reports the release; still one deletion across all calls.
+                    restore()
+                    worker.stop("bx_run")
+                self.assertEqual(calls, [("bx_run", None)])
+                record = boat_run.load("bx_run")
+                self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
+                                 ("deleted", "confirmed", "bdop_1"))
+                self.assertTrue(any("already released (deletion bdop_1)" in line for line in printed), printed)
+
+    def test_a_rollback_that_cannot_trust_the_saved_record_requests_nothing_and_a_stop_recovers_it(self):
+        # Nothing released the run, but its saved record cannot be trusted when the start's rollback reads it: the
+        # rollback changes and requests nothing. Once the record reads again, one stop deletes the VM once.
+        self.apply("codex")
+        for how in self.spoilings():
+            with self.subTest(spoiled=how):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                spoiled = {}
+
+                def catalog_then_spoil(instance):
+                    spoiled["restore"] = self.spoil(how)
+                    spoiled["before"] = self.evidence()
+                    return snapshot(instance, "codex")
+
+                deleting, calls = self.deletions(("completed", "bdop_7"))
+                printing, printed = self.printing()
+                with contextlib.ExitStack() as patches:
+                    for patcher in [*self.starting(catalog_then_spoil), deleting, printing,
+                                    patch.object(worker.boat_relay, "stop")]:
+                        patches.enter_context(patcher)
+                    with self.assertRaises(Exception):
+                        worker.start_native(provider="codex", model="gpt-9-none", effort="high")
+                    self.assertEqual(self.evidence(), spoiled["before"])
+                    self.assertEqual(calls, [])
+                    self.assertTrue(any("was not rolled back" in line for line in printed), printed)
+                    spoiled["restore"]()
+                    worker.stop("bx_run")
+                self.assertEqual(calls, [("bx_run", None)])
+                self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_release_whose_record_becomes_untrustworthy_under_its_lock_changes_and_requests_nothing(self):
+        # The release read a good record, but the run lock's fresh read of it then fails: nothing is retired,
+        # rewritten or deleted.
+        self.apply("codex")
+        self.driver = "codex"
+        for how in self.spoilings():
+            with self.subTest(spoiled=how):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                self.start("maker")
+                record = boat_run.load("bx_run")
+                restore = self.spoil(how)
+                before = self.evidence()
+                deleting, calls = self.deletions(("completed", "bdop_8"))
+                with deleting, patch.object(worker.boat_relay, "stop") as relay_stop, patch("builtins.print"), \
+                        self.assertRaises(boat_run.RunError):
+                    worker.release(record)
+                self.assertEqual(self.evidence(), before)
+                self.assertEqual(calls, [])
+                relay_stop.assert_not_called()
+                restore()
+                self.assertTrue(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+
+    def test_a_start_whose_first_record_was_never_saved_still_rolls_back_once_saving_works_again(self):
+        # The start's very first save failed every attempt, so nothing was ever saved for the run and no deletion of
+        # it can have been confirmed: the rollback works from the start's copy, records the deletion before it
+        # requests it, and confirms it.
+        self.apply("codex")
+        saving, attempts = self.saving(lambda record, attempt: attempt <= worker.PERSIST_ATTEMPTS)
+        deleting, calls = self.deletions(("completed", "bdop_9"))
+        with saving, deleting, patch.object(worker, "PERSIST_DELAY", 0), patch.object(worker.boat_relay, "stop"), \
+                patch.object(worker, "create_vm", return_value=("bx_run", None)), patch("builtins.print"), \
+                self.assertRaisesRegex(boat_run.RunError, "cannot save the run record of bx_run"):
+            worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+        self.assertEqual(calls, [("bx_run", None)])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
+                         ("deleted", "confirmed", "bdop_9"))
+
     def test_a_release_killed_during_its_request_frees_the_lock_and_its_unknown_request_is_never_repeated(self):
         # A real `boat-worker stop` is killed (with its `boat delete`) while the request is in flight: only
         # "requested", without an operation ID, was saved. The lock went with the process, so the next stop runs at
