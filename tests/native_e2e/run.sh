@@ -7,6 +7,9 @@
 # discovery, delegate_task, request_secret and UI, and the codex and claude processes, which run on the host
 # with its logins. Requirements: docker, google-chrome, node, a logged-in codex and claude on this host.
 #
+# Release and log evidence is checked fail-closed by checks.py, and each such check also runs against deliberately
+# broken copies of the real evidence (negative controls), which must be rejected.
+#
 # usage: tests/native_e2e/run.sh [EVIDENCE_DIR]
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -43,6 +46,24 @@ must_fail() {
     log "NEGATIVE CONTROL $2 DID NOT FAIL AS REQUIRED (exit $rc)"; exit 1
   fi
   log "negative control failed as required: $2 ($3)"
+}
+# Release and log checks (checks.py) fail closed: a check must exit 0, and each negative control, a deliberately
+# broken copy of the real evidence, must exit 1 (not 0, not a usage error).
+check() { # what args...
+  local what=$1; shift
+  python3 "$HERE/checks.py" "$@" | tee -a "$E/evidence/checks.log" || { log "CHECK FAILED: $what"; exit 1; }
+  log "checked: $what"
+}
+must_reject() { # what args...
+  local what=$1 rc; shift
+  set +e; python3 "$HERE/checks.py" "$@" >>"$E/evidence/checks.log" 2>&1; rc=$?; set -e
+  [[ $rc == 1 ]] || { log "NEGATIVE CONTROL $what WAS NOT REJECTED (exit $rc)"; exit 1; }
+  log "negative control rejected as required: $what"
+}
+list_runs() { # file: `boat-worker list` output there; returns its exit status
+  local rc=0
+  in_coord boat-worker list >"$1" 2>>"$E/evidence/checks.log" || rc=$?
+  return "$rc"
 }
 verify_rows() { # label
   while read -r title child vm; do verify "$E/expect/$title.json" "$1-$title"; done <"$E/children.txt"
@@ -193,19 +214,40 @@ python3 -c 'import json, sys; print("Stub lead: release both workers.\nSCRIPT:\n
   "$E" "$VMS" >"$E/prompt-stop.txt"
 docker cp "$E/prompt-stop.txt" nwt-coord:/tmp/nwt-coord/prompt-stop.txt
 in_coord sh -c "t3 thread send '$PARENT' - < /tmp/nwt-coord/prompt-stop.txt" >/dev/null
-released() { [[ -z $(in_coord boat-worker list | awk '$2 != "deleted"') ]]; }
+released() { local rc=0; list_runs "$E/runs-poll.txt" || rc=$?; python3 "$HERE/checks.py" released "$E/runs-poll.txt" "$rc" $VMS; }
 wait_for 300 "both runs released" released
-in_coord boat-worker list | tee "$E/evidence/runs-after-stop.txt"
-for vm in $VMS; do test -e "$E/vms/$vm/gone"; done
-# Each run used exactly one reverse forward, never a second one competing for its VM port.
+rc=0; list_runs "$E/evidence/runs-after-stop.txt" || rc=$?
+cat "$E/evidence/runs-after-stop.txt"
+# Every run has exactly one row, deleted, retired and with a confirmed deletion, and the list command succeeded.
+check "both runs released" released "$E/evidence/runs-after-stop.txt" "$rc" $VMS
+N=$E/negative && mkdir -p "$N"
+first=${VMS%% *}
+must_reject "list command failed" released "$E/evidence/runs-after-stop.txt" 1 $VMS
+grep -v "^$first"$'\t' "$E/evidence/runs-after-stop.txt" >"$N/runs-missing-row.txt" || true
+must_reject "a run's row is missing" released "$N/runs-missing-row.txt" 0 $VMS
+sed "s/^\($first\t.*\t\)retired\t/\1retirement-failed\t/" "$E/evidence/runs-after-stop.txt" >"$N/runs-unretired.txt"
+! cmp -s "$N/runs-unretired.txt" "$E/evidence/runs-after-stop.txt" || { log "negative control input unchanged"; exit 1; }
+must_reject "a deleted run that is not retired" released "$N/runs-unretired.txt" 0 $VMS
+: >"$N/runs-empty.txt"
+must_reject "no rows" released "$N/runs-empty.txt" 0 $VMS
+must_reject "a missing list" released "$N/no-such-file" 0 $VMS
+for vm in $VMS; do test -e "$E/vms/$vm/gone" || { log "$vm: the simulated VM was not deleted"; exit 1; }; done
+# Each run used exactly one reverse forward, which Boat's forward event confirmed (the real CLI's --local/--remote
+# semantics), none was refused, and no credential reached the relay log.
 for vm in $VMS; do
-  [[ $(in_coord sh -c "grep -c 'reverse forward started' \$HOME/.t3-boat/runs/$vm/relay.log") == 1 ]]
-  # Boat's forward event confirmed the VM port and the relay port (the real CLI's --local/--remote semantics).
-  [[ $(in_coord sh -c "grep -c 'reverse forward ready' \$HOME/.t3-boat/runs/$vm/relay.log") == 1 ]]
-  ! in_coord grep -q 'reverse forward refused' "/tmp/nwt-coord/home/.t3-boat/runs/$vm/relay.log"
-  log "$vm: MCP requests refused by the relay: $(in_coord sh -c "grep -c 'refused an MCP request' \$HOME/.t3-boat/runs/$vm/relay.log || true")"
+  in_coord sh -c "cat \$HOME/.t3-boat/runs/$vm/relay.log" >"$E/evidence/relay-$vm-after-stop.log"
+  check "$vm relay log" relay-log "$E/evidence/relay-$vm-after-stop.log"
+  log "$vm: MCP requests refused by the relay: $(grep -c 'refused an MCP request' "$E/evidence/relay-$vm-after-stop.log" || true)"
 done
-! grep -q 'address in use' "$E/vms/agent.log"
+cp "$E/evidence/relay-$first-after-stop.log" "$N/relay-refused.log"
+echo "$(date +%FT%T) reverse forward refused: Boat reported other ports than the run's; relay stops" >>"$N/relay-refused.log"
+must_reject "a refused forward in a relay log" relay-log "$N/relay-refused.log"
+must_reject "a missing relay log" relay-log "$N/no-such-file"
+cp "$E/vms/agent.log" "$E/evidence/vm-agent-after-stop.log"
+check "no VM port was already in use" absent "$E/evidence/vm-agent-after-stop.log" "address in use"
+{ cat "$E/evidence/vm-agent-after-stop.log"; echo "bx_x forward 1 refused: address in use"; } >"$N/agent-in-use.log"
+must_reject "a VM port in use" absent "$N/agent-in-use.log" "address in use"
+must_reject "a missing VM agent log" absent "$N/no-such-file" "address in use"
 # Releasing a run ends its provider processes before the VM goes: T3 records no provider crash.
 docker logs nwt-coord 2>&1 | grep -c 'ProcessExitedError' >"$E/evidence/provider-crashes-after-stop.txt" || true
 log "provider crash records after stop: $(cat "$E/evidence/provider-crashes-after-stop.txt")"
