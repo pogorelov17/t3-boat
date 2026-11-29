@@ -20,8 +20,13 @@ LOG = os.environ.get("STUB_LEAD_LOG", "/tmp/nwt-stub-lead.log")
 
 
 def log(*parts):
-    with open(LOG, "a") as handle:
-        handle.write(time.strftime("%H:%M:%S ") + " ".join(str(p) for p in parts) + "\n")
+    """Append one line in one write, so a reader of the log sees each line whole or not yet at all."""
+    line = (time.strftime("%H:%M:%S ") + " ".join(str(p) for p in parts) + "\n").encode()
+    fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def out(value):
@@ -181,11 +186,21 @@ def main():
                 if not run["target"]:
                     summary.append(f"{spec['title']}: start failed")
                     continue
-                arguments = {"task": spec["task"], "title": spec["title"], "mode": "async", "target": run["target"],
+                target = dict(run["target"])
+                if spec.get("unknown_instance"):  # Forced-failure mode: an instance T3 does not have.
+                    target["providerInstanceId"] = "boat-bx_nwtunknown"
+                arguments = {"task": spec["task"], "title": spec["title"], "mode": "async", "target": target,
                              "clientRequestId": "stub-" + spec["title"]}
-                payload = tool("mcp__t3-code__delegate_task", arguments,
-                               lambda a=arguments: mcp.call("delegate_task", a).get("result"))
-                log("delegate_task", spec["title"], json.dumps(payload)[:800])
+                response = {}
+
+                def delegate(a=arguments):
+                    response["message"] = mcp.call("delegate_task", a)
+                    return response["message"].get("result")
+
+                payload = tool("mcp__t3-code__delegate_task", arguments, delegate)
+                # T3's whole JSON-RPC response, on one line, for checks.py to parse (never cut short).
+                logged = response.get("message", {"stubException": (payload or {}).get("error")})
+                log("delegate_task", spec["title"], json.dumps(logged, separators=(",", ":"), sort_keys=True))
                 summary.append(f"{spec['title']}: VM {run['vm']} target {json.dumps(run['target'])}")
         else:
             # Never echo the turn: the row check must see only what an assistant itself wrote.

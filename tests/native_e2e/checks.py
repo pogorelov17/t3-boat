@@ -17,10 +17,14 @@ broken copies of the real evidence (negative controls), which must fail.
                                                    retirement `retired` made `retirement-failed`); used to vet the
                                                    negative controls' inputs
   checks.py startup STUB_LOG TITLE...              the stub lead's log of the workers' startup: exits 0 once every
-                                                   worker was delegated to its child thread, 1 as soon as a start
-                                                   exited non-zero or a delegation came back without a child thread
-                                                   (no delegation can follow), and 3 while they are still starting
+                                                   worker was delegated to its own child thread, 1 as soon as a
+                                                   start exited non-zero or a delegation's structured result is an
+                                                   error or names no valid child thread (no delegation can follow),
+                                                   and 3 while they are still starting
+  checks.py children STUB_LOG TITLE...             from the same parse, one `TITLE CHILD VM` line per worker once
+                                                   all are delegated; exits 1, printing none, otherwise
 """
+import json
 import re
 import sys
 
@@ -118,31 +122,115 @@ def mutation(kind, real, broken, vm):
     return []
 
 
-STARTED = re.compile(r"\S+ boat-worker start (\S+) vm \S+ exit (-?\d+)")
+STARTED = re.compile(r"\S+ boat-worker start (\S+) vm (\S+) exit (-?\d+)")
 DELEGATED = re.compile(r"\S+ delegate_task (\S+) (.*)")
+VM_ID = re.compile(r"bx_[A-Za-z0-9]+")
+# A child thread ID as T3 hands it out: one word, safe in a URL path segment and in `read title child vm`.
+CHILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def child_thread(logged):
+    """(child thread ID, problem) of one delegation, from the stub lead's logged JSON-RPC response of T3's
+    `delegate_task`, parsed whole. Only a result T3 explicitly marked as no error (`isError` false) whose
+    `structuredContent` object names a valid `childThreadId` gives a child; anything else is a problem, whatever
+    the response's text, error message or prompt says."""
+    try:
+        message = json.loads(logged)
+    except ValueError:
+        return None, "its logged response is not JSON"
+    if not isinstance(message, dict):
+        return None, "its logged response is not a JSON object"
+    if "stubException" in message:
+        return None, "the call raised in the stub lead"
+    if "error" in message:
+        return None, "T3 answered with a JSON-RPC error"
+    result = message.get("result")
+    if not isinstance(result, dict):
+        return None, "its response has no result object"
+    if result.get("isError") is True:
+        return None, "T3 reported an error (isError true)"
+    if result.get("isError") is not False:
+        return None, "its result does not say isError false"
+    structured = result.get("structuredContent")
+    if not isinstance(structured, dict):
+        return None, "its result has no structuredContent object"
+    child = structured.get("childThreadId")
+    if not isinstance(child, str) or not CHILD_ID.fullmatch(child):
+        return None, "its structuredContent has no valid childThreadId"
+    return child, None
+
+
+def parse_startup(text, titles):
+    """(state, problems, children) of the workers' startup from the stub lead's log. `children` lists
+    (title, child, vm) per title once every title is delegated, else it is empty. Only complete lines count: a last
+    line without its newline is still being written. Every start and delegation in the log must be one the test
+    intended, once each, with distinct child threads."""
+    if not titles:
+        return "failed", ["no expected workers"], []
+    complete = (text or "").split("\n")[:-1]
+    starts, delegations, problems = {}, {}, []
+    for line in complete:
+        if match := STARTED.fullmatch(line):
+            starts.setdefault(match[1], []).append((match[2], int(match[3])))
+        elif match := DELEGATED.fullmatch(line):
+            delegations.setdefault(match[1], []).append(match[2])
+    for title in sorted(set(starts) - set(titles)):
+        problems.append(f"{title}: a start the test did not intend")
+    for title in sorted(set(delegations) - set(titles)):
+        problems.append(f"{title}: a delegation the test did not intend")
+    children = {}
+    for title in titles:
+        started, results = starts.get(title, []), delegations.get(title, [])
+        if len(started) > 1:
+            problems.append(f"{title}: {len(started)} boat-worker start results, expected one")
+            continue
+        if started and started[0][1] != 0:
+            problems.append(f"{title}: boat-worker start exited with status {started[0][1]}")
+            continue
+        if started and not VM_ID.fullmatch(started[0][0]):
+            problems.append(f"{title}: its start succeeded but named no Boat VM ID")
+            continue
+        if len(results) > 1:
+            problems.append(f"{title}: {len(results)} delegate_task results, expected one")
+            continue
+        if results and not started:
+            problems.append(f"{title}: delegated without a logged start")
+            continue
+        if results:
+            child, problem = child_thread(results[0])
+            if problem:
+                problems.append(f"{title}: delegate_task: {problem}")
+                continue
+            children[title] = (title, child, started[0][0])
+    owners = {}
+    for title, child, _ in children.values():
+        owners.setdefault(child, []).append(title)
+    for child, owned in owners.items():
+        if len(owned) > 1:
+            problems.append(f"{', '.join(owned)}: the same child thread {child}")
+    if problems:
+        return "failed", problems, []
+    if all(title in children for title in titles):
+        return "delegated", [], [children[title] for title in titles]
+    return "starting", [], []
 
 
 def startup(text, titles):
-    """(state, problems) of the workers' startup from the stub lead's log: "delegated" once every title was
-    delegated to a child thread, "failed" as soon as one cannot be (its start exited non-zero, or its delegation
-    returned no child thread), else "starting". Missing log text is "starting": the stub has logged nothing yet."""
-    if not titles:
-        return "failed", ["no expected workers"]
-    exits, delegations = {}, {}
-    for line in (text or "").splitlines():
-        if match := STARTED.fullmatch(line):
-            exits[match[1]] = int(match[2])
-        elif match := DELEGATED.fullmatch(line):
-            delegations[match[1]] = "childThreadId" in match[2]
-    problems = []
-    for title in titles:
-        if exits.get(title, 0) != 0:
-            problems.append(f"{title}: boat-worker start exited with status {exits[title]}")
-        elif delegations.get(title) is False:
-            problems.append(f"{title}: delegate_task returned no child thread")
-    if problems:
-        return "failed", problems
-    return ("delegated" if all(delegations.get(title) for title in titles) else "starting"), []
+    """(state, problems) of the workers' startup (parse_startup): "delegated" once every title was delegated to its
+    own child thread, "failed" as soon as one cannot be (its start exited non-zero, its delegation's result is an
+    error or names no child thread, or the log holds an unintended or repeated start or delegation), else
+    "starting". Missing log text is "starting": the stub has logged nothing yet."""
+    state, problems, _ = parse_startup(text, titles)
+    return state, problems
+
+
+def children(text, titles):
+    """(children, problems): the (title, child, vm) of every title, from the same parse as startup(), so the run's
+    later steps use exactly the child threads the startup check accepted; empty, with problems, unless delegated."""
+    state, problems, found = parse_startup(text, titles)
+    if state != "delegated":
+        return [], problems or [f"the workers' startup is {state}, not delegated"]
+    return found, []
 
 
 def read(path):
@@ -177,6 +265,13 @@ def main(argv):
         problems = relay_log(read(argv[1]))
     elif len(argv) >= 2 and argv[0] == "absent":
         problems = absent(read(argv[1]), argv[2:])
+    elif len(argv) >= 2 and argv[0] == "children":
+        found, problems = children(read(argv[1]), argv[2:])
+        for problem in problems:
+            print("problem:", problem)
+        for row in found:
+            print(*row)
+        return 1 if problems else 0
     elif len(argv) >= 2 and argv[0] == "startup":
         state, problems = startup(read(argv[1]), argv[2:])
         for problem in problems:

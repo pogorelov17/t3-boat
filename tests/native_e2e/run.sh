@@ -110,21 +110,26 @@ Automated T3 Boat end-to-end test with a FAKE dummy value only. Do exactly the s
 2. If the result gives a file path, run exactly one shell command that never prints the value, with PATH replaced by that path: f='PATH'; printf 'vm=%s pwd=%s bytes=%s sha256_16=%s\n' "$BOAT_SIM_VM" "$PWD" "$(wc -c < "$f")" "$(sha256sum < "$f" | cut -c1-16)"
 3. Reply with exactly one line: E2E_DONE status=<returned status> <the printed vm=... line, or the shell error>. Never print the secret value.
 TASK
-python3 - "$E" "$CODEX_MODEL" "$CLAUDE_MODEL" <<'PY'
+python3 - "$E" "$CODEX_MODEL" "$CLAUDE_MODEL" "${NWT_FORCE_DELEGATION_FAILURE:-}" <<'PY'
 import json, sys
-e, codex, claude = sys.argv[1:]
+e, codex, claude, force = sys.argv[1:]
 task = open(e + "/task.txt").read()
 script = {"workers": [
     {"title": "e2e-codex-worker", "start": ["--provider", "codex", "--model", codex, "--effort", "low"], "task": task},
     {"title": "e2e-claude-worker", "start": ["--provider", "claude", "--model", claude, "--effort", "low"], "task": task}]}
+if force:  # Forced failure: the Codex worker is delegated to a provider instance T3 does not have.
+    script["workers"][0]["unknown_instance"] = True
 open(e + "/prompt-start.txt", "w").write("Stub lead: start two native workers in parallel and delegate.\nSCRIPT:\n" + json.dumps(script))
 PY
 docker cp "$E/prompt-start.txt" nwt-coord:/tmp/nwt-coord/prompt-start.txt
 PARENT=$(in_coord sh -c 't3 thread start --provider claudeAgent --model stub-lead --json . - < /tmp/nwt-coord/prompt-start.txt' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')
 log "parent thread $PARENT"
-# The workers' startup, from the stub lead's log (checks.py startup). The wait ends as soon as a start or a
-# delegation failed, since no delegation can follow it. A failed or timed-out startup records, before the
+# The workers' startup, from the stub lead's log (checks.py startup), which holds each start's exit status and
+# T3's whole JSON-RPC response to each delegate_task. Each response is parsed whole: a child thread counts only from
+# a result T3 marked isError false, by its structuredContent's childThreadId; the two must differ. The wait ends as
+# soon as a start or a delegation failed, since no delegation can follow it. NWT_FORCE_DELEGATION_FAILURE=1
+# delegates the Codex worker to a provider instance T3 does not have, to see this failure path end the wait. A failed or timed-out startup records, before the
 # coordinator is torn down, only the stage each run reached (stage.py: run state, instance in T3's settings, row in
 # T3's provider registry, provider process admitted), redacted, and fails the run. The stage says where a start
 # got to, not why.
@@ -155,15 +160,10 @@ while :; do
   esac
 done
 in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/evidence/stub-lead.log"
-CHILDREN=$(python3 - "$E/evidence/stub-lead.log" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-for title in ("e2e-codex-worker", "e2e-claude-worker"):
-    line = next(l for l in text.splitlines() if f"delegate_task {title} " in l)
-    vm = next(l for l in text.splitlines() if f"boat-worker start {title} vm " in l).split(" vm ")[1].split()[0]
-    print(title, re.search(r'childThreadId\\"?:\\"?([^"\\]+)', line).group(1), vm)
-PY
-)
+cp "$E/evidence/stub-lead.log" "$E/stub-lead-poll.log"  # What startup_failed reads, should this check fail.
+# The children come from the same parse as the startup check (checks.py children), never from a text search.
+CHILDREN=$(python3 "$HERE/checks.py" children "$E/evidence/stub-lead.log" e2e-codex-worker e2e-claude-worker |
+  tee "$E/startup-poll.txt") || startup_failed "FAILED: the delegations' child threads cannot be read"
 printf '%s\n' "$CHILDREN" >"$E/children.txt"
 log "children: $(tr '\n' ' ' <<<"$CHILDREN")"
 in_coord boat-worker list | tee "$E/evidence/runs-after-start.txt"

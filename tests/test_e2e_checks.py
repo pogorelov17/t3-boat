@@ -3,6 +3,7 @@
 Each check must pass only for complete evidence and fail for a failed command, a missing, duplicate or extra row,
 a run that is deleted but not retired, an unconfirmed deletion, missing logs and every forbidden log condition.
 """
+import json
 import subprocess
 import sys
 import tempfile
@@ -147,23 +148,104 @@ class MutationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)  # No VM given.
 
 TITLES = ["e2e-codex-worker", "e2e-claude-worker"]
-DELEGATED = ('{"structuredContent": {"childThreadId": "%s", "status": "running"}}')
+NO_CHILD = "No childThreadId was returned"
+
+
+def response(child="thread-1", is_error=False, **fields):
+    """A synthetic JSON-RPC response of T3's delegate_task, as the stub lead logs it."""
+    result = {"content": [{"type": "text", "text": json.dumps({"childThreadId": child, "status": "running"})}],
+              "structuredContent": {"childThreadId": child, "status": "running"}, "isError": is_error}
+    result.update(fields)
+    return {"jsonrpc": "2.0", "id": 3, "result": result}
 
 
 def started(title, vm="bx_sim1", status=0):
     return f"10:00:01 boat-worker start {title} vm {vm} exit {status}\n"
 
 
-def delegated(title, child="thread-1"):
-    return f"10:00:02 delegate_task {title} " + DELEGATED % child + "\n"
+def delegated(title, child="thread-1", logged=None):
+    logged = json.dumps(response(child)) if logged is None else logged
+    return f"10:00:02 delegate_task {title} {logged if isinstance(logged, str) else json.dumps(logged)}\n"
+
+
+def both(first="thread-1", second="thread-2"):
+    return (started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0], first)
+            + delegated(TITLES[1], second))
 
 
 class StartupTests(unittest.TestCase):
-    """The wait for the workers' delegations ends at once when a start or a delegation failed."""
+    """The workers' startup is decided from each delegation's structured result, parsed whole: a child thread counts
+    only from a non-error result's structuredContent, never from a substring of a message, an error or a prompt.
+    The wait ends at once when a start or a delegation failed."""
 
-    def test_every_worker_delegated_with_its_child_thread_is_delegated(self):
-        text = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0]) + delegated(TITLES[1])
-        self.assertEqual(checks.startup(text, TITLES), ("delegated", []))
+    def test_every_worker_delegated_to_its_own_child_thread_is_delegated(self):
+        self.assertEqual(checks.startup(both(), TITLES), ("delegated", []))
+        self.assertEqual(checks.children(both(), TITLES),
+                         ([(TITLES[0], "thread-1", "bx_sim1"), (TITLES[1], "thread-2", "bx_sim2")], []))
+
+    def test_a_child_thread_in_a_result_t3_marked_as_an_error_fails_at_once(self):
+        # The regression: a valid-looking child next to isError true and T3's own "no child" text.
+        error = response("thread-1", is_error=True, content=[{"type": "text", "text": NO_CHILD}])
+        text = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0], logged=error)
+        state, problems = checks.startup(text, TITLES)
+        self.assertEqual(state, "failed")
+        self.assertEqual(problems, [f"{TITLES[0]}: delegate_task: T3 reported an error (isError true)"])
+        self.assertEqual(checks.children(text + delegated(TITLES[1], "thread-2"), TITLES)[0], [])
+
+    def test_a_delegation_whose_result_has_no_usable_child_thread_fails(self):
+        def result(**fields):
+            return dict(response(), result=dict(response()["result"], **fields))
+
+        broken = {
+            "an error flag that is not a boolean": result(isError="false"),
+            "no error flag": {"jsonrpc": "2.0", "id": 3, "result": {
+                key: value for key, value in response()["result"].items() if key != "isError"}},
+            "a child named only in its text": result(structuredContent=None),
+            "no structured result": {"jsonrpc": "2.0", "id": 3, "result": {
+                "content": [{"type": "text", "text": '{"childThreadId": "thread-1"}'}], "isError": False}},
+            "a structured result that is not an object": result(structuredContent=["thread-1"]),
+            "an empty child": response(""), "a blank child": response("  "), "a child that is not text": response(7),
+            "a null child": response(None), "a child with spaces": response("thread 1"),
+            "a child in another key": result(structuredContent={"childThread": "thread-1", "status": "running"}),
+            "a JSON-RPC error": {"jsonrpc": "2.0", "id": 3, "error": {"code": -32603, "message": "childThreadId"}},
+            "a result that is not an object": {"jsonrpc": "2.0", "id": 3, "result": "childThreadId: thread-1"},
+            "the stub's exception": {"stubException": "Exception('childThreadId')"},
+            "a prompt that names a child": result(structuredContent={"status": "running"},
+                                                  prompt='{"childThreadId": "thread-1"}'),
+        }
+        texts = {name: json.dumps(value) for name, value in broken.items()}
+        texts["not JSON"] = 'childThreadId thread-1'
+        texts["JSON that is not an object"] = '["childThreadId", "thread-1"]'
+        texts["cut-off JSON"] = json.dumps(response())[:60]
+        for name, logged in texts.items():
+            with self.subTest(name):
+                text = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0], logged=logged) \
+                    + delegated(TITLES[1], "thread-2")
+                state, problems = checks.startup(text, TITLES)
+                self.assertEqual(state, "failed", problems)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{TITLES[0]}: delegate_task: "), problems)
+                self.assertEqual(checks.children(text, TITLES)[0], [])
+
+    def test_both_delegations_must_be_distinct_and_each_intended_worker_delegated_once(self):
+        cases = {
+            "the same child twice": (both("thread-1", "thread-1"), "the same child thread thread-1"),
+            "two delegations of one worker": (both() + delegated(TITLES[0], "thread-3"), "2 delegate_task results"),
+            "two starts of one worker": (both() + started(TITLES[1], "bx_sim3"), "2 boat-worker start results"),
+            "a delegation of an unexpected worker": (both() + delegated("e2e-other", "thread-3"),
+                                                     "e2e-other: a delegation the test did not intend"),
+            "a start of an unexpected worker": (both() + started("e2e-other", "bx_sim3"),
+                                                "e2e-other: a start the test did not intend"),
+            "a delegation before its start": (started(TITLES[0]) + delegated(TITLES[0]) + delegated(TITLES[1], "t-2"),
+                                              "delegated without a logged start"),
+            "a start without a VM": (both().replace("vm bx_sim2", "vm None"), "no Boat VM ID"),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                state, problems = checks.startup(text, TITLES)
+                self.assertEqual(state, "failed", problems)
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+                self.assertEqual(checks.children(text, TITLES)[0], [])
 
     def test_a_start_that_exits_non_zero_fails_at_once_even_while_the_other_still_starts(self):
         for status in (1, 2, 124, -9):
@@ -172,30 +254,38 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(state, "failed")
                 self.assertEqual(problems, [f"{TITLES[1]}: boat-worker start exited with status {status}"])
 
-    def test_a_delegation_without_a_child_thread_fails(self):
-        text = started(TITLES[0]) + f'10:00:02 delegate_task {TITLES[0]} {{"error": "Exception()"}}\n'
-        self.assertEqual(checks.startup(text, TITLES),
-                         ("failed", [f"{TITLES[0]}: delegate_task returned no child thread"]))
-
     def test_nothing_yet_or_only_part_is_still_starting(self):
-        for text in (None, "", started(TITLES[0]), started(TITLES[0]) + delegated(TITLES[0]),
-                     started(TITLES[0]) + started(TITLES[1]) + delegated(TITLES[0])):
+        partial = started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0])
+        for text in (None, "", started(TITLES[0]), started(TITLES[0]) + delegated(TITLES[0]), partial,
+                     # A last line still being written counts once it is complete, never as a broken result.
+                     partial + delegated(TITLES[1], "thread-2")[:50], partial + delegated(TITLES[1], "thread-2")[:-1]):
             with self.subTest(text=text):
                 self.assertEqual(checks.startup(text, TITLES), ("starting", []))
+                self.assertEqual(checks.children(text, TITLES)[0], [])
         self.assertEqual(checks.startup("", []), ("failed", ["no expected workers"]))
 
-    def test_the_command_exits_0_delegated_1_failed_3_starting(self):
+    def test_the_commands_exit_0_delegated_1_failed_3_starting(self):
+        error = response("thread-2", is_error=True, content=[{"type": "text", "text": NO_CHILD}])
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "stub-lead.log"
-            command = [sys.executable, str(HARNESS / "checks.py"), "startup", str(log), *TITLES]
+            startup = [sys.executable, str(HARNESS / "checks.py"), "startup", str(log), *TITLES]
+            children = [sys.executable, str(HARNESS / "checks.py"), "children", str(log), *TITLES]
             for text, status in ((started(TITLES[0]), 3), (started(TITLES[0], status=1), 1),
-                                 (started(TITLES[0]) + started(TITLES[1]) + delegated(TITLES[0])
-                                  + delegated(TITLES[1]), 0)):
+                                 (started(TITLES[0]) + started(TITLES[1], "bx_sim2") + delegated(TITLES[0])
+                                  + delegated(TITLES[1], logged=error), 1),
+                                 (both(), 0)):
                 log.write_text(text)
                 with self.subTest(status=status):
-                    self.assertEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, status)
+                    self.assertEqual(subprocess.run(startup, capture_output=True, timeout=30).returncode, status)
+                    listed = subprocess.run(children, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(listed.returncode, 0 if status == 0 else 1, listed.stdout)
+                    if status == 0:
+                        self.assertEqual(listed.stdout, f"{TITLES[0]} thread-1 bx_sim1\n{TITLES[1]} thread-2 bx_sim2\n")
+                    else:
+                        self.assertNotRegex(listed.stdout, r"(?m)^e2e-\S+ \S+ bx_")
             log.unlink()
-            self.assertEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, 3)
+            self.assertEqual(subprocess.run(startup, capture_output=True, timeout=30).returncode, 3)
+            self.assertEqual(subprocess.run(children, capture_output=True, timeout=30).returncode, 1)
 
 
 class CommandTests(unittest.TestCase):
