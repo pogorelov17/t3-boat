@@ -489,6 +489,19 @@ def _owned(path, current, record):
                        "it was left as it is")
 
 
+def instance_owned(record, base=None):
+    """Whether this server's T3 settings hold the run's provider instance as boat-worker created it for this run.
+    False when there is no instance of that name; raises RunError when there is one that boat-worker did not create
+    for this run, which is then never acted on."""
+    with boat_profile.state_lock(base):
+        path, settings = _settings(base)
+        current = settings["providerInstances"].get(record["instance"])
+    if current is None:
+        return False
+    _owned(path, current, record)
+    return True
+
+
 def remove_instance(record, base=None):
     """Remove the instance of a run that never ran a thread (a start that failed)."""
     with boat_profile.state_lock(base):

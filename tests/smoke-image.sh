@@ -226,6 +226,9 @@ for profile in codex-only claude-only codex+claude; do
   if [[ "$profile" == codex-only ]]; then
     # The real server must return its provider snapshot even before login.
     docker exec "$container" python3 -c 'import sys; sys.path.insert(0, "/opt/t3-boat/lib"); from model_catalog import provider_snapshot; assert any(p["instanceId"] == "codex" for p in provider_snapshot("codex")["providers"])'
+    # A retirement's session detach reads the real T3 database's tables, read-only, and reaches the real T3 RPC
+    # endpoint through the image's node: a thread T3 does not have is an answer, not a failure to connect.
+    docker exec "$container" python3 -c 'import sys; sys.path.insert(0, "/opt/t3-boat/lib"); import t3_sessions as t; assert t.database().is_file(); assert t.bindings("boat-bx_smoke") == [] and t.detach_effects("boat-bx_smoke") == {}; assert t.detach_run_sessions("boat-bx_smoke") == []; (a,) = t.rpc([{"op": "sessions", "threadId": "thread-smoke"}]); assert a["ok"] is False and a["error"], a'
   fi
   case "$profile" in
     # The suggested playbook cannot be downloaded without a network: setup says so, changes nothing and asks

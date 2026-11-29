@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1429,6 +1430,93 @@ class StartStopTests(NativeBase):
         with patch("sys.stderr"):
             boat_profile.prepare("codex+claude")
         self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], after)
+
+    def test_stop_detaches_the_runs_t3_sessions_once_admission_is_closed_and_before_its_instance_and_providers_go(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        steps = []
+
+        def detach(instance):
+            # Admission is closed (the run is ended) and the instance is still enabled with its providers running.
+            steps.append(("detach", instance, boat_run.load("bx_run")["state"],
+                          self.settings()["providerInstances"]["boat-bx_run"]["enabled"]))
+            return []
+
+        real_set_instance = boat_run.set_instance
+        deleting, _ = self.deletions(("completed", "bdop_9"))
+        with deleting, patch.object(worker.boat_relay, "stop", side_effect=lambda vm: steps.append("relay")), \
+                patch.object(worker.t3_sessions, "detach_run_sessions", side_effect=detach) as detached, \
+                patch.object(worker.boat_run, "set_instance",
+                             side_effect=lambda *a: (steps.append("disable"), real_set_instance(*a))), \
+                patch.object(worker, "stop_providers", side_effect=lambda vm: steps.append("providers")), \
+                patch("builtins.print"):
+            worker.stop("bx_run")
+            worker.stop("bx_run")  # Already released: nothing is detached again.
+        detached.assert_called_once_with("boat-bx_run")
+        self.assertEqual(steps, [("detach", "boat-bx_run", "ended", True), "disable", "providers", "relay"])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_detach_problem_is_a_warning_and_the_release_still_completes(self):
+        for outcome in (["T3's detach of session s1 from thread t1 is failed"],
+                        worker.t3_sessions.DetachError("T3's RPC endpoint could not be asked"),
+                        sqlite3.DatabaseError("malformed")):
+            with self.subTest(outcome=outcome):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                self.apply("codex")
+                self.driver = "codex"
+                self.start("maker")
+                deleting, calls = self.deletions(("completed", "bdop_9"))
+                effect = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+                with deleting, patch.object(worker.boat_relay, "stop"), patch("sys.stdout", new_callable=io.StringIO), \
+                        patch.object(worker.t3_sessions, "detach_run_sessions", **effect), \
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    worker.stop("bx_run")
+                record = boat_run.load("bx_run")
+                self.assertEqual((record["state"], record["retirement"]["status"]), ("deleted", "done"))
+                self.assertEqual(calls, [("bx_run", None)])
+                self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+                self.assertIn("Warning: ", stderr.getvalue())
+                self.assertIn("boat-bx_run", stderr.getvalue())
+                self.assertIn("provider error", stderr.getvalue())
+
+    def test_no_session_is_detached_for_an_instance_boat_worker_did_not_create_for_the_run(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        settings = self.settings()
+        settings["providerInstances"]["boat-bx_run"]["environment"] = [{"name": "T3_BOAT_RUN", "value": "bx_else"}]
+        boat_profile.settings_path(self.home).write_text(json.dumps(settings))
+        record = boat_run.load("bx_run")
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            problems = worker.end_run(record)
+        detached.assert_not_called()
+        self.assertTrue(any("not created by boat-worker" in p for p in problems), problems)  # As before.
+        self.assertIn("no T3 session was detached", stderr.getvalue())
+        # Without an instance in T3's settings there is no session of it to detach either.
+        del settings["providerInstances"]["boat-bx_run"]
+        boat_profile.settings_path(self.home).write_text(json.dumps(settings))
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, patch("sys.stderr"):
+            worker.end_run(record)
+        detached.assert_not_called()
+
+    def test_a_failed_starts_rollback_detaches_nothing(self):
+        self.apply("codex")
+        self.driver = "codex"
+        deleting, calls = self.deletions(("completed", "bdop_3"))
+        with deleting, patch.object(worker, "create_vm", return_value=("bx_run", None)), \
+                patch.object(worker, "output", return_value=""), patch.object(worker.boat_relay, "ensure"), \
+                patch.object(worker.boat_relay, "stop"), patch.object(worker, "wait_for_tunnel"), \
+                patch.object(worker, "discover", side_effect=RuntimeError("no models")), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, \
+                patch("builtins.print"), patch("sys.stderr"), self.assertRaisesRegex(RuntimeError, "no models"):
+            worker.start_native("maker")
+        detached.assert_not_called()  # The start never handed out its delegation target: no thread ran.
+        self.assertEqual(calls, [("bx_run", None)])
+        self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
 
     def test_stop_deletes_the_vm_when_local_retirement_fails_and_a_retry_finishes_only_what_is_left(self):
         self.apply("codex")

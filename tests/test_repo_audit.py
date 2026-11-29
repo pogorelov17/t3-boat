@@ -5,7 +5,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED = [path for path in (*sorted((ROOT / "bin").iterdir()), *sorted((ROOT / "lib").glob("*.py")),
-                             ROOT / "lib/model_snapshot.mjs", *sorted((ROOT / "skills").rglob("*.md")),
+                             ROOT / "lib/model_snapshot.mjs", ROOT / "lib/t3_sessions.mjs",
+                             *sorted((ROOT / "skills").rglob("*.md")),
                              ROOT / "Dockerfile", ROOT / ".dockerignore", *sorted((ROOT / "scripts").iterdir()),
                              ROOT / "README.md", ROOT / ".github/workflows/release.yml") if path.is_file()]
 
