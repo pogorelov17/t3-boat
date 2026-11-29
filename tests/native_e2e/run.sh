@@ -10,6 +10,12 @@
 # Release and log evidence is checked fail-closed by checks.py, and each such check also runs against deliberately
 # broken copies of the real evidence (negative controls), which must be rejected.
 #
+# What a released child shows is read from T3's own projection (threads.mjs, which derives the red error banner as
+# T3's client does) and from the UI: a child whose turn completed shows no banner and keeps its transcript once its
+# VM is deleted, and a child whose provider exited unexpectedly still shows its banner. T3's own record of the
+# sessions (sessions.py, read-only) shows each released run's threads detached, also two threads of one shared
+# Codex session, and every other run's sessions left alone.
+#
 # usage: tests/native_e2e/run.sh [EVIDENCE_DIR]
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -238,9 +244,157 @@ log "row checks right after the run"
 verify_rows 03-after-run
 negative_controls 03-after-run
 
-log "scenario 2: the lead releases both workers; rows and transcripts stay"
-python3 -c 'import json, sys; print("Stub lead: release both workers.\nSCRIPT:\n" + json.dumps({"stop": sys.argv[2].split()}), end="")' \
-  "$E" "$VMS" >"$E/prompt-stop.txt"
+log "scenario 2: a second child of the Codex worker's instance, a Codex worker whose provider exits unexpectedly, and the release of one run while the others run"
+field() { awk -v t="$1" -v c="$2" '$1 == t {print $c}' "$E/children.txt"; }
+CODEX_VM=$(field e2e-codex-worker 3); CODEX_CHILD=$(field e2e-codex-worker 2)
+CLAUDE_VM=$(field e2e-claude-worker 3); CLAUDE_CHILD=$(field e2e-claude-worker 2)
+cat >"$E/task-short.txt" <<'TASK'
+Automated T3 Boat end-to-end test. Do not use any tool and do not start, spawn or delegate to any agent. Reply with exactly one line: REPLY
+TASK
+python3 - "$E" "$CODEX_MODEL" "$CODEX_VM" <<'PY'
+import json, sys
+e, codex, vm = sys.argv[1:]
+task = open(e + "/task-short.txt").read()
+target = {"providerInstanceId": "boat-" + vm, "model": codex, "options": [{"id": "reasoningEffort", "value": "low"}]}
+script = {"workers": [{"title": "e2e-codex-crash", "start": ["--provider", "codex", "--model", codex, "--effort", "low"],
+                       "task": task.replace("REPLY", "E2E_CRASH_READY")}],
+          "delegate": [{"title": "e2e-codex-shared", "target": target, "task": task.replace("REPLY", "E2E_SHARED_DONE")}]}
+open(e + "/prompt-more.txt", "w").write("Stub lead: start one more worker and delegate a second child.\nSCRIPT:\n" + json.dumps(script))
+PY
+docker cp "$E/prompt-more.txt" nwt-coord:/tmp/nwt-coord/prompt-more.txt
+in_coord sh -c "t3 thread send '$PARENT' - < /tmp/nwt-coord/prompt-more.txt" >/dev/null
+# The two new children, each from exactly one delegation the stub logged whose result T3 marked isError false.
+logged_child() { # title -> "CHILD VM" (VM only for a worker it started), or nothing yet
+  in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/stub-lead-more.log" 2>/dev/null || return 1
+  python3 - "$HERE" "$E/stub-lead-more.log" "$1" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import checks
+lines = open(sys.argv[2]).read().split("\n")[:-1]
+delegated = [m[2] for line in lines if (m := checks.DELEGATED.fullmatch(line)) and m[1] == sys.argv[3]]
+started = [m[2] for line in lines if (m := checks.STARTED.fullmatch(line)) and m[1] == sys.argv[3] and m[3] == "0"]
+if len(delegated) != 1:
+    sys.exit(1)
+child, problem = checks.child_thread(delegated[0])
+if problem:
+    print("problem:", problem, file=sys.stderr)
+    sys.exit(1)
+print(child, *started)
+PY
+}
+wait_for 600 "the shared child's delegation" logged_child e2e-codex-shared
+wait_for 600 "the crash worker's delegation" logged_child e2e-codex-crash
+read -r SHARED_CHILD _ <<<"$(logged_child e2e-codex-shared)"
+read -r CRASH_CHILD CRASH_VM <<<"$(logged_child e2e-codex-crash)"
+[[ $CRASH_VM =~ ^bx_[A-Za-z0-9]+$ ]] || { log "the crash worker named no VM"; exit 1; }
+log "shared child $SHARED_CHILD on $CODEX_VM; crash child $CRASH_CHILD on $CRASH_VM"
+views() { # file thread...: threads.mjs's view of each thread, from T3's projection
+  local out=$1; shift
+  in_coord sh -c 't3 auth session issue --scope orchestration:read --ttl 2m --token-only | node /opt/nwt/harness/threads.mjs 3773 "$@"' sh "$@" >"$out"
+}
+# A child is done once its latest run completed and an assistant message holds its reply (the task's own text
+# names the reply too, so a search of the whole transcript would find it before the child answered).
+completed() { # thread reply
+  views "$E/views-poll.json" "$1" &&
+    python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))[sys.argv[2]]; sys.exit(0 if v.get("latestRun") == "completed" and any(sys.argv[3] in t for t in v.get("assistant", [])) else 1)' \
+      "$E/views-poll.json" "$1" "$2"
+}
+wait_for 600 "the shared child's reply" completed "$SHARED_CHILD" E2E_SHARED_DONE
+wait_for 600 "the crash child's reply" completed "$CRASH_CHILD" E2E_CRASH_READY
+for child in "$CODEX_CHILD" "$CLAUDE_CHILD"; do wait_for 300 "$child's completed run" completed "$child" "E2E_DONE status=saved"; done
+sessions() { in_coord python3 /opt/nwt/harness/sessions.py "boat-$CODEX_VM" "boat-$CLAUDE_VM" "boat-$CRASH_VM" >"$1"; }
+# Both children of the Codex instance are bound to one live T3 session: one Codex app server serves both.
+views "$E/evidence/views-before-crash.json" "$CODEX_CHILD" "$SHARED_CHILD" "$CRASH_CHILD"
+python3 - "$E/evidence/views-before-crash.json" "$CODEX_CHILD" "$SHARED_CHILD" "boat-$CODEX_VM" "$CRASH_CHILD" <<'PY' | tee -a "$E/evidence/run.log"
+import json, sys
+views, a, b, instance, crash = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+live = lambda t: {s["id"] for s in views[t]["sessions"] if s["providerInstanceId"] == instance and s["status"] not in ("stopped", "error")}
+shared = live(a) & live(b)
+print("shared live session of", instance + ":", sorted(shared) or "none")
+print("crash child before the crash: latest run", views[crash]["latestRun"], "banner", views[crash]["banner"])
+sys.exit(0 if shared and views[crash]["banner"] is None and views[crash]["latestRun"] == "completed" else 1)
+PY
+# An unexpected provider exit: the crash worker's VM processes are killed while its run stays active.
+python3 - "$E/sock/agent.sock" "$CRASH_VM" <<'PY' | tee -a "$E/evidence/run.log"
+import json, socket, sys
+sock = socket.socket(socket.AF_UNIX); sock.connect(sys.argv[1])
+sock.sendall(json.dumps({"op": "crash", "vm": sys.argv[2]}).encode() + b"\n")
+print("crash:", sock.makefile().readline().strip())
+PY
+crash_banner() {
+  views "$E/views-poll.json" "$CRASH_CHILD" &&
+    python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))[sys.argv[2]]; sys.exit(0 if v.get("banner") else 1)' "$E/views-poll.json" "$CRASH_CHILD"
+}
+wait_for 180 "T3 to record the crash worker's provider exit" crash_banner
+cp "$E/views-poll.json" "$E/evidence/views-after-crash.json"
+# A detach an earlier process dispatched without waiting for it (an interrupted stop): the stop below must wait for
+# it and must not detach that thread again.
+in_coord python3 -c '
+import json, sys, uuid
+sys.path.insert(0, "/opt/t3-boat/lib")
+import t3_sessions
+thread, instance = sys.argv[1:]
+(answer,) = t3_sessions.rpc([{"op": "sessions", "threadId": thread}])
+(session,) = [s["id"] for s in answer["sessions"] if s["providerInstanceId"] == instance and s["status"] not in t3_sessions.SETTLED]
+op = {"op": "detach", "threadId": thread, "providerSessionId": session, "commandId": str(uuid.uuid4())}
+(receipt,) = t3_sessions.rpc([op])
+assert receipt["ok"], receipt
+print("interrupted detach dispatched:", t3_sessions.effect_id(op))
+' "$SHARED_CHILD" "boat-$CODEX_VM" | tee -a "$E/evidence/run.log" >"$E/interrupted.txt"
+INTERRUPTED=$(sed -n 's/^interrupted detach dispatched: //p' "$E/interrupted.txt")
+[[ -n $INTERRUPTED ]] || { log "the interrupted detach was not dispatched"; exit 1; }
+sessions "$E/evidence/sessions-before-first-stop.json"
+python3 -c 'print("Stub lead: release the Codex worker.\nSCRIPT:\n" + __import__("json").dumps({"stop": [__import__("sys").argv[1]]}), end="")' \
+  "$CODEX_VM" >"$E/prompt-stop-codex.txt"
+docker cp "$E/prompt-stop-codex.txt" nwt-coord:/tmp/nwt-coord/prompt-stop-codex.txt
+in_coord sh -c "t3 thread send '$PARENT' - < /tmp/nwt-coord/prompt-stop-codex.txt" >/dev/null
+stopped_ok() { local out; out=$(in_coord cat /tmp/nwt-coord/stub-lead.log) && grep -q "boat-worker stop $1 exit 0" <<<"$out"; }
+wait_for 300 "the Codex worker's release" stopped_ok "$CODEX_VM"
+in_coord boat-worker list | tee "$E/evidence/runs-after-first-stop.txt"
+awk -v vm="$CODEX_VM" '$1 == vm && $2 == "deleted" {found=1} END {exit !found}' "$E/evidence/runs-after-first-stop.txt" ||
+  { log "$CODEX_VM is not released"; exit 1; }
+for vm in "$CLAUDE_VM" "$CRASH_VM"; do
+  awk -v vm="$vm" '$1 == vm && $2 == "active" {found=1} END {exit !found}' "$E/evidence/runs-after-first-stop.txt" ||
+    { log "$vm is no longer active after another run's release"; exit 1; }
+done
+test -e "$E/vms/$CODEX_VM/gone" || { log "$CODEX_VM: the simulated VM was not deleted"; exit 1; }
+in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/evidence/stub-lead-after-first-stop.log"
+grep -qx "[0-9:]* boat-worker stop $CODEX_VM exit 0 warnings 0" "$E/evidence/stub-lead-after-first-stop.log" ||
+  { log "the Codex worker's release warned (see stop-warning lines)"; exit 1; }
+sessions "$E/evidence/sessions-after-first-stop.json"
+check "both children of the Codex instance detached from their shared session" \
+  detached "$E/evidence/sessions-after-first-stop.json" "boat-$CODEX_VM" "$CODEX_CHILD" "$SHARED_CHILD"
+check "the interrupted detach awaited and not dispatched again" \
+  once "$E/evidence/sessions-after-first-stop.json" "boat-$CODEX_VM" "$SHARED_CHILD" "$INTERRUPTED"
+must_reject "the stop's own detach taken for the interrupted one" \
+  once "$E/evidence/sessions-after-first-stop.json" "boat-$CODEX_VM" "$CODEX_CHILD" "$INTERRUPTED"
+check "the other runs' sessions left alone" \
+  untouched "$E/evidence/sessions-before-first-stop.json" "$E/evidence/sessions-after-first-stop.json" "boat-$CLAUDE_VM" "boat-$CRASH_VM"
+must_reject "an instance that was not released counted as detached" \
+  detached "$E/evidence/sessions-after-first-stop.json" "boat-$CRASH_VM" "$CRASH_CHILD"
+must_reject "the released instance counted as left alone" \
+  untouched "$E/evidence/sessions-before-first-stop.json" "$E/evidence/sessions-after-first-stop.json" "boat-$CODEX_VM"
+python3 - "$E" "$CODEX_CHILD" "$SHARED_CHILD" "$CRASH_CHILD" "$CLAUDE_CHILD" <<'PY'
+import json, sys
+e, codex, shared, crash, claude = sys.argv[1:]
+spec = {codex: {"title": "e2e-codex-worker", "banner": False, "reply": "E2E_DONE status=saved"},
+        shared: {"title": "e2e-codex-shared", "banner": False, "reply": "E2E_SHARED_DONE"},
+        crash: {"title": "e2e-codex-crash", "banner": True, "reply": "E2E_CRASH_READY"},
+        claude: {"title": "e2e-claude-worker", "banner": False, "reply": "E2E_DONE status=saved"}}
+json.dump(spec, open(e + "/expect/threads.json", "w"))
+json.dump({t: dict(v, banner=not v["banner"]) for t, v in spec.items() if t in (codex, crash)},
+          open(e + "/expect/threads-inverted.json", "w"))
+PY
+THREADS=("$CODEX_CHILD" "$SHARED_CHILD" "$CRASH_CHILD" "$CLAUDE_CHILD")
+views "$E/evidence/views-after-first-stop.json" "${THREADS[@]}"
+check "what each child shows after the Codex worker's release" threads "$E/evidence/views-after-first-stop.json" "$E/expect/threads.json"
+must_reject "a clean child taken for crashed, and the crashed one for clean" \
+  threads "$E/evidence/views-after-first-stop.json" "$E/expect/threads-inverted.json"
+VMS=$(printf '%s\n' "$CODEX_VM" "$CLAUDE_VM" "$CRASH_VM")
+
+log "scenario 3: the lead releases the other workers; rows and transcripts stay"
+python3 -c 'import json, sys; print("Stub lead: release the other workers.\nSCRIPT:\n" + json.dumps({"stop": sys.argv[2].split()}), end="")' \
+  "$E" "$CLAUDE_VM $CRASH_VM" >"$E/prompt-stop.txt"
 docker cp "$E/prompt-stop.txt" nwt-coord:/tmp/nwt-coord/prompt-stop.txt
 in_coord sh -c "t3 thread send '$PARENT' - < /tmp/nwt-coord/prompt-stop.txt" >/dev/null
 released() { local rc=0; list_runs "$E/runs-poll.txt" || rc=$?; python3 "$HERE/checks.py" released "$E/runs-poll.txt" "$rc" $VMS; }
@@ -248,7 +402,7 @@ wait_for 300 "both runs released" released
 rc=0; list_runs "$E/evidence/runs-after-stop.txt" || rc=$?
 cat "$E/evidence/runs-after-stop.txt"
 # Every run has exactly one row, deleted, retired and with a confirmed deletion, and the list command succeeded.
-check "both runs released" released "$E/evidence/runs-after-stop.txt" "$rc" $VMS
+check "every run released" released "$E/evidence/runs-after-stop.txt" "$rc" $VMS
 N=$E/negative && mkdir -p "$N"
 read -r first second _ <<<"$(tr '\n' ' ' <<<"$VMS")"  # VMS holds one VM ID per line.
 [[ $first =~ ^bx_[A-Za-z0-9]+$ && $second =~ ^bx_[A-Za-z0-9]+$ && $first != "$second" ]] || {
@@ -303,8 +457,32 @@ log "provider crash records after stop: $(cat "$E/evidence/provider-crashes-afte
 in_coord sh -c 'cat $HOME/.t3/userdata/settings.json' >"$E/evidence/settings-after-stop.json"
 log "row checks after the VMs were deleted"
 verify_rows 04-after-deletion
+in_coord cat /tmp/nwt-coord/stub-lead.log >"$E/evidence/stub-lead-after-stop.log"
+for vm in "$CLAUDE_VM" "$CRASH_VM"; do
+  grep -qx "[0-9:]* boat-worker stop $vm exit 0 warnings 0" "$E/evidence/stub-lead-after-stop.log" ||
+    { log "the release of $vm warned or failed (see stop-warning lines)"; exit 1; }
+done
+sessions "$E/evidence/sessions-after-stop.json"
+check "the Claude worker's thread detached" detached "$E/evidence/sessions-after-stop.json" "boat-$CLAUDE_VM" "$CLAUDE_CHILD"
+views "$E/evidence/views-after-deletion.json" "${THREADS[@]}"
+check "what each child shows after every VM was deleted" threads "$E/evidence/views-after-deletion.json" "$E/expect/threads.json"
+must_reject "a clean child taken for crashed, and the crashed one for clean, after deletion" \
+  threads "$E/evidence/views-after-deletion.json" "$E/expect/threads-inverted.json"
+# The UI: no error banner on a child whose turn completed; the crashed child's banner is the positive control.
+banner_ui() { # thread title expect(none|shown) description screenshot-prefix
+  local out
+  out=$( (cd "$HERE" && timeout 300 node ui.mjs banner "$(url "$1")" "$E/evidence/$5-banner-$2.png") | tee -a "$E/evidence/ui.log" | grep '^BANNERS ') ||
+    { log "UI BANNER CHECK $2 could not run"; exit 1; }
+  python3 -c 'import json,sys; b=json.loads(sys.argv[1][8:])["banners"]; sys.exit(0 if (len(b) > 0) == (sys.argv[2] == "shown") else 1)' "$out" "$3" ||
+    { log "UI BANNER CHECK FAILED: $2 expected $3: $out"; exit 1; }
+  log "UI banner check: $2 $3 ($4)"
+}
+banner_ui "$CODEX_CHILD" e2e-codex-worker none "completed, VM deleted" 06
+banner_ui "$SHARED_CHILD" e2e-codex-shared none "completed, shared session, VM deleted" 06
+banner_ui "$CLAUDE_CHILD" e2e-claude-worker none "completed, VM deleted" 06
+banner_ui "$CRASH_CHILD" e2e-codex-crash shown "provider exited unexpectedly, VM deleted" 06
 
-log "scenario 3: restart the coordinator; rows and transcripts stay"
+log "scenario 4: restart the coordinator; rows, transcripts and banners stay as they were"
 docker restart nwt-coord >/dev/null
 wait_for 90 "coordinator T3 after restart" curl -fs "http://127.0.0.1:$PORT/.well-known/t3/environment"
 sleep 10
@@ -314,5 +492,9 @@ negative_controls 05-after-restart
 while read -r title child vm; do
   in_coord t3 thread show "$child" >"$E/evidence/thread-$title-after-restart.txt"
 done <"$E/children.txt"
+views "$E/evidence/views-after-restart.json" "${THREADS[@]}"
+check "what each child shows after the restart" threads "$E/evidence/views-after-restart.json" "$E/expect/threads.json"
+banner_ui "$CODEX_CHILD" e2e-codex-worker none "after restart" 07
+banner_ui "$CRASH_CHILD" e2e-codex-crash shown "after restart" 07
 docker logs nwt-coord >"$E/evidence/coordinator.log" 2>&1
 log "done; evidence in $E/evidence"

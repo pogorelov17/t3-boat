@@ -347,9 +347,10 @@ class HelperTests(unittest.TestCase):
                     "_tag": "OrchestrationV2DispatchCommandError", "message": "private detail"}}}
             return {"_tag": "Success", "value": {"sequence": 41}}
 
-        ops = [{"op": "sessions", "threadId": "t1"},
-               {"op": "detach", "threadId": "t1", "providerSessionId": "s1", "commandId": "c1"},
-               {"op": "detach", "threadId": "t1", "providerSessionId": "s-gone", "commandId": "c2"}]
+        child = "thread:delegated-task:command%3Amcp%3Astub-e2e"  # A child thread ID as T3 hands it out.
+        ops = [{"op": "sessions", "threadId": child},
+               {"op": "detach", "threadId": child, "providerSessionId": "s1", "commandId": "c1"},
+               {"op": "detach", "threadId": child, "providerSessionId": "s-gone", "commandId": "c2"}]
         server, result = self.helper(answer, ops)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [
@@ -361,9 +362,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual([r["tag"] for r in server.requests], ["orchestration.getThreadProjection",
                                                                 "orchestration.dispatchCommand",
                                                                 "orchestration.dispatchCommand"])
-        self.assertEqual(server.requests[0]["payload"], {"threadId": "t1"})
+        self.assertEqual(server.requests[0]["payload"], {"threadId": child})
         self.assertEqual(server.requests[1]["payload"], {
-            "type": "provider-session.detach", "commandId": "c1", "threadId": "t1", "providerSessionId": "s1",
+            "type": "provider-session.detach", "commandId": "c1", "threadId": child, "providerSessionId": "s1",
             "reason": "client-requested"})
 
     def test_a_refused_session_token_prints_nothing_and_fails(self):
@@ -373,11 +374,13 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertEqual(server.requests, [])
 
-    def test_an_unknown_operation_is_refused_before_anything_is_sent(self):
-        server, result = self.helper(lambda tag, payload: {"_tag": "Success", "value": {}},
-                                     [{"op": "delete-thread", "threadId": "t1"}])
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(server.requests, [])
+    def test_an_unknown_or_malformed_operation_is_refused_before_anything_is_sent(self):
+        for op in ({"op": "delete-thread", "threadId": "t1"}, {"op": "sessions", "threadId": "t 1"},
+                   {"op": "detach", "threadId": "t1", "providerSessionId": "s1"}):
+            server, result = self.helper(lambda tag, payload: {"_tag": "Success", "value": {}},
+                                         [{"op": "sessions", "threadId": "t1"}, op])
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual((server.requests, result.stdout), ([], b""))
 
 
 if __name__ == "__main__":

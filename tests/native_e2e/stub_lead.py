@@ -4,8 +4,9 @@
 It is the coordinator's `claudeAgent` binary and speaks just enough Claude Code stream-json for T3. A user turn
 holding `SCRIPT:` followed by JSON drives it: for each worker it runs `boat-worker start ARGS` from the thread's
 project folder, exactly as a lead runs it with its shell tool, reads the printed `Delegation target:`, and calls
-T3's native `delegate_task` with that target over the t3-code MCP endpoint T3 gave it. `{"stop": [VM, ...]}`
-runs `boat-worker stop VM`. Other turns (such as T3 waking the lead with a child's result) are acknowledged.
+T3's native `delegate_task` with that target over the t3-code MCP endpoint T3 gave it. `{"delegate": [{title,
+target, task}, ...]}` delegates once more to a target a worker printed earlier (a second child of the same
+provider instance). `{"stop": [VM, ...]}` runs `boat-worker stop VM`. Other turns (such as T3 waking the lead with a child's result) are acknowledged.
 """
 import json
 import os
@@ -93,7 +94,10 @@ def start_worker(spec):
 
 def stop_worker(vm):
     result = subprocess.run(["boat-worker", "stop", vm], capture_output=True, text=True, timeout=300)
-    log("boat-worker stop", vm, "exit", result.returncode)
+    warnings = [line for line in result.stderr.splitlines() if line.startswith("Warning:")]
+    for line in warnings:
+        log("stop-warning", vm, line[:600])
+    log("boat-worker stop", vm, "exit", result.returncode, "warnings", len(warnings))
     return {"exit": result.returncode, "stdout": result.stdout[-1500:], "stderr": result.stderr[-1500:]}
 
 
@@ -202,6 +206,19 @@ def main():
                 logged = response.get("message", {"stubException": (payload or {}).get("error")})
                 log("delegate_task", spec["title"], json.dumps(logged, separators=(",", ":"), sort_keys=True))
                 summary.append(f"{spec['title']}: VM {run['vm']} target {json.dumps(run['target'])}")
+            for spec in script.get("delegate", []):
+                arguments = {"task": spec["task"], "title": spec["title"], "mode": "async", "target": spec["target"],
+                             "clientRequestId": "stub-" + spec["title"]}
+                response = {}
+
+                def delegate(a=arguments):
+                    response["message"] = mcp.call("delegate_task", a)
+                    return response["message"].get("result")
+
+                payload = tool("mcp__t3-code__delegate_task", arguments, delegate)
+                logged = response.get("message", {"stubException": (payload or {}).get("error")})
+                log("delegate_task", spec["title"], json.dumps(logged, separators=(",", ":"), sort_keys=True))
+                summary.append(f"{spec['title']}: delegated to {spec['target'].get('providerInstanceId')}")
         else:
             # Never echo the turn: the row check must see only what an assistant itself wrote.
             summary.append("received turn %d" % turns)

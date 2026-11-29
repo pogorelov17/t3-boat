@@ -293,6 +293,115 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(subprocess.run(children, capture_output=True, timeout=30).returncode, 1)
 
 
+def view(banner=None, statuses=("ready",), reply="E2E_DONE status=saved", instance="boat-bx_simaaaa"):
+    return {"instance": instance, "latestRun": "completed", "banner": banner,
+            "sessions": [{"id": f"s{i}", "providerInstanceId": instance, "status": status,
+                          "lastError": banner if status == "error" else None} for i, status in enumerate(statuses)],
+            "assistant": ["working", reply]}
+
+
+class RetiredThreadTests(unittest.TestCase):
+    """What a thread shows once its run is released: its banner, as T3's client derives it, and its transcript."""
+
+    def test_a_completed_child_without_a_banner_and_with_its_reply_passes(self):
+        self.assertEqual(checks.thread_view(view(statuses=()), {"banner": False, "reply": "E2E_DONE"}), [])
+        self.assertEqual(checks.thread_view(view(statuses=("stopped",)), {"banner": False, "reply": "E2E_DONE"}), [])
+
+    def test_a_banner_or_an_errored_session_of_its_instance_fails_a_clean_child(self):
+        self.assertTrue(checks.thread_view(view(banner="Provider process exited", statuses=("error",)),
+                                           {"banner": False, "reply": "E2E_DONE"}))
+        errored = view(statuses=("error",))  # Even where the client would show another session's state.
+        self.assertTrue(checks.thread_view(errored, {"banner": False, "reply": "E2E_DONE"}))
+
+    def test_a_crashed_child_must_still_show_its_banner(self):
+        crashed = view(banner="Provider process exited", statuses=("error",))
+        self.assertEqual(checks.thread_view(crashed, {"banner": True, "reply": "E2E_DONE"}), [])
+        self.assertTrue(checks.thread_view(view(), {"banner": True, "reply": "E2E_DONE"}))
+
+    def test_a_lost_transcript_or_missing_view_fails(self):
+        self.assertTrue(checks.thread_view(view(reply="something else"), {"banner": False, "reply": "E2E_DONE"}))
+        self.assertTrue(checks.thread_view(None, {"banner": False, "reply": "E2E_DONE"}))
+        self.assertTrue(checks.thread_view({"error": "projection not available"}, {"banner": False, "reply": "x"}))
+        self.assertTrue(checks.thread_view(view(), {"banner": False}))  # An expectation without its reply.
+
+
+def evidence(bindings=(), effects=()):
+    return {"boat-bx_simaaaa": {"bindings": [list(b) for b in bindings], "effects": [list(e) for e in effects]}}
+
+
+class DetachedTests(unittest.TestCase):
+    """T3's own record that a released run's threads were detached from its sessions before its processes ended."""
+
+    SHARED = [("effect:c1:provider-session.detach:s1", "succeeded", "t1", "s1"),
+              ("effect:c2:provider-session.detach:s1", "succeeded", "t2", "s1")]
+
+    def test_both_threads_of_one_shared_session_detached_by_succeeded_effects_pass(self):
+        self.assertEqual(checks.detached(evidence(effects=self.SHARED), "boat-bx_simaaaa", ["t1", "t2"]), [])
+        stopped = evidence(bindings=[("t1", "s1", "stopped")], effects=self.SHARED)  # T3 closed it afterwards.
+        self.assertEqual(checks.detached(stopped, "boat-bx_simaaaa", ["t1", "t2"]), [])
+
+    def test_a_live_binding_an_unfinished_effect_or_a_thread_without_one_fails(self):
+        live = evidence(bindings=[("t2", "s1", "ready")], effects=self.SHARED[:1])
+        self.assertTrue(checks.detached(live, "boat-bx_simaaaa", ["t1"]))
+        pending = evidence(effects=[self.SHARED[0], (*self.SHARED[1][:1], "pending", *self.SHARED[1][2:])])
+        self.assertTrue(checks.detached(pending, "boat-bx_simaaaa", ["t1", "t2"]))
+        self.assertTrue(checks.detached(evidence(effects=self.SHARED[:1]), "boat-bx_simaaaa", ["t1", "t2"]))
+        self.assertTrue(checks.detached(evidence(), "boat-bx_simaaaa", ["t1"]))
+        self.assertTrue(checks.detached({}, "boat-bx_simaaaa", ["t1"]))
+        self.assertTrue(checks.detached(evidence(effects=self.SHARED), "boat-bx_simaaaa", []))
+
+    def test_threads_that_did_not_share_one_session_fail_as_shared(self):
+        apart = evidence(effects=[self.SHARED[0], ("effect:c2:provider-session.detach:s2", "succeeded", "t2", "s2")])
+        self.assertEqual(checks.detached(apart, "boat-bx_simaaaa", ["t1"]), [])
+        self.assertTrue(checks.detached(apart, "boat-bx_simaaaa", ["t1", "t2"]))
+
+    def test_a_thread_detached_once_by_exactly_the_given_effect_passes(self):
+        shared = evidence(effects=self.SHARED)
+        self.assertEqual(checks.once(shared, "boat-bx_simaaaa", "t2", self.SHARED[1][0]), [])
+        self.assertTrue(checks.once(shared, "boat-bx_simaaaa", "t2", self.SHARED[0][0]))  # Another effect.
+        again = evidence(effects=[*self.SHARED, ("effect:c3:provider-session.detach:s1", "succeeded", "t2", "s1")])
+        self.assertTrue(checks.once(again, "boat-bx_simaaaa", "t2", self.SHARED[1][0]))  # Detached twice.
+        failed = evidence(effects=[(self.SHARED[1][0], "failed", "t2", "s1")])
+        self.assertTrue(checks.once(failed, "boat-bx_simaaaa", "t2", self.SHARED[1][0]))
+        self.assertTrue(checks.once({}, "boat-bx_simaaaa", "t2", self.SHARED[1][0]))
+
+    def test_an_instance_whose_bindings_and_detach_effects_stayed_as_they_were_is_untouched(self):
+        before = evidence(bindings=[("t3", "s3", "error")])
+        self.assertEqual(checks.untouched(before, before, ["boat-bx_simaaaa"]), [])
+        # T3's own earlier detach (a delegated task's release) is part of what was there before.
+        own = evidence(bindings=[("t3", "s3", "error")], effects=self.SHARED[:1])
+        self.assertEqual(checks.untouched(own, own, ["boat-bx_simaaaa"]), [])
+        self.assertTrue(checks.untouched(before, evidence(), ["boat-bx_simaaaa"]))
+        self.assertTrue(checks.untouched(before, own, ["boat-bx_simaaaa"]))  # A detach appeared meanwhile.
+        settled = evidence(bindings=[("t3", "s3", "error")], effects=[(*self.SHARED[0][:1], "pending",
+                                                                       *self.SHARED[0][2:])])
+        self.assertTrue(checks.untouched(settled, own, ["boat-bx_simaaaa"]))  # An effect's status changed.
+        self.assertTrue(checks.untouched(evidence(), evidence(), ["boat-bx_simaaaa"]))  # Nothing to compare.
+        self.assertTrue(checks.untouched(before, before, []))
+
+    def test_one_instance_with_a_binding_is_enough_to_show_the_others_were_left_alone(self):
+        other = {"boat-bx_simbbbb": {"bindings": [], "effects": [list(self.SHARED[0])]}}
+        both = dict(evidence(bindings=[("t3", "s3", "error")]), **other)
+        self.assertEqual(checks.untouched(both, both, ["boat-bx_simaaaa", "boat-bx_simbbbb"]), [])
+        self.assertTrue(checks.untouched(other, other, ["boat-bx_simbbbb"]))
+
+    def test_the_commands_exit_0_only_for_complete_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            views, spec, sessions = (Path(folder) / name for name in ("views.json", "spec.json", "sessions.json"))
+            views.write_text(json.dumps({"t1": view(statuses=())}))
+            spec.write_text(json.dumps({"t1": {"title": "a", "banner": False, "reply": "E2E_DONE"}}))
+            sessions.write_text(json.dumps(evidence(effects=self.SHARED)))
+            run = lambda *args: subprocess.run([sys.executable, str(HARNESS / "checks.py"), *args],
+                                               capture_output=True, timeout=30).returncode
+            self.assertEqual(run("threads", str(views), str(spec)), 0)
+            self.assertEqual(run("detached", str(sessions), "boat-bx_simaaaa", "t1", "t2"), 0)
+            self.assertEqual(run("untouched", str(sessions), str(sessions), "boat-bx_simaaaa"), 1)  # No binding.
+            spec.write_text(json.dumps({"t1": {"title": "a", "banner": True, "reply": "E2E_DONE"}}))
+            self.assertEqual(run("threads", str(views), str(spec)), 1)
+            self.assertEqual(run("threads", str(views), str(Path(folder) / "none")), 1)
+            self.assertEqual(run("detached", str(sessions), "boat-bx_simaaaa", "t3"), 1)
+
+
 class CommandTests(unittest.TestCase):
     def run_checks(self, *args):
         return subprocess.run([sys.executable, str(HARNESS / "checks.py"), *args], capture_output=True, text=True,

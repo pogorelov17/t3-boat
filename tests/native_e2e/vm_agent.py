@@ -11,6 +11,8 @@ one Unix socket shared with the container:
 - forward: listens on the VM's (here: the host's) loopback port and passes each accepted connection back to the
   client, which connects it to the coordinator-side port, as `boat forward --reverse` does.
 - new / delete / list: VM lifecycle. A deleted VM refuses every later operation and its processes are killed.
+- crash: the VM's processes are killed while the VM stays (an unexpected provider exit, not a release); sent by
+  run.sh directly, never by the Boat CLI double.
 
 Provider authentication: Codex uses the host login through a link to its auth.json (no copy); Claude uses the
 CLAUDE_CODE_OAUTH_TOKEN of the shell that started this agent. Nothing here logs a value or a command line.
@@ -156,6 +158,17 @@ def handle(conn):
             prepare(vm)
             log(f"{vm} created")
             reply(conn, {"id": vm})
+        elif op == "crash":
+            vm = request["vm"]
+            with lock:
+                running = list(processes.get(vm, ()))
+            for process in running:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            log(f"{vm} crashed ({len(running)} processes killed)")
+            reply(conn, {"killed": len(running)})
         elif op == "delete":
             vm = request["vm"]
             (ROOT / vm).mkdir(parents=True, exist_ok=True)

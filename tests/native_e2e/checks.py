@@ -23,6 +23,20 @@ broken copies of the real evidence (negative controls), which must fail.
                                                    and 3 while they are still starting
   checks.py children STUB_LOG TITLE...             from the same parse, one `TITLE CHILD VM` line per worker once
                                                    all are delegated; exits 1, printing none, otherwise
+  checks.py threads VIEWS SPEC                     threads.mjs's view of each thread SPEC names ({THREAD: {title,
+                                                   banner, reply}}): the error banner T3's client derives is
+                                                   shown exactly when `banner` is true (and a clean thread has no
+                                                   errored session of its instance), and an assistant message
+                                                   still holds `reply`
+  checks.py detached SESSIONS INSTANCE THREAD...   sessions.py's evidence: no live binding of INSTANCE is left,
+                                                   every detach effect of its sessions succeeded, each THREAD has
+                                                   one, and two or more THREADs were detached from one shared
+                                                   session
+  checks.py once SESSIONS INSTANCE THREAD EFFECT   THREAD's only detach effect among INSTANCE's sessions is EFFECT,
+                                                   and it succeeded (a detach dispatched earlier was awaited, not
+                                                   dispatched again)
+  checks.py untouched BEFORE AFTER INSTANCE...     each INSTANCE kept exactly the bindings and detach effects it
+                                                   had, and at least one of them had a binding to keep
 """
 import json
 import re
@@ -234,6 +248,102 @@ def children(text, titles):
     return found, []
 
 
+SETTLED = ("stopped", "error")
+
+
+def thread_view(view, expect):
+    """Problems with what one thread shows once its run is released (threads.mjs summary): its error banner must
+    be shown exactly when `expect["banner"]` is true; a thread that must be clean also has no errored session of its
+    own instance; and some assistant message must still hold `expect["reply"]` (its transcript is kept)."""
+    if not isinstance(expect, dict) or not isinstance(expect.get("reply"), str) or not expect["reply"] \
+            or not isinstance(expect.get("banner"), bool):
+        return ["an expectation without its banner and reply"]
+    if not isinstance(view, dict) or "error" in view:
+        return ["no view of the thread"]
+    problems = []
+    banner = view.get("banner")
+    if expect["banner"] and not banner:
+        problems.append("shows no error banner, but its provider exited unexpectedly")
+    if not expect["banner"]:
+        if banner:
+            problems.append(f"shows the error banner {str(banner)[:200]!r}")
+        for session in view.get("sessions") or []:
+            if session.get("providerInstanceId") == view.get("instance") and session.get("status") == "error":
+                problems.append(f"its session {session.get('id')} of {view.get('instance')} is in error")
+    if not any(expect["reply"] in str(text) for text in view.get("assistant") or []):
+        problems.append(f"no assistant message holds {expect['reply']!r}")
+    return problems
+
+
+def detached(evidence, instance, threads):
+    """Problems with sessions.py's evidence that a released run's threads were detached before its processes
+    ended: no live binding of `instance` is left, every detach effect of its sessions succeeded, every thread in
+    `threads` has a succeeded one, and two or more threads were detached from one session they shared."""
+    record = (evidence or {}).get(instance) if isinstance(evidence, dict) else None
+    if not isinstance(record, dict):
+        return [f"{instance}: no evidence"]
+    if not threads:
+        return ["no threads expected"]
+    problems = [f"{instance}: thread {thread} is still bound to session {session} ({status})"
+                for thread, session, status in record.get("bindings", []) if status not in SETTLED]
+    sessions = {}
+    for effect, status, thread, session in record.get("effects", []):
+        if status != "succeeded":
+            problems.append(f"{instance}: detach effect {effect} is {status}")
+        else:
+            sessions.setdefault(thread, set()).add(session)
+    for thread in threads:
+        if thread not in sessions:
+            problems.append(f"{instance}: thread {thread} has no succeeded detach")
+    if len(threads) > 1 and not problems and not set.intersection(*(sessions[thread] for thread in threads)):
+        problems.append(f"{instance}: threads {', '.join(threads)} were not detached from one shared session")
+    return problems
+
+
+def once(evidence, instance, thread, effect):
+    """Problems unless `thread`'s only detach effect among `instance`'s sessions is `effect`, succeeded."""
+    record = (evidence or {}).get(instance) if isinstance(evidence, dict) else None
+    if not isinstance(record, dict):
+        return [f"{instance}: no evidence"]
+    mine = [(e, status) for e, status, t, _ in record.get("effects", []) if t == thread]
+    if mine != [(effect, "succeeded")]:
+        return [f"{instance}: thread {thread} has the detach effects {mine}, not only {effect} succeeded"]
+    return []
+
+
+def untouched(before, after, instances):
+    """Problems unless each instance kept exactly the bindings and the detach effects (with their statuses) it had
+    before, so nothing detached any of its threads meanwhile; at least one of them must have had a binding, or
+    nothing shows that anything was left alone. (T3 itself may have detached a thread earlier, for example when a
+    delegated task's run was released; that effect is then part of what was there before.)"""
+    if not instances:
+        return ["no instances expected"]
+    problems = []
+    if not any(isinstance(before, dict) and isinstance(before.get(i), dict) and before[i].get("bindings")
+               for i in instances):
+        problems.append("no instance had a binding before, so nothing shows that one was left alone")
+    for instance in instances:
+        old = (before or {}).get(instance) if isinstance(before, dict) else None
+        new = (after or {}).get(instance) if isinstance(after, dict) else None
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            problems.append(f"{instance}: no evidence")
+            continue
+        if old.get("bindings") != new.get("bindings"):
+            problems.append(f"{instance}: its bindings changed from {old.get('bindings')} to {new.get('bindings')}")
+        if old.get("effects") != new.get("effects"):
+            problems.append(f"{instance}: its detach effects changed from {old.get('effects')} to "
+                            f"{new.get('effects')}")
+    return problems
+
+
+def read_json(path):
+    text = read(path)
+    try:
+        return None if text is None else json.loads(text)
+    except ValueError:
+        return None
+
+
 def read(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -266,6 +376,21 @@ def main(argv):
         problems = relay_log(read(argv[1]))
     elif len(argv) >= 2 and argv[0] == "absent":
         problems = absent(read(argv[1]), argv[2:])
+    elif len(argv) == 3 and argv[0] == "threads":
+        views, spec = read_json(argv[1]), read_json(argv[2])
+        if not isinstance(spec, dict) or not spec:
+            problems = ["no expectations"]
+        else:
+            problems = [f"{expect.get('title', thread) if isinstance(expect, dict) else thread}: {problem}"
+                        for thread, expect in spec.items()
+                        for problem in thread_view((views or {}).get(thread) if isinstance(views, dict) else None,
+                                                   expect)]
+    elif len(argv) >= 3 and argv[0] == "detached":
+        problems = detached(read_json(argv[1]), argv[2], argv[3:])
+    elif len(argv) == 5 and argv[0] == "once":
+        problems = once(read_json(argv[1]), *argv[2:])
+    elif len(argv) >= 3 and argv[0] == "untouched":
+        problems = untouched(read_json(argv[1]), read_json(argv[2]), argv[3:])
     elif len(argv) >= 2 and argv[0] == "children":
         found, problems = children(read(argv[1]), argv[2:])
         for problem in problems:
