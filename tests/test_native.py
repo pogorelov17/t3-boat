@@ -633,6 +633,17 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(rewritten["d"], frame["d"])
         self.assertEqual(rewritten["e"], frame["e"])
         self.assertEqual(tokens, {"abc"})
+        # Only a string that is T3's URL changes: object and list `url` fields stay exactly as they are.
+        shaped = {"url": {"href": "http://127.0.0.1:3773/mcp"}, "servers": [{"url": ["http://127.0.0.1:3773/mcp"]},
+                                                                          {"url": None}, {"url": 3773}]}
+        rewritten = json.loads(boat_run.rewrite_line(json.dumps(shaped).encode(), self.record, set()))
+        self.assertEqual(rewritten["url"], {"href": relay})
+        self.assertEqual(rewritten["servers"], [{"url": [relay]}, {"url": None}, {"url": 3773}])
+        nested = {"url": {"url": "http://127.0.0.1:3773/mcp", "headers": {"Authorization": "Bearer nested"}}}
+        found = set()
+        self.assertEqual(json.loads(boat_run.rewrite_line(json.dumps(nested).encode(), self.record, found))["url"],
+                         {"url": relay, "headers": {"Authorization": "Bearer nested"}})
+        self.assertEqual(found, {"nested"})
         for unchanged in (b"not json /mcp\n", b'{"x":1}\n', b'{"x":"http://127.0.0.1:3774/mcp"}\n'):
             self.assertIs(boat_run.rewrite_line(unchanged, self.record, tokens), unchanged)
         argument = json.dumps({"mcpServers": {"t3-code": frame["c"]}})

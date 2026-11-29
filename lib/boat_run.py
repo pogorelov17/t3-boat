@@ -259,7 +259,7 @@ def rewrite(value, record, tokens):
     def walk(node):
         nonlocal changed
         if isinstance(node, dict):
-            if node.get("url") in sources:
+            if isinstance(node.get("url"), str) and node["url"] in sources:
                 node["url"] = relay
                 changed = True
                 for key in ("headers", "http_headers"):
