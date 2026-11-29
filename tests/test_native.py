@@ -1,7 +1,7 @@
 """Native worker runs: provider instance, wrapper, relay, secret delivery, start and stop.
 
 These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a double (native_fakes.py). The real
-T3 0.1.11 and real provider flows are exercised separately (see docs/native-workers-acceptance.md).
+T3 0.1.11 and real provider flows are exercised separately (see tests/native_e2e/run.sh).
 """
 import contextlib
 import http.client
