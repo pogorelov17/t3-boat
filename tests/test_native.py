@@ -684,22 +684,94 @@ class StartStopTests(NativeBase):
                 worker.start_native(**kwargs)
             provision.assert_not_called()
 
+    def deletions(self, *outcomes):
+        """A double of delete_check_vm: each call takes the next outcome, ("completed", op), ("pending", op) or
+        ("failed", None), reports its operation like Boat does, and records how it was called."""
+        calls, outcomes = [], list(outcomes)
+
+        def delete(vm, operation_id=None, progress=None):
+            calls.append((vm, operation_id))
+            status, operation = outcomes.pop(0)
+            if operation and progress:
+                progress(operation, "pending")
+            if status == "completed":
+                return operation
+            if operation and progress:
+                progress(operation, status)
+            raise RuntimeError(f"Deletion of {vm} is {status}")
+
+        return patch.object(worker, "delete_check_vm", side_effect=delete), calls
+
     def test_a_model_the_vm_does_not_offer_deletes_the_vm_and_leaves_no_instance(self):
         self.apply("codex")
         self.driver = "codex"
-        real, deleted = subprocess.run, []
-
-        def run(command, *args, **kwargs):
-            if command[:2] == ["boat", "delete"]:
-                return deleted.append(command)
-            return real(command, *args, **kwargs)
-
-        with patch.object(worker.subprocess, "run", side_effect=run), patch.object(worker.boat_relay, "stop"), \
+        deleting, calls = self.deletions(("completed", "bdop_1"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("sys.stderr"), \
                 self.assertRaisesRegex(RuntimeError, "not available on the VM"):
             self.start(provider="codex", model="gpt-9-none", effort="high")
-        self.assertEqual(deleted, [["boat", "delete", "--yes", "bx_run"]])
+        self.assertEqual(calls, [("bx_run", None)])
         self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
-        self.assertEqual(boat_run.load("bx_run")["state"], "ended")
+        record = boat_run.load("bx_run")
+        self.assertEqual(record["state"], "deleted")
+        self.assertEqual(record["deletion"]["status"], "confirmed")
+        self.assertEqual(record["deletion"]["operation"], "bdop_1")
+        self.assertEqual(record["retirement"]["status"], "done")
+
+    def test_a_failed_start_deletes_the_vm_even_when_local_cleanup_fails(self):
+        self.apply("codex")
+        self.driver = "codex"
+        for broken in ("setup", "relay"):
+            with self.subTest(broken=broken):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                deleting, calls = self.deletions(("completed", "bdop_2"))
+                failing = (patch.object(worker, "output", side_effect=subprocess.CalledProcessError(1, "boat"))
+                           if broken == "setup" else
+                           patch.object(worker, "wait_for_tunnel", side_effect=RuntimeError("no tunnel")))
+                with deleting, failing, patch("sys.stderr"), \
+                        patch.object(worker.boat_relay, "stop", side_effect=OSError("relay folder gone")), \
+                        patch.object(worker.boat_run, "remove_instance", side_effect=boat_run.RunError("settings")), \
+                        patch.object(worker, "provision", return_value="bx_run"), \
+                        patch.object(worker.boat_relay, "ensure"), patch("builtins.print"), \
+                        self.assertRaisesRegex(RuntimeError, "setup on bx_run failed|no tunnel"):
+                    worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+                self.assertEqual(calls, [("bx_run", None)])  # The remote deletion was still requested and confirmed.
+                record = boat_run.load("bx_run")
+                self.assertEqual(record["deletion"]["status"], "confirmed")
+                self.assertEqual(record["retirement"]["status"], "failed")
+                self.assertTrue(any("relay folder gone" in p for p in record["retirement"]["problems"]))
+                self.assertEqual(record["state"], "ended")  # Not "deleted": the local part is still to retry.
+
+    def test_an_unconfirmed_rollback_deletion_is_recorded_and_stop_resumes_that_operation(self):
+        self.apply("codex")
+        self.driver = "codex"
+        deleting, calls = self.deletions(("pending", "bdop_3"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("sys.stderr"), \
+                self.assertRaisesRegex(RuntimeError, "not available on the VM"):
+            self.start(provider="codex", model="gpt-9-none", effort="high")
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["deletion"]["status"], record["deletion"]["operation"]), ("pending", "bdop_3"))
+        self.assertEqual(record["state"], "ended")
+        deleting, calls = self.deletions(("completed", "bdop_3"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", "bdop_3")])  # Resumed the same operation, no second deletion.
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_deletion_reports_its_operation_and_resumes_it_without_a_second_request(self):
+        def result(status):
+            data = {"operation": {"id": "bdop_7", "targetId": "bx_run", "kind": "sandbox", "status": status}}
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(data))
+
+        for resume, first in ((None, ["boat", "delete", "--yes", "bx_run", "--json"]),
+                              ("bdop_7", ["boat", "deletion", "status", "bdop_7", "--json"])):
+            with self.subTest(resume=resume), patch.object(worker.time, "sleep"), \
+                    patch.object(worker.subprocess, "run", side_effect=[result("pending"), result("completed")]) as run:
+                seen = []
+                self.assertEqual(worker.delete_check_vm("bx_run", resume, lambda *a: seen.append(a)), "bdop_7")
+                self.assertEqual(run.call_args_list[0].args[0], first)
+                self.assertEqual(seen, [("bdop_7", "pending"), ("bdop_7", "completed")])
+        with self.assertRaisesRegex(RuntimeError, "not a Boat deletion operation"):
+            worker.delete_check_vm("bx_run", "x; rm -rf /")
 
     def test_stop_retires_the_instance_keeps_its_name_and_deletes_the_vm(self):
         self.apply("claudeAgent")
@@ -707,23 +779,72 @@ class StartStopTests(NativeBase):
         self.start("maker")
         record = boat_run.load("bx_run")
         before = self.settings()["providerInstances"]["boat-bx_run"]
-        with patch.object(worker, "delete_check_vm", return_value="bdop_9") as delete, \
-                patch.object(worker.boat_relay, "stop") as stop, patch("builtins.print"):
+        deleting, calls = self.deletions(("completed", "bdop_9"))
+        with deleting, patch.object(worker.boat_relay, "stop") as stop, patch("builtins.print"):
             worker.stop("bx_run")
             worker.stop("bx_run")  # Already released: nothing happens twice.
-        delete.assert_called_once_with("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
         stop.assert_called_once_with("bx_run")
         after = self.settings()["providerInstances"]["boat-bx_run"]
         self.assertFalse(after["enabled"])
         self.assertEqual({k: v for k, v in after.items() if k != "enabled"},
                          {k: v for k, v in before.items() if k != "enabled"})
-        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
-        self.assertEqual(boat_run.load("bx_run")["deletion"], "bdop_9")
+        released = boat_run.load("bx_run")
+        self.assertEqual(released["state"], "deleted")
+        self.assertEqual((released["deletion"]["status"], released["deletion"]["operation"]), ("confirmed", "bdop_9"))
+        self.assertEqual(released["retirement"]["status"], "done")
         self.assertEqual(record["instance"], "boat-bx_run")
         # A container start regenerates the settings and keeps the retired instance.
         with patch("sys.stderr"):
             boat_profile.prepare("codex+claude")
         self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], after)
+
+    def test_stop_deletes_the_vm_when_local_retirement_fails_and_a_retry_finishes_only_what_is_left(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("completed", "bdop_4"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"), patch("sys.stderr"), \
+                patch.object(worker.boat_run, "set_instance", side_effect=boat_run.RunError("settings locked")), \
+                self.assertRaisesRegex(RuntimeError, "boat-worker stop bx_run"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        record = boat_run.load("bx_run")
+        self.assertEqual(record["deletion"]["status"], "confirmed")
+        self.assertEqual(record["retirement"], dict(record["retirement"], status="failed",
+                                                    problems=["settings locked"]))
+        self.assertEqual(record["state"], "ended")
+        self.assertTrue(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        deleting, calls = self.deletions()
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [])  # The VM's deletion is confirmed: it is never requested again.
+        self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_failed_deletion_keeps_the_local_retirement_and_a_retry_deletes_again(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("failed", None))
+        with deleting, patch.object(worker.boat_relay, "stop") as stop, patch("builtins.print"), \
+                patch("sys.stderr"), self.assertRaisesRegex(RuntimeError, "boat-worker stop bx_run"):
+            worker.stop("bx_run")
+        record = boat_run.load("bx_run")
+        self.assertEqual(record["retirement"]["status"], "done")
+        self.assertEqual((record["deletion"]["status"], record["deletion"]["operation"]), ("failed", None))
+        self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        deleting, calls = self.deletions(("completed", "bdop_5"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+        printed = []
+        with patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            worker.list_runs()
+        self.assertEqual(printed[0].split("\t")[:2], ["bx_run", "deleted"])
+        self.assertIn("retired", printed[0].split("\t"))
+        self.assertIn("deleted:bdop_5", printed[0].split("\t"))
 
     def test_ending_a_run_stops_its_provider_processes_before_the_vm_goes(self):
         self.apply("codex")

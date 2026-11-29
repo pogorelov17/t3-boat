@@ -227,10 +227,19 @@ def provision(name, environment):
     return vm
 
 
-def delete_check_vm(vm):
-    operation_id = None
+def delete_check_vm(vm, operation_id=None, progress=None):
+    """Delete `vm` and wait until Boat confirms that exact deletion; returns its operation ID.
+
+    With `operation_id`, resume confirming that deletion instead of requesting another. `progress(operation_id,
+    status)` is called whenever Boat reports the operation, so a caller can record it before the wait ends.
+    """
     deadline = time.monotonic() + 90
-    command = ["boat", "delete", "--yes", vm, "--json"]
+    if operation_id is None:
+        command = ["boat", "delete", "--yes", vm, "--json"]
+    elif re.fullmatch(r"bdop_[a-zA-Z0-9]+", operation_id):
+        command = ["boat", "deletion", "status", operation_id, "--json"]
+    else:
+        raise RuntimeError(f"{operation_id!r} is not a Boat deletion operation")
     while True:
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
@@ -250,6 +259,8 @@ def delete_check_vm(vm):
             status = "unconfirmed"
         else:
             operation_id = identity
+            if progress is not None:
+                progress(operation_id, status)
             if status == "completed":
                 return operation_id
         if status not in ("pending", "processing", "unconfirmed") or time.monotonic() >= deadline:
@@ -499,23 +510,88 @@ def stop_providers(vm):
               "signalled. End that process yourself if it is still a boat-provider of this run.", file=sys.stderr)
 
 
-def end_run(record, remove=False):
-    """Stop everything of a run on this server: it starts nothing more, its instance is retired, its provider
-    processes end and its relay stops."""
-    record["state"] = "ended"
-    record["ended"] = boat_run.now()
-    boat_run.save(record)
-    problems = []
+def save_quietly(record, problems=None):
+    """Persist the run record; a failure is collected (or ignored) so the next cleanup step still runs."""
     try:
-        if remove:
-            boat_run.remove_instance(record)
-        else:
-            boat_run.set_instance(record, False)
-    except (boat_run.RunError, ProfileError) as error:
-        problems.append(str(error))
-    stop_providers(record["vm"])
-    boat_relay.stop(record["vm"])
+        boat_run.save(record)
+    except (OSError, boat_run.RunError, ProfileError) as error:
+        if problems is not None:
+            problems.append(f"cannot save the run record: {error}")
+
+
+def end_run(record, remove=False):
+    """Local retirement of a run on this server: it starts nothing more, its instance is retired (or removed, for
+    a run that never ran a thread), its provider processes end and its relay stops. Every step is attempted even
+    when an earlier one fails; the outcome is recorded as `retirement` ("done" or "failed" with its problems), so
+    a later `boat-worker stop` can finish it. Deleting the VM is a separate step (confirm_deletion)."""
+    problems = []
+    record["state"] = "ended"
+    record.setdefault("ended", boat_run.now())
+    save_quietly(record, problems)
+    steps = [lambda: boat_run.remove_instance(record) if remove else boat_run.set_instance(record, False),
+             lambda: stop_providers(record["vm"]), lambda: boat_relay.stop(record["vm"])]
+    for step in steps:
+        try:
+            step()
+        except Exception as error:  # Collected and reported; the remaining steps and the VM deletion still run.
+            problems.append(str(error) or type(error).__name__)
+    record["retirement"] = {"status": "failed" if problems else "done", "at": boat_run.now(), "problems": problems}
+    save_quietly(record, problems)
     return problems
+
+
+def confirm_deletion(record):
+    """Delete the run's VM and wait for Boat to confirm it; returns the deletion operation ID.
+
+    Each status Boat reports is recorded as `deletion` before the wait ends, so an interrupted or unconfirmed
+    deletion is resumed by the next `boat-worker stop` (it checks the same operation instead of starting another),
+    and a confirmed one is never requested again. A failed deletion is requested anew."""
+    deletion = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
+    if deletion.get("status") == "confirmed":
+        return deletion["operation"]
+    resume = deletion.get("operation") if deletion.get("status") in ("pending", "processing", "unconfirmed") else None
+
+    def progress(operation, status):
+        record["deletion"] = {"status": status, "operation": operation, "at": boat_run.now()}
+        save_quietly(record)
+
+    try:
+        operation = delete_check_vm(record["vm"], resume, progress)
+    except BaseException as error:
+        last = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
+        known = last.get("operation") if last.get("status") in ("pending", "processing", "unconfirmed") else None
+        record["deletion"] = {"status": last.get("status") if known else "failed", "operation": known or None,
+                              "at": boat_run.now(), "error": str(error) or type(error).__name__}
+        save_quietly(record)
+        raise
+    record["deletion"] = {"status": "confirmed", "operation": operation, "at": boat_run.now()}
+    save_quietly(record)
+    return operation
+
+
+def released(record):
+    """Mark a run released once both its local retirement and its VM deletion are done."""
+    if (record.get("retirement") or {}).get("status") == "done" and \
+            (record.get("deletion") or {}).get("status") == "confirmed":
+        record["state"] = "deleted"
+        save_quietly(record)
+        return True
+    return False
+
+
+def roll_back(record):
+    """Undo a start that failed after its VM was created. The VM is deleted, and the deletion confirmed, even when
+    the local cleanup fails; whatever is left is recorded for `boat-worker stop VM`. Never raises."""
+    vm = record["vm"]
+    problems = end_run(record, remove=True)
+    try:
+        confirm_deletion(record)
+    except BaseException as error:
+        print(f"Warning: the deletion of {vm} is not confirmed ({error}). Run: boat-worker stop {vm}",
+              file=sys.stderr)
+    for problem in problems:
+        print(f"Warning: cleanup of {vm} on this server: {problem}. Run: boat-worker stop {vm}", file=sys.stderr)
+    released(record)
 
 
 def start_native(role=None, instance=None, provider=None, model=None, effort=None):
@@ -528,16 +604,16 @@ def start_native(role=None, instance=None, provider=None, model=None, effort=Non
     print(f"Creating Boat worker {name} for {label}", flush=True)
     vm = provision(name, environment)
     print(f"Boat ID: {vm}", flush=True)
-    record = None
+    record = {"vm": vm, "instance": boat_run.instance_id(vm), "provider": selector["provider"], "state": "starting"}
     try:
+        record = boat_run.new_record(vm, selector["provider"], selector.get("model"), selector["effort"], label,
+                                     workspace, role)
+        boat_run.save(record)  # Recorded before anything runs on the VM, so a failed start can always be undone.
         try:
             output("boat", "ssh", vm, RUN_STDIN, stdin=script)
         except subprocess.CalledProcessError as error:
             raise RuntimeError(f"Worker setup on {vm} failed with exit status {error.returncode}; "
                                "see the message above") from None
-        record = boat_run.new_record(vm, selector["provider"], selector.get("model"), selector["effort"], label,
-                                     workspace, role)
-        boat_run.save(record)
         boat_relay.ensure(vm)
         wait_for_tunnel(record)
         record["state"] = "active"
@@ -546,9 +622,7 @@ def start_native(role=None, instance=None, provider=None, model=None, effort=Non
         record["model"] = exact_model(selector, discover(record))
         boat_run.save(record)
     except BaseException:
-        if record is not None:
-            end_run(record, remove=True)
-        subprocess.run(["boat", "delete", "--yes", vm], check=True)
+        roll_back(record)
         raise
     if role:
         print(f"Installed the {label} guide on {vm}", flush=True)
@@ -595,22 +669,35 @@ def start(role=None):
 
 
 def stop(vm):
-    """Release a native run: retire its provider instance, stop its relay, delete its VM and confirm deletion.
+    """Release a native run: retire it on this server, delete its VM and confirm the deletion with Boat.
 
-    The child threads it ran stay in T3 with their rows and transcripts; nothing new can start for the run.
+    The two parts are recorded separately and each is attempted even when the other fails: the VM is deleted even
+    if the local retirement has a problem, and the local retirement finishes even if Boat cannot confirm the
+    deletion. Running stop again finishes only what is left. The child threads the run ran stay in T3 with their
+    rows and transcripts; nothing new can start for the run.
     """
     record = boat_run.load(vm)
     if record.get("state") == "deleted":
-        print(f"{vm} was already released (deletion {record.get('deletion')})")
+        print(f"{vm} was already released (deletion {(record.get('deletion') or {}).get('operation')})")
         return
-    for problem in end_run(record):
+    problems = []
+    if (record.get("retirement") or {}).get("status") != "done" or record.get("state") != "ended":
+        problems = end_run(record)
+    if not problems:
+        print(f"Retired T3 provider instance {record['instance']}; its threads keep their history", flush=True)
+    deletion_error = None
+    try:
+        operation = confirm_deletion(record)
+        print(f"Deleted {vm} (deletion {operation} completed)", flush=True)
+    except BaseException as error:
+        deletion_error = error
+    for problem in problems:
         print(f"Warning: {problem}", file=sys.stderr)
-    print(f"Retired T3 provider instance {record['instance']}; its threads keep their history", flush=True)
-    operation = delete_check_vm(vm)
-    record["state"] = "deleted"
-    record["deletion"] = operation
-    boat_run.save(record)
-    print(f"Deleted {vm} (deletion {operation} completed)", flush=True)
+    if released(record):
+        return
+    left = (["the deletion of the VM is not confirmed: " + str(deletion_error)] if deletion_error else []) + \
+           (["its retirement on this server is incomplete"] if problems else [])
+    raise RuntimeError(f"{vm} is not fully released; {'; '.join(left)}. Run again: boat-worker stop {vm}")
 
 
 def list_runs():
@@ -618,8 +705,14 @@ def list_runs():
     if not rows:
         print("No native Boat worker runs on this server.")
     for record in rows:
-        print("\t".join(str(record.get(key) or "-") for key in
-                        ("vm", "state", "instance", "provider", "model", "effort", "role")))
+        retirement = (record.get("retirement") or {}).get("status")
+        deletion = record.get("deletion") or {}
+        columns = [str(record.get(key) or "-") for key in
+                   ("vm", "state", "instance", "provider", "model", "effort", "role")]
+        columns.append({"done": "retired", "failed": "retirement-failed"}.get(retirement, "-"))
+        columns.append("deleted:" + deletion["operation"] if deletion.get("status") == "confirmed"
+                       else f"deletion-{deletion['status']}" if deletion.get("status") else "-")
+        print("\t".join(columns))
 
 
 def parse(argv):
