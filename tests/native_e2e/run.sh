@@ -116,13 +116,15 @@ Automated T3 Boat end-to-end test with a FAKE dummy value only. Do exactly the s
 2. If the result gives a file path, run exactly one shell command that never prints the value, with PATH replaced by that path: f='PATH'; printf 'vm=%s pwd=%s bytes=%s sha256_16=%s\n' "$BOAT_SIM_VM" "$PWD" "$(wc -c < "$f")" "$(sha256sum < "$f" | cut -c1-16)"
 3. Reply with exactly one line: E2E_DONE status=<returned status> <the printed vm=... line, or the shell error>. Never print the secret value.
 TASK
-python3 - "$E" "$CODEX_MODEL" "$CLAUDE_MODEL" "${NWT_FORCE_DELEGATION_FAILURE:-}" <<'PY'
+python3 - "$E" "$CODEX_MODEL" "$CLAUDE_MODEL" "${NWT_FORCE_DELEGATION_FAILURE:-}" "$STUB" <<'PY'
 import json, sys
-e, codex, claude, force = sys.argv[1:]
+e, codex, claude, force, stub = sys.argv[1:]
 task = open(e + "/task.txt").read()
 worker_script = {"workers": [
-    {"title": "e2e-codex-worker", "start": ["--provider", "codex", "--model", codex, "--effort", "low"], "task": task},
-    {"title": "e2e-claude-worker", "start": ["--provider", "claude", "--model", claude, "--effort", "low"], "task": task}]}
+    {"title": "e2e-codex-worker", "cwd": stub,
+     "start": ["--provider", "codex", "--model", codex, "--effort", "low"], "task": task},
+    {"title": "e2e-claude-worker", "cwd": stub,
+     "start": ["--provider", "claude", "--model", claude, "--effort", "low"], "task": task}]}
 if force:  # Forced failure: the Codex worker is delegated to a provider instance T3 does not have.
     worker_script["workers"][0]["unknown_instance"] = True
 scratch_message = "Stub lead: start two native workers in parallel and delegate.\nSCRIPT:\n" + json.dumps(worker_script)

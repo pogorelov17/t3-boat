@@ -4,7 +4,8 @@
 It is the coordinator's `claudeAgent` binary and speaks just enough Claude Code stream-json for T3. A user turn
 holding `SCRIPT:` followed by JSON drives it. `{"launch_scratch": {title, message}}` calls T3's native
 `t3_thread_launch` once, so the main E2E scenario can run from a real generated scratch parent. For each worker it
-runs `boat-worker start ARGS` from that thread's folder, exactly as a lead runs it with its shell tool, reads the
+runs `boat-worker start ARGS` from the bound project stub the script names, exactly as a lead does when its own
+thread is in a no-project scratch folder, reads the
 printed `Delegation target:`, and calls T3's native `delegate_task` with that target over the t3-code MCP endpoint
 T3 gave it. `{"delegate": [{title,
 target, task}, ...]}` delegates once more to a target a worker printed earlier (a second child of the same
@@ -85,7 +86,7 @@ class Mcp:
 
 def start_worker(spec):
     result = subprocess.run(["boat-worker", "start", *spec.get("start", [])], capture_output=True, text=True,
-                            timeout=900)
+                            timeout=900, cwd=spec.get("cwd"))
     lines = result.stdout.splitlines()
     target = next((json.loads(line[19:]) for line in lines if line.startswith("Delegation target: ")), None)
     vm = next((line.split(": ", 1)[1] for line in lines if line.startswith("Boat ID: ")), None)
