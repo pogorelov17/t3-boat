@@ -482,19 +482,21 @@ def stop_providers(vm):
 
     T3 keeps a Codex app server open after its turns; deleting the VM under it reads as a crash. Each process that
     is still running after the grace period gets SIGTERM, which boat-provider turns into end of input on the VM.
+    Only recorded process incarnations are signalled, each through a pidfd (boat_run.signal_process); a bare PID
+    left by an older version is reported and never signalled, since its PID may belong to another process by now.
     """
     for signum, grace in ((None, PROVIDER_GRACE), (signal.SIGTERM, PROVIDER_GRACE), (signal.SIGKILL, 0)):
         if signum is not None:
-            for pid in boat_run.providers(vm):
-                try:
-                    os.kill(pid, signum)
-                except ProcessLookupError:
-                    pass
+            for process in boat_run.providers(vm):
+                boat_run.signal_process(process, signum)
         deadline = time.monotonic() + grace
         while boat_run.providers(vm) and time.monotonic() < deadline:
             time.sleep(0.5)
         if not boat_run.providers(vm):
-            return
+            break
+    for pid in boat_run.legacy_providers(vm):
+        print(f"Warning: {vm} has an old provider record for PID {pid} without its process identity; it was not "
+              "signalled. End that process yourself if it is still a boat-provider of this run.", file=sys.stderr)
 
 
 def end_run(record, remove=False):

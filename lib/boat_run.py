@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,30 +108,77 @@ def runs(base=None):
 
 
 def track(vm, pid, live=True, base=None):
-    """Record (or forget) one provider process of the run, so ending the run can wait for it."""
+    """Record (or forget) one provider process of the run, by its incarnation, so ending the run can end it."""
     path = run_dir(vm, base) / "procs" / str(pid)
     if live:
+        process = identity(pid)
+        if process is None:
+            raise RunError(f"process {pid} is not running")
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        path.touch()
+        boat_profile.write(path, json.dumps(process) + "\n")
     else:
         path.unlink(missing_ok=True)
 
 
-def providers(vm, base=None):
-    """The run's provider processes still running here; records of exited ones are removed."""
-    alive = []
+def _provider_records(vm, base):
     folder = run_dir(vm, base) / "procs"
     for path in sorted(folder.iterdir()) if folder.is_dir() else []:
-        try:
-            os.kill(int(path.name), 0)
-            alive.append(int(path.name))
-        except ValueError:
+        if not path.name.isdigit():
             continue
-        except ProcessLookupError:
+        try:
+            record = json.loads(path.read_text() or "null")
+        except (OSError, ValueError):
+            record = None
+        yield path, record if isinstance(record, dict) and record.get("pid") == int(path.name) else None
+
+
+def providers(vm, base=None):
+    """The run's provider processes still running here, as identities. A record whose process has exited, or whose
+    PID another process now holds, is removed. A bare PID (an older record) is never trusted: see legacy_providers."""
+    alive = []
+    for path, record in _provider_records(vm, base):
+        if record is None:
+            continue
+        if same_process(record):
+            alive.append(record)
+        else:
             path.unlink(missing_ok=True)
-        except PermissionError:
-            alive.append(int(path.name))
     return alive
+
+
+def legacy_providers(vm, base=None):
+    """PIDs of bare process records an older version wrote, whose PID is in use. Nothing can tell whether that is
+    still the provider, so they are reported and never signalled; records of unused PIDs are removed."""
+    found = []
+    for path, record in _provider_records(vm, base):
+        if record is None:
+            if identity(int(path.name)) is None:
+                path.unlink(missing_ok=True)
+            else:
+                found.append(int(path.name))
+    return found
+
+
+def signal_process(record, signum):
+    """Send `signum` to exactly the incarnation `record` names, through a pidfd: the process is pinned first, then
+    checked, so a PID that was reused in between is never signalled. False when that process no longer runs, the
+    record is not an identity (a bare PID), or this system has no pidfds."""
+    if not isinstance(record, dict) or not isinstance(record.get("pid"), int) or isinstance(record["pid"], bool) \
+            or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return False
+    try:
+        pidfd = os.pidfd_open(record["pid"])
+    except OSError:
+        return False
+    try:
+        if not same_process(record):
+            return False
+        signal.pidfd_send_signal(pidfd, signum)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        os.close(pidfd)
 
 
 def boot_id():
@@ -146,10 +194,13 @@ def identity(pid):
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        start = int(stat[stat.rindex(")") + 2:].split()[19])
+        fields = Path(f"/proc/{pid}/stat").read_text()
+        fields = fields[fields.rindex(")") + 2:].split()
+        start = int(fields[19])
     except (OSError, ValueError, IndexError):
         return None
+    if fields[0] in ("Z", "X"):
+        return None  # Exited; only its parent has not collected it yet.
     boot = boot_id()
     return {"pid": pid, "start": start, "boot": boot} if boot else None
 

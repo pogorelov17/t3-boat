@@ -600,7 +600,7 @@ def ensure(vm, base=None, wait=30):
         process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), vm],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True, cwd="/")
-        (folder / "relay.pid").write_text(f"{process.pid}\n")
+        record_relay(folder, process.pid)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             reply = call(vm, {"op": "ping"}, base)
@@ -612,27 +612,40 @@ def ensure(vm, base=None, wait=30):
     raise boat_run.RunError(f"The relay of Boat worker run {vm} did not start; see {folder / 'relay.log'}")
 
 
-def stop(vm, base=None):
-    """Stop the run's relay, if one runs; it also stops on its own once the run has ended."""
+def record_relay(folder, pid):
+    """Record the relay's process incarnation (boat_run.identity), the only form stop() ever signals."""
+    process = boat_run.identity(pid)
+    if process is not None:
+        boat_run.boat_profile.write(Path(folder) / "relay.pid", json.dumps(process) + "\n")
+
+
+def stop(vm, base=None, wait=10):
+    """Stop the run's relay, if one runs; it also stops on its own once the run has ended.
+
+    Only the recorded relay incarnation is signalled, through a pidfd. A bare PID from an older version is never
+    signalled: that relay still stops by itself within seconds once its run is no longer active.
+    """
     folder = boat_run.run_dir(vm, base)
+    path = folder / "relay.pid"
     try:
-        pid = int((folder / "relay.pid").read_text())
+        process = json.loads(path.read_text())
     except (OSError, ValueError):
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    for _ in range(50):
-        if call(vm, {"op": "ping"}, base, timeout=1) is None:
+        process = None
+    if isinstance(process, dict):
+        boat_run.signal_process(process, signal.SIGTERM)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if call(vm, {"op": "ping"}, base, timeout=1) is None and not boat_run.same_process(process):
             break
         time.sleep(0.2)
-    (folder / "relay.pid").unlink(missing_ok=True)
+    if not boat_run.same_process(process):
+        path.unlink(missing_ok=True)
 
 
 def main(vm):
     os.umask(0o077)
     relay = Relay(vm)
+    record_relay(relay.folder, os.getpid())
     signal.signal(signal.SIGTERM, lambda *_: relay.stopping.set())
     signal.signal(signal.SIGINT, lambda *_: relay.stopping.set())
     signal.signal(signal.SIGHUP, signal.SIG_IGN)

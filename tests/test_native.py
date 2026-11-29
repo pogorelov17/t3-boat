@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -521,7 +522,7 @@ class WrapperTests(NativeBase):
         process = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, env=dict(os.environ, **{boat_run.RUN_ENV: "bx_term"}))
         self.assertEqual(process.stdout.readline(), b"ready\n")
-        self.assertEqual(boat_run.providers("bx_term"), [process.pid])
+        self.assertEqual([p["pid"] for p in boat_run.providers("bx_term")], [process.pid])
         process.terminate()
         self.assertEqual(process.stdout.read(), b"clean-exit\n")
         self.assertEqual(process.wait(timeout=30), 0)
@@ -731,18 +732,69 @@ class StartStopTests(NativeBase):
         boat_run.save(record)
         stubborn = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 60"])
         polite = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(stubborn.kill)
-        procs = boat_run.run_dir("bx_run") / "procs"
-        procs.mkdir()
+        bystanders = [subprocess.Popen(["sleep", "60"]) for _ in range(2)]
+        for process in (stubborn, *bystanders):
+            self.addCleanup(process.kill)
         for process in (stubborn, polite):
-            (procs / str(process.pid)).touch()
-        (procs / "999999999").touch()  # A provider that already exited without removing its record.
-        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "PROVIDER_GRACE", 1):
+            boat_run.track("bx_run", process.pid)
+        procs = boat_run.run_dir("bx_run") / "procs"
+        # Records that must never lead to a signal: a bare PID from an older version, and a PID that another
+        # process now holds (same PID, another start time). Both name a live bystander.
+        (procs / str(bystanders[0].pid)).touch()
+        reused = boat_run.identity(bystanders[1].pid)
+        (procs / str(bystanders[1].pid)).write_text(json.dumps(dict(reused, start=reused["start"] - 1)))
+        (procs / "999999999").write_text(json.dumps({"pid": 999999999, "start": 1, "boot": boat_run.boot_id()}))
+        self.assertEqual(sorted(p["pid"] for p in boat_run.providers("bx_run")), sorted([stubborn.pid, polite.pid]))
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "PROVIDER_GRACE", 1), \
+                patch("sys.stderr"):
             worker.end_run(record)
         self.assertEqual(polite.wait(timeout=5), -15)
         self.assertEqual(stubborn.wait(timeout=5), -9)
+        for bystander in bystanders:
+            self.assertIsNone(bystander.poll())
         self.assertEqual(boat_run.providers("bx_run"), [])
+        self.assertFalse((procs / str(bystanders[1].pid)).exists())  # A reused PID's record is dropped.
+        self.assertFalse((procs / "999999999").exists())
+        self.assertEqual(boat_run.legacy_providers("bx_run"), [bystanders[0].pid])
         self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+
+    def test_signals_go_only_to_the_recorded_incarnation_through_a_pidfd(self):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.kill)
+        me = boat_run.identity(process.pid)
+        for record in (process.pid, {"pid": process.pid}, dict(me, start=me["start"] + 1),
+                       dict(me, boot="another-boot"), {"pid": True, "start": 0, "boot": me["boot"]}):
+            with self.subTest(record=record):
+                self.assertFalse(boat_run.signal_process(record, signal.SIGTERM))
+        self.assertIsNone(process.poll())
+        with patch.object(boat_run.os, "kill", side_effect=AssertionError("os.kill must not be used")):
+            self.assertTrue(boat_run.signal_process(me, signal.SIGTERM))
+        self.assertEqual(process.wait(timeout=5), -15)
+        self.assertFalse(boat_run.signal_process(me, signal.SIGTERM))  # It has exited.
+
+    def test_stopping_a_relay_signals_only_its_recorded_incarnation(self):
+        self.apply("codex")
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)
+        boat_run.save(record)
+        folder = boat_run.run_dir("bx_run")
+        bystander = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(bystander.kill)
+        for content in (f"{bystander.pid}\n", json.dumps(dict(boat_run.identity(bystander.pid), start=1))):
+            with self.subTest(content=content):
+                (folder / "relay.pid").write_text(content)
+                boat_relay.stop("bx_run")
+                self.assertIsNone(bystander.poll())
+        # A real relay records its own incarnation, and stop ends exactly that process.
+        record["state"] = "active"
+        boat_run.save(record)
+        boat_relay.ensure("bx_run")
+        identity = json.loads((folder / "relay.pid").read_text())
+        self.assertTrue(boat_run.same_process(identity))
+        boat_relay.stop("bx_run")
+        self.assertFalse(boat_run.same_process(identity))
+        self.assertIsNone(boat_relay.call("bx_run", {"op": "ping"}, timeout=1))
+        self.assertFalse((folder / "relay.pid").exists())
+        self.assertIsNone(bystander.poll())
 
     def test_an_instance_boat_worker_did_not_create_is_never_replaced(self):
         self.apply("codex")
