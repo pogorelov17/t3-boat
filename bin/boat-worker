@@ -649,17 +649,23 @@ def detach_sessions(record):
     processes end (t3_sessions), so a normal stop records no provider error on a thread whose turn completed. Only
     the run's own instance is touched, and only once its T3 settings show that boat-worker created it for this run.
     Returns warnings: a problem here never holds up or fails the release, whose steps follow either way; T3 may then
-    show a provider error on the thread, as it did before."""
+    show a provider error on the thread, as it did before. When ownership cannot be verified (the state lock or the
+    settings cannot be read), nothing is detached; the release's own steps then meet the same problem and report it."""
     instance = record["instance"]
     try:
         if not boat_run.instance_owned(record):
             return []
     except boat_run.RunError as error:
         return [f"no T3 session was detached for {instance}: {error}"]
+    except Exception as error:  # Ownership is unknown, so nothing of the instance is touched.
+        return [f"no T3 session was detached for {instance}: whether boat-worker created it for this run could not "
+                f"be verified ({type(error).__name__}: {error}); T3 may show a provider error on its threads"]
     try:
         problems = t3_sessions.detach_run_sessions(instance)
     except (t3_sessions.DetachError, sqlite3.Error, OSError) as error:
         problems = [str(error) or type(error).__name__]
+    except Exception as error:  # Never ends the release, whose steps follow; named so it can be found.
+        problems = [f"{type(error).__name__}: {error}"]
     return [f"T3 sessions of {instance} were not all detached before its provider processes end ({problem}); T3 "
             "may show a provider error on that thread; its transcript is unaffected" for problem in problems]
 

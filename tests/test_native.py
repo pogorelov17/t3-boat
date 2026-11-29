@@ -1503,6 +1503,63 @@ class StartStopTests(NativeBase):
             worker.end_run(record)
         detached.assert_not_called()
 
+    def test_a_state_lock_that_cannot_be_taken_detaches_nothing_and_the_rest_of_the_release_goes_on_as_before(self):
+        # Ownership of the instance cannot be verified (its settings are read under the state lock): no session is
+        # detached and the settings are not changed, while the run-scoped steps go on as on the base, the problem is
+        # reported and a later stop finishes the retirement.
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        lock = self.home / ".t3-boat-state.lock"
+        lock.chmod(0o400)
+        self.addCleanup(lock.chmod, 0o600)
+        settings = boat_profile.settings_path(self.home).read_bytes()
+        deleting, calls = self.deletions(("completed", "bdop_9"))
+        with deleting, patch.object(worker.boat_relay, "stop") as relay, \
+                patch.object(worker, "stop_providers") as providers, \
+                patch.object(worker.t3_sessions, "detach_run_sessions", return_value=[]) as detached, \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(RuntimeError):
+            worker.stop("bx_run")
+        detached.assert_not_called()
+        providers.assert_called_once_with("bx_run")
+        relay.assert_called_once_with("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        self.assertEqual(boat_profile.settings_path(self.home).read_bytes(), settings)
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["retirement"]["status"], record["deletion"]["status"]),
+                         ("ended", "failed", "confirmed"))  # As on the base: the retirement is left to a retry.
+        self.assertTrue(any("Permission denied" in p for p in record["retirement"]["problems"]), record)
+        self.assertIn("no T3 session was detached for boat-bx_run", stderr.getvalue())
+        self.assertIn("could not be verified", stderr.getvalue())
+        self.assertIn("Permission denied", stderr.getvalue())
+
+        lock.chmod(0o600)
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions", return_value=[]) as detached, \
+                patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            worker.stop("bx_run")
+        detached.assert_called_once_with("boat-bx_run")
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["retirement"]["status"]), ("deleted", "done"))
+        self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        self.assertEqual(calls, [("bx_run", None)])  # The confirmed deletion is not requested again.
+
+    def test_any_failure_to_verify_ownership_or_to_detach_is_a_warning_and_never_ends_the_release(self):
+        for target, error in (("boat_run.instance_owned", OSError(5, "Input/output error")),
+                              ("boat_run.instance_owned", ValueError("bad settings")),
+                              ("t3_sessions.detach_run_sessions", TypeError("unexpected row"))):
+            with self.subTest(target=target, error=error):
+                record = {"instance": "boat-bx_run", "vm": "bx_run"}
+                module, name = target.split(".")
+                with patch.object(getattr(worker, module), name, side_effect=error), \
+                        patch.object(worker.boat_run, "instance_owned", return_value=True) \
+                        if module == "t3_sessions" else contextlib.nullcontext():
+                    warnings = worker.detach_sessions(record)
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn("boat-bx_run", warnings[0])
+                self.assertIn(str(error.args[-1]), warnings[0])
+
     def test_a_failed_starts_rollback_detaches_nothing(self):
         self.apply("codex")
         self.driver = "codex"
