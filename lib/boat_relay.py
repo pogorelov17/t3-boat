@@ -621,31 +621,56 @@ def call(vm, request, base=None, timeout=10):
         return None
 
 
-def ensure(vm, base=None, wait=30):
-    """Make sure the run's relay is running; start it detached when none answers. Returns its ping reply."""
-    reply = call(vm, {"op": "ping"}, base)
+def ensure(vm, base=None, wait=30, cancelled=None):
+    """Make sure the run's relay is running; start it detached when none answers. Returns its ping reply.
+
+    The relay is started under the run lock, and only while the run is starting or active, so a retirement (which
+    ends the run under the same lock) never misses a relay started before it, and no relay starts after it. Its
+    process is recorded before the lock is released. The wait for its answer happens outside the lock, bounded by
+    `wait` seconds, and ends early once `cancelled` (a threading.Event) is set. Raises RunError naming what is
+    unfinished: the run has ended, the relay exited before it answered, or it did not answer in time.
+    """
+    reply = call(vm, {"op": "ping"}, base, timeout=2)
     if reply and reply.get("ok"):
         return reply
     folder = boat_run.run_dir(vm, base)
-    import fcntl
-    with open(folder / "relay.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        reply = call(vm, {"op": "ping"}, base)
+    with boat_run.run_lock(vm, f"relay start of run {vm}", base):
+        reply = call(vm, {"op": "ping"}, base, timeout=1)
         if reply and reply.get("ok"):
             return reply
-        process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), vm],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, cwd="/")
-        record_relay(folder, process.pid)
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            reply = call(vm, {"op": "ping"}, base)
-            if reply and reply.get("ok"):
-                return reply
-            if process.poll() is not None:
-                break
-            time.sleep(0.2)
-    raise boat_run.RunError(f"The relay of Boat worker run {vm} did not start; see {folder / 'relay.log'}")
+        if boat_run.load(vm, base).get("state") not in ("starting", "active"):
+            raise boat_run.RunError(f"the Boat worker run {vm} has ended; its relay is not started")
+        recorded = recorded_relay(folder)
+        if boat_run.same_process(recorded):
+            process = None  # Another provider of the run has just started it; wait for it to answer.
+        else:
+            process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), vm],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, cwd="/")
+            record_relay(folder, process.pid)
+            recorded = boat_run.identity(process.pid)
+    pid = process.pid if process is not None else recorded["pid"]
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if cancelled is not None and cancelled.is_set():
+            raise boat_run.RunError(f"the provider was stopped while the relay of run {vm} was starting")
+        reply = call(vm, {"op": "ping"}, base, timeout=1)
+        if reply and reply.get("ok"):
+            return reply
+        if (process.poll() is not None) if process is not None else not boat_run.same_process(recorded):
+            raise boat_run.RunError(f"The relay of Boat worker run {vm} (PID {pid}) exited before it answered; "
+                                    f"see {folder / 'relay.log'}")
+        time.sleep(0.2)
+    raise boat_run.RunError(f"The relay of Boat worker run {vm} (PID {pid}) did not answer within {wait:g} s; see "
+                            f"{folder / 'relay.log'}")
+
+
+def recorded_relay(folder):
+    try:
+        process = json.loads((Path(folder) / "relay.pid").read_text())
+    except (OSError, ValueError):
+        return None
+    return process if isinstance(process, dict) else None
 
 
 def record_relay(folder, pid):
@@ -664,11 +689,8 @@ def stop(vm, base=None, wait=10):
     """
     folder = boat_run.run_dir(vm, base)
     path = folder / "relay.pid"
-    try:
-        process = json.loads(path.read_text())
-    except (OSError, ValueError):
-        process = None
-    if isinstance(process, dict):
+    process = recorded_relay(folder)
+    if process is not None:
         boat_run.signal_process(process, signal.SIGTERM)
     deadline = time.monotonic() + wait
     while True:

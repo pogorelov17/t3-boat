@@ -646,6 +646,184 @@ class WrapperTests(NativeBase):
         self.assertFalse((self.boat / "calls").exists())
 
 
+    # Admission and retirement: one per-run lock orders them. -----------------------------------------------------
+    def stalled_relay(self, vm):
+        """A recorded relay that runs but never answers, so a provider waits in its startup (a stalled startup)."""
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.kill)
+        time.sleep(0.1)
+        (boat_run.run_dir(vm) / "relay.pid").write_text(json.dumps(boat_run.identity(process.pid)))
+        return process
+
+    def ssh_calls(self):
+        path = self.boat / "calls"
+        return [c for c in map(json.loads, path.read_text().splitlines()) if c[0] == "ssh"] if path.exists() else []
+
+    def test_a_retirement_that_holds_the_run_first_refuses_a_provider_that_arrives_meanwhile(self):
+        record = self.run_record("bx_order1")
+        self.fake_cli("codex")
+        entered, release, real = threading.Event(), threading.Event(), boat_run.save
+        problems = []
+
+        def save(rec, base=None):
+            if rec.get("state") == "ended" and not entered.is_set():
+                entered.set()  # Retirement is inside its critical section; hold it there.
+                release.wait(30)
+            return real(rec, base)
+
+        def retire():
+            with patch.object(worker.boat_run, "save", side_effect=save), patch("sys.stderr"):
+                problems.extend(worker.end_run(dict(record)))
+
+        retirement = threading.Thread(target=retire)
+        retirement.start()
+        self.assertTrue(entered.wait(30))
+        provider = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.home,
+                                    env=dict(os.environ, **{boat_run.RUN_ENV: "bx_order1"}))
+        time.sleep(1.5)
+        self.assertIsNone(provider.poll())  # It waits for the run lock instead of reading a stale state.
+        release.set()
+        out, err = provider.communicate(b"", timeout=60)
+        retirement.join(60)
+        self.assertEqual(provider.returncode, 127, err)
+        self.assertIn(b"has ended", err)
+        self.assertEqual(problems, [])
+        self.assertEqual(self.ssh_calls(), [])  # Nothing ran on the VM,
+        self.assertFalse((self.boat / "forwards").exists())  # no forward was opened,
+        self.assertFalse((boat_run.run_dir("bx_order1") / "relay.pid").exists())  # and no relay was started.
+        self.assertEqual(boat_run.providers("bx_order1"), [])
+
+    def test_a_provider_admitted_before_retirement_is_seen_and_ended_by_it_before_anything_launches(self):
+        record = self.run_record("bx_order2")
+        self.fake_cli("codex")
+        self.stalled_relay("bx_order2")
+        provider = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.home,
+                                    env=dict(os.environ, **{boat_run.RUN_ENV: "bx_order2"}))
+        self.addCleanup(provider.kill)
+        deadline = time.monotonic() + 30
+        while not boat_run.providers("bx_order2"):  # Admitted: its identity is recorded before it launches.
+            self.assertLess(time.monotonic(), deadline, "the provider was not admitted")
+            time.sleep(0.05)
+        with patch.object(worker, "PROVIDER_GRACE", 0.5), patch("sys.stderr"):
+            problems = worker.end_run(dict(record))
+        self.assertEqual(problems, [])
+        # Retirement reports done only once the admitted provider has ended, and it never reached the VM.
+        self.assertIsNotNone(provider.poll())
+        err = provider.stderr.read()
+        self.assertNotEqual(provider.returncode, 0, err)
+        self.assertEqual(self.ssh_calls(), [])
+        self.assertEqual(boat_run.providers("bx_order2"), [])
+        self.assertEqual(boat_run.load("bx_order2")["retirement"]["status"], "done")
+
+    def test_a_running_provider_is_ended_by_retirement_and_leaves_no_vm_process(self):
+        record = self.run_record("bx_order3")
+        path = self.boat / "vmtools" / "codex"
+        path.write_text("#!/bin/sh\necho ready\necho $$ > \"$HOME/pid\"\ncat >/dev/null\n")
+        path.chmod(0o755)
+        provider = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.home,
+                                    env=dict(os.environ, **{boat_run.RUN_ENV: "bx_order3"}))
+        self.addCleanup(provider.kill)
+        self.assertEqual(provider.stdout.readline(), b"ready\n")
+        vm_pid = int((self.boat / "bx_order3" / "home" / "pid").read_text())
+        with patch.object(worker, "PROVIDER_GRACE", 0.5), patch("sys.stderr"):
+            self.assertEqual(worker.end_run(dict(record)), [])
+        self.assertIsNotNone(provider.poll())
+        self.assertIsNone(boat_run.identity(vm_pid))  # The VM process ended with it.
+
+    def test_a_killed_provider_leaves_no_vm_session_behind(self):
+        self.run_record("bx_killed")
+        self.addCleanup(boat_relay.stop, "bx_killed")
+        path = self.boat / "vmtools" / "codex"
+        path.write_text("#!/bin/sh\necho $$ > \"$HOME/pid\"\necho ready\nexec sleep 60\n")  # Ignores its input.
+        path.chmod(0o755)
+        provider = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, env=dict(os.environ, **{boat_run.RUN_ENV: "bx_killed"}))
+        self.assertEqual(provider.stdout.readline(), b"ready\n")
+        session = int((self.boat / "bx_killed" / "home" / "pid").read_text())  # The `boat ssh` process itself.
+        self.addCleanup(lambda: boat_run.signal_process(boat_run.identity(session), signal.SIGKILL))
+        provider.kill()
+        provider.wait(10)
+        deadline = time.monotonic() + 10
+        while boat_run.identity(session) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIsNone(boat_run.identity(session))
+
+    def test_a_provider_whose_admission_cannot_be_recorded_launches_nothing(self):
+        self.run_record("bx_norecord")
+        self.fake_cli("codex")
+        (boat_run.run_dir("bx_norecord") / "procs").write_text("not a folder")  # Recording the process fails.
+        result = self.wrapper("bx_norecord", ["app-server"])
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertEqual(self.ssh_calls(), [])
+        self.assertEqual(list((self.boat / "bx_norecord" / "home").glob("args-*")) if
+                         (self.boat / "bx_norecord" / "home").exists() else [], [])
+
+    def test_a_stalled_cleanup_never_blocks_a_new_provider_which_is_refused_at_once(self):
+        record = self.run_record("bx_slow")
+        self.fake_cli("codex")
+        stubborn = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 60"])
+        self.addCleanup(stubborn.kill)
+        time.sleep(0.1)
+        boat_run.track("bx_slow", stubborn.pid)
+        retirement = threading.Thread(target=lambda: (patch("sys.stderr").start(), worker.end_run(dict(record))))
+        with patch.object(worker, "PROVIDER_GRACE", 3):
+            retirement.start()
+            deadline = time.monotonic() + 10
+            while boat_run.load("bx_slow").get("state") != "ended":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            began = time.monotonic()
+            result = self.wrapper("bx_slow", ["app-server"])
+            took = time.monotonic() - began
+            retirement.join(60)
+        patch.stopall()
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertLess(took, 3)  # Not kept waiting for the cleanup, which still runs.
+        self.assertEqual(self.ssh_calls(), [])
+
+    def test_a_run_lock_held_by_a_stuck_process_times_out_naming_its_holder_and_what_is_unfinished(self):
+        record = self.run_record("bx_stuck")
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import sys, time; sys.path.insert(0, sys.argv[1]); import boat_run\n"
+            "with boat_run.run_lock(sys.argv[2], 'a test holder'):\n"
+            "    print('held', flush=True); time.sleep(60)"), str(ROOT / "lib"), "bx_stuck"],
+            stdout=subprocess.PIPE, env=os.environ)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline(), b"held\n")
+        with patch.object(boat_run, "LOCK_TIMEOUT", 0.5):
+            began = time.monotonic()
+            with self.assertRaisesRegex(boat_run.RunError, rf"admission of provider process {os.getpid()} to run "
+                                        rf"bx_stuck did not happen: PID {holder.pid} \(a test holder\) has held"):
+                boat_run.admit("bx_stuck", os.getpid())
+            self.assertLess(time.monotonic() - began, 3)
+            self.assertEqual(boat_run.providers("bx_stuck"), [])  # Nothing was recorded.
+            with patch.object(worker, "stop_providers"), patch.object(worker.boat_relay, "stop"), patch("sys.stderr"):
+                problems = worker.end_run(dict(record))
+        self.assertTrue(any(f"retirement of run bx_stuck did not happen: PID {holder.pid}" in p for p in problems),
+                        problems)
+        self.assertEqual(boat_run.load("bx_stuck")["retirement"]["status"], "failed")
+
+    def test_no_relay_starts_for_an_ended_run_and_a_relay_that_never_answers_is_named(self):
+        self.run_record("bx_relayend", state="ended")
+        with self.assertRaisesRegex(boat_run.RunError, "bx_relayend has ended"):
+            boat_relay.ensure("bx_relayend", wait=1)
+        self.assertFalse((boat_run.run_dir("bx_relayend") / "relay.pid").exists())
+        self.run_record("bx_relaystall")
+        stalled = self.stalled_relay("bx_relaystall")
+        with self.assertRaisesRegex(boat_run.RunError, rf"relay of Boat worker run bx_relaystall \(PID "
+                                                       rf"{stalled.pid}\) did not answer within 1 s"):
+            boat_relay.ensure("bx_relaystall", wait=1)
+        cancelled = threading.Event()
+        cancelled.set()
+        began = time.monotonic()
+        with self.assertRaisesRegex(boat_run.RunError, "stopped while the relay of run bx_relaystall was starting"):
+            boat_relay.ensure("bx_relaystall", wait=30, cancelled=cancelled)
+        self.assertLess(time.monotonic() - began, 5)
+
+
 class StartStopTests(NativeBase):
     def setUp(self):
         super().setUp()

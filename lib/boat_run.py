@@ -11,6 +11,8 @@ The VM reaches T3's MCP endpoint only through the run's relay (boat_relay.py): o
 by every provider process and probe of that run, to a proxy that accepts only `/mcp` requests carrying an MCP
 session token T3 issued to one of that run's provider processes.
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import secrets
 import shlex
 import signal
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,6 +110,76 @@ def runs(base=None):
     return result
 
 
+LOCK_TIMEOUT = 10.0  # Seconds a step waits for the run lock before it gives up and says what it did not do.
+
+
+def _holder(fd):
+    try:
+        holder = json.loads(os.pread(fd, 4096, 0) or b"null")
+        return f"PID {int(holder['pid'])} ({str(holder['purpose'])[:120]})"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "another process"
+
+
+@contextlib.contextmanager
+def run_lock(vm, purpose, base=None, timeout=None):
+    """The run's one synchronization point, shared by provider admission and launch, relay start, activation and
+    retirement. Whoever holds it sees and changes the run's state without a race: a retirement that has set the
+    run's state to ended is seen by every later admission, and every provider admitted earlier has recorded its
+    identity, so the retirement finds it. It is held only for short local steps (reading and writing the run's
+    files, spawning a process), never across a wait or a remote call. A step that cannot get it within `timeout`
+    seconds raises RunError naming the step (`purpose`, which names the run), the holder and that nothing was
+    changed."""
+    folder = run_dir(vm, base)
+    if not folder.is_dir():
+        raise RunError(f"No Boat worker run {vm} on this server")
+    timeout = LOCK_TIMEOUT if timeout is None else timeout
+    fd = os.open(folder / "run.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RunError(f"{purpose} did not happen: {_holder(fd)} has held the run's lock for "
+                                   f"more than {timeout:g} s, so nothing was changed. Retry once it has finished"
+                                   ) from None
+                time.sleep(0.05)
+        try:
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps({"pid": os.getpid(), "purpose": purpose}).encode(), 0)
+            yield
+        finally:
+            os.ftruncate(fd, 0)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def ended(vm):
+    return f"the Boat worker run {vm} has ended and its VM was released; nothing runs for this provider"
+
+
+def admit(vm, pid, base=None):
+    """Admit provider process `pid` to the run, before it starts anything: under the run lock, the run must be
+    active, and the process's identity is recorded, so a retirement that begins afterwards finds it and ends it.
+    Returns the run record. Raises RunError, with nothing recorded, when the run is not active or the identity
+    cannot be recorded."""
+    with run_lock(vm, f"admission of provider process {pid} to run {vm}", base):
+        record = load(vm, base)
+        if record.get("state") != "active":
+            raise RunError(ended(vm))
+        try:
+            track(vm, pid, base=base)
+        except (OSError, RunError) as error:
+            track(vm, pid, live=False, base=base)
+            raise RunError(f"provider process {pid} of run {vm} could not be recorded, so it starts nothing: "
+                           f"{getattr(error, 'strerror', None) or error}") from None
+    return record
+
+
 def track(vm, pid, live=True, base=None):
     """Record (or forget) one provider process of the run, by its incarnation, so ending the run can end it."""
     path = run_dir(vm, base) / "procs" / str(pid)
@@ -117,7 +190,10 @@ def track(vm, pid, live=True, base=None):
         path.parent.mkdir(mode=0o700, exist_ok=True)
         boat_profile.write(path, json.dumps(process) + "\n")
     else:
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _provider_records(vm, base):

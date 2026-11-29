@@ -603,7 +603,14 @@ def end_run(record, remove=False):
     problems = []
     record["state"] = "ended"
     record.setdefault("ended", boat_run.now())
-    save_quietly(record, problems)
+    try:
+        # Under the run lock, which provider admission also takes: every provider admitted before this point has
+        # recorded its identity, so stop_providers finds it, and every later one sees the run ended.
+        with boat_run.run_lock(record["vm"], f"retirement of run {record['vm']}"):
+            persist(record)
+    except boat_run.RunError as error:
+        problems.append(str(error))
+        save_quietly(record)  # Still mark it ended, so a provider admitted later sees that; the retry relocks.
     steps = [lambda: boat_run.remove_instance(record) if remove else boat_run.set_instance(record, False),
              lambda: stop_providers(record["vm"]), lambda: boat_relay.stop(record["vm"])]
     for step in steps:
@@ -744,6 +751,15 @@ def roll_back(record):
         print(f"Warning: {error}", file=sys.stderr)
 
 
+def save_while_running(record, step):
+    """Save a starting run's record under the run lock, unless a retirement has ended it meanwhile."""
+    vm = record["vm"]
+    with boat_run.run_lock(vm, f"{step} of run {vm}"):
+        if boat_run.load(vm).get("state") not in ("starting", "active"):
+            raise RuntimeError(f"The run {vm} was ended while it started; nothing more is started for it")
+        persist(record)
+
+
 def start_native(role=None, instance=None, provider=None, model=None, effort=None):
     lead, providers, label, note = worker_plan(role)
     selector = run_selector(lead, providers, role, instance, provider, model, effort)
@@ -771,10 +787,10 @@ def start_native(role=None, instance=None, provider=None, model=None, effort=Non
         boat_relay.ensure(vm)
         wait_for_tunnel(record)
         record["state"] = "active"
-        boat_run.save(record)
+        save_while_running(record, "activation")
         boat_run.set_instance(record, True)
         record["model"] = exact_model(selector, discover(record))
-        boat_run.save(record)
+        save_while_running(record, "model choice")
     except BaseException:
         roll_back(record)
         raise
