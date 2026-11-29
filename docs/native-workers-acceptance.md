@@ -98,7 +98,12 @@ transcript is not affected. A code other than 0 there is a failure.
 - Delete one VM in the Boat dashboard while its child waits on a secret card: the child fails, and
   `boat-worker stop VM` still retires the run; `boat-worker list` shows `retired` and the deletion state Boat
   reported. If the deletion is not confirmed, the command exits non-zero; running it again resumes the same
-  deletion operation and never requests the retirement or a confirmed deletion twice.
+  deletion operation and never requests the retirement or a confirmed deletion twice. A run is shown `retired`
+  only once its provider processes and relay are verified to have stopped; otherwise the command names what still
+  runs and exits non-zero.
+- Set the stub's origin to a URL with a user and token (`git config remote.origin.url
+  https://user:TOKEN@github.com/OWNER/REPO.git`, with a dummy token) and ask for a worker: `boat-worker start` refuses
+  before creating a VM, and its message does not contain the URL. Restore the origin with `t3-boat setup`.
 - Ask the lead to start a worker whose brief asks it to call `t3_thread_list` or `t3_project_list` (read-only
   tools of T3): the child receives a "not available to a Boat worker" tool error, its relay log shows `refused an
   MCP request`, and no other thread or project appears in its transcript.
