@@ -63,9 +63,49 @@ if args[0] == "new":
     # What `boat new --json` prints and its exit status, as the test sets them.
     sys.stdout.write(os.environ.get("FAKE_BOAT_NEW_OUTPUT", ""))
     sys.exit(int(os.environ.get("FAKE_BOAT_NEW_STATUS", "0")))
+def gone(vm):
+    (root / vm).mkdir(parents=True, exist_ok=True); (root / vm / "gone").touch()
+def operation(op, vm, status):
+    print(json.dumps({"operation": {"id": op, "targetId": vm, "kind": "sandbox", "status": status}}))
+def refuse(status, code, text):
+    print(json.dumps({"code": code, "error": text, "event": "error", "status": status}))
+    sys.exit(1)
 if args[0] == "delete":
-    (root / args[2]).mkdir(parents=True, exist_ok=True); (root / args[2] / "gone").touch()
-    print(json.dumps({"operation": {"id": "bdop_1", "targetId": args[2], "kind": "sandbox", "status": "completed"}}))
+    # Each request is a new operation bdop_N. Its status is FAKE_BOAT_ROOT/delete-status (default completed); a
+    # completed one deletes the VM. With FAKE_BOAT_ROOT/delete-lost, Boat acts on the request but its answer is lost.
+    vm, ops = args[2], root / "ops"
+    ops.mkdir(exist_ok=True)
+    op = f"bdop_{len([p for p in ops.iterdir() if '.' not in p.name]) + 1}"
+    status = (root / "delete-status").read_text().strip() if (root / "delete-status").exists() else "completed"
+    (ops / op).write_text(json.dumps({"vm": vm, "status": status}))
+    if status == "completed":
+        gone(vm)
+    if (root / "delete-lost").exists():
+        sys.exit(1)
+    operation(op, vm, status)
+    sys.exit(0)
+if args[0] == "deletion" and args[1] == "status":
+    # An operation reports its recorded status; FAKE_BOAT_ROOT/ops/OP.next is the status it reaches next.
+    path = root / "ops" / args[2]
+    if not path.exists():
+        refuse(404, "not_found", "not found (404)")
+    data = json.loads(path.read_text())
+    later = path.with_name(args[2] + ".next")
+    if later.exists():
+        data["status"] = later.read_text().strip()
+        path.write_text(json.dumps(data))
+        later.unlink()
+    if data["status"] == "completed":
+        gone(data["vm"])
+    operation(args[2], data["vm"], data["status"])
+    sys.exit(0)
+if args[0] == "info":
+    # Boat's answer for one sandbox: 404 once it is deleted; 403 when FAKE_BOAT_ROOT/info-forbidden exists.
+    if (root / "info-forbidden").exists():
+        refuse(403, "api_key_sandbox_forbidden", "This API key cannot access that sandbox.")
+    if (root / args[1] / "gone").exists():
+        refuse(404, "not_found", "not found (404)")
+    print(json.dumps({"sandbox": {"id": args[1], "state": "idle"}}))
     sys.exit(0)
 sys.exit(3)
 '''

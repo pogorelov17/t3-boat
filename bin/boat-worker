@@ -238,16 +238,31 @@ def provision(name, environment):
     return vm
 
 
+OPERATION_ID = re.compile(r"bdop_[a-zA-Z0-9]+")
+PENDING = ("pending", "processing", "unconfirmed")
+
+
+class DeletionFailed(RuntimeError):
+    """Boat reported that one deletion operation ended without deleting the VM: an authoritative outcome."""
+
+    def __init__(self, vm, operation, status):
+        super().__init__(f"Boat reports that deletion {operation} of {vm} {status}. Check: boat deletion status "
+                         f"{operation}")
+        self.operation, self.status = operation, status
+
+
 def delete_check_vm(vm, operation_id=None, progress=None):
     """Delete `vm` and wait until Boat confirms that exact deletion; returns its operation ID.
 
     With `operation_id`, resume confirming that deletion instead of requesting another. `progress(operation_id,
-    status)` is called whenever Boat reports the operation, so a caller can record it before the wait ends.
+    status)` is called whenever Boat reports the operation, so a caller can record it before the wait ends. Raises
+    DeletionFailed when Boat reports that the operation ended without completing, and RuntimeError when the outcome
+    is not known (no answer, an unexpected answer, or still pending when the wait ends).
     """
     deadline = time.monotonic() + 90
     if operation_id is None:
         command = ["boat", "delete", "--yes", vm, "--json"]
-    elif re.fullmatch(r"bdop_[a-zA-Z0-9]+", operation_id):
+    elif OPERATION_ID.fullmatch(operation_id):
         command = ["boat", "deletion", "status", operation_id, "--json"]
     else:
         raise RuntimeError(f"{operation_id!r} is not a Boat deletion operation")
@@ -259,14 +274,14 @@ def delete_check_vm(vm, operation_id=None, progress=None):
             identity = operation["id"]
             status = operation["status"]
             if (operation["targetId"] != vm or operation["kind"] != "sandbox"
-                    or not isinstance(identity, str) or not re.fullmatch(r"bdop_[a-zA-Z0-9]+", identity)
-                    or (operation_id and identity != operation_id)):
+                    or not isinstance(identity, str) or not OPERATION_ID.fullmatch(identity)
+                    or not isinstance(status, str) or (operation_id and identity != operation_id)):
                 raise ValueError("unexpected deletion operation")
         except (ValueError, TypeError, KeyError) as exc:
             raise RuntimeError(f"Boat returned an unexpected deletion operation for {vm}. Check Boat.") from exc
         except subprocess.SubprocessError as exc:
             if not operation_id:
-                raise RuntimeError(f"Deletion of {vm} could not be confirmed. Check Boat.") from exc
+                raise RuntimeError(f"Boat did not answer the deletion request for {vm}.") from exc
             status = "unconfirmed"
         else:
             operation_id = identity
@@ -274,10 +289,31 @@ def delete_check_vm(vm, operation_id=None, progress=None):
                 progress(operation_id, status)
             if status == "completed":
                 return operation_id
-        if status not in ("pending", "processing", "unconfirmed") or time.monotonic() >= deadline:
+            if status not in PENDING:
+                raise DeletionFailed(vm, operation_id, status)
+        if time.monotonic() >= deadline:
             raise RuntimeError(f"Deletion of {vm} is {status}. Check: boat deletion status {operation_id}")
         command = ["boat", "deletion", "status", operation_id, "--json"]
         time.sleep(2)
+
+
+def vm_absent(vm):
+    """Boat's authoritative answer about `vm`: True when Boat reports that no such sandbox exists (404), False when
+    it shows the sandbox, and None for any other answer (refused, unreachable, unexpected), which proves nothing."""
+    try:
+        result = subprocess.run(["boat", "info", vm, "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=20)
+        answer = json.loads(result.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if not isinstance(answer, dict):
+        return None
+    if result.returncode == 0:
+        sandbox = answer.get("sandbox")
+        return False if isinstance(sandbox, dict) and sandbox.get("id") == vm else None
+    if answer.get("status") == 404 and answer.get("code") == "not_found":
+        return True
+    return None
 
 
 def probe_rows(lead, profile):
@@ -584,46 +620,89 @@ def end_run(record, remove=False):
     return problems
 
 
-RESUMABLE = ("pending", "processing", "unconfirmed")
-
-
 def confirm_deletion(record):
-    """Delete the run's VM and wait for Boat to confirm it; returns the deletion operation ID.
+    """Delete the run's VM and wait for Boat to confirm it; returns the deletion operation ID (None when the
+    deletion is confirmed by Boat reporting that the VM no longer exists).
 
     The request is recorded before Boat is asked (no deletion is requested that this server could not track), and
-    each status Boat reports is recorded as `deletion` before the wait ends, so an interrupted or unconfirmed
-    deletion is resumed by the next `boat-worker stop` (it checks the same operation instead of starting another),
-    and a confirmed one is never requested again. Writes are retried; a confirmation that still cannot be recorded
-    raises instead of being reported. A failed deletion is requested anew."""
+    each status Boat reports is recorded as `deletion`, with its operation ID, before the wait ends. A retry always
+    resumes a recorded operation by its ID, whatever status was last saved (also `completed` whose confirmation was
+    not saved), so a confirmed deletion is never requested again. A second deletion is requested only on proof that
+    the first did not take effect: Boat reporting that the recorded operation failed. A request whose operation ID
+    is unknown (Boat never answered, or the ID could not be saved) is reconciled with Boat's answer about the VM;
+    unless Boat reports the VM gone, its outcome stays unknown and this raises, requesting nothing. Writes are
+    retried; a confirmation that still cannot be recorded raises instead of being reported."""
     vm = record["vm"]
     deletion = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
     if deletion.get("status") == "confirmed":
-        return deletion["operation"]
-    resume = deletion.get("operation") if deletion.get("status") in RESUMABLE else None
-    if resume is None:
-        record["deletion"] = {"status": "requested", "operation": None, "at": boat_run.now()}
-        persist(record)
+        return deletion.get("operation")
+    operation = deletion.get("operation")
+    operation = operation if isinstance(operation, str) and OPERATION_ID.fullmatch(operation) else None
+    previous = [op for op in deletion.get("previous") or [] if isinstance(op, str)]
 
-    def progress(operation, status):
-        record["deletion"] = {"status": status, "operation": operation, "at": boat_run.now()}
+    def progress(op, status):
+        record["deletion"] = {"status": status, "operation": op, "at": boat_run.now(), "previous": previous}
         save_quietly(record)
 
-    try:
-        operation = delete_check_vm(vm, resume, progress)
-    except BaseException as error:
+    def fail(error):
+        """Record what is known after an attempt that did not confirm the deletion; never forgets an ID."""
         last = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
-        known = last.get("operation") if last.get("status") in RESUMABLE else None
-        record["deletion"] = {"status": last.get("status") if known else "failed", "operation": known or None,
-                              "at": boat_run.now(), "error": str(error) or type(error).__name__}
+        known = last.get("operation") if isinstance(last.get("operation"), str) else None
+        status = ("failed" if isinstance(error, DeletionFailed) else last.get("status")) if known else "requested"
+        record["deletion"] = {"status": status, "operation": known, "at": boat_run.now(), "previous": previous,
+                              "error": str(error) or type(error).__name__}
         save_quietly(record)
+
+    if operation is None and deletion.get("status") is not None:
+        return reconcile(record, deletion, previous)
+    if operation is not None:
+        try:
+            return finish_deletion(record, delete_check_vm(vm, operation, progress))
+        except DeletionFailed as failure:
+            previous.append(failure.operation)  # Boat's own answer: that operation did not delete the VM.
+        except BaseException as error:
+            fail(error)
+            raise
+    record["deletion"] = {"status": "requested", "operation": None, "at": boat_run.now(), "previous": previous}
+    persist(record)
+    try:
+        operation = delete_check_vm(vm, None, progress)
+    except BaseException as error:
+        fail(error)
         raise
-    confirmed = dict(record, deletion={"status": "confirmed", "operation": operation, "at": boat_run.now()})
+    return finish_deletion(record, operation)
+
+
+def reconcile(record, deletion, previous):
+    """A deletion was requested, but its operation ID is unknown. Boat reporting that the VM no longer exists
+    confirms it; anything else leaves the outcome unknown, and nothing is requested, since a second request needs
+    proof that the first did not take effect."""
+    vm = record["vm"]
+    absent = vm_absent(vm)
+    if absent:
+        return finish_deletion(record, None)
+    seen = "Boat still shows the VM" if absent is False else "Boat gave no answer about the VM"
+    raise RuntimeError(f"A deletion of {vm} was requested, but its outcome is unknown: its Boat operation ID was "
+                       f"never saved and {seen}. No second deletion is requested without proof that the first did "
+                       f"not take effect. Check {vm} in Boat; once it is gone (deleted, or ended by its TTL), run "
+                       f"boat-worker stop {vm} again. If Boat shows no deletion of it under way, delete it with: "
+                       f"boat delete --yes {vm}")
+
+
+def finish_deletion(record, operation):
+    """Record a deletion Boat confirmed: by its completed operation, or (operation None) by reporting the VM gone."""
+    vm = record["vm"]
+    previous = (record.get("deletion") or {}).get("previous") or []
+    deletion = {"status": "confirmed", "operation": operation, "at": boat_run.now(), "previous": previous,
+                "evidence": "operation" if operation else "absent"}
+    confirmed = dict(record, deletion=deletion)
     try:
         persist(confirmed)  # Only a recorded confirmation counts, here and for released().
         record.update(confirmed)
     except boat_run.RunError as error:
-        raise RuntimeError(f"Boat confirmed the deletion of {vm} (operation {operation}), but it could not be "
-                           f"recorded on this server ({error}). Run again: boat-worker stop {vm}") from None
+        what = f"(operation {operation})" if operation else "(Boat reports that the VM no longer exists)"
+        raise RuntimeError(f"Boat confirmed the deletion of {vm} {what}, but it could not be recorded on this "
+                           f"server ({error}). Run again: boat-worker stop {vm}") from None
     return operation
 
 
@@ -763,7 +842,8 @@ def stop(vm):
     deletion_error = None
     try:
         operation = confirm_deletion(record)
-        print(f"Deleted {vm} (deletion {operation} completed)", flush=True)
+        print(f"Deleted {vm} (" + (f"deletion {operation} completed)" if operation else
+                                   "Boat reports that it no longer exists)"), flush=True)
     except BaseException as error:
         deletion_error = error
     for problem in problems:
@@ -785,7 +865,7 @@ def list_runs():
         columns = [str(record.get(key) or "-") for key in
                    ("vm", "state", "instance", "provider", "model", "effort", "role")]
         columns.append({"done": "retired", "failed": "retirement-failed"}.get(retirement, "-"))
-        columns.append("deleted:" + deletion["operation"] if deletion.get("status") == "confirmed"
+        columns.append("deleted:" + (deletion.get("operation") or "vm-absent") if deletion.get("status") == "confirmed"
                        else f"deletion-{deletion['status']}" if deletion.get("status") else "-")
         print("\t".join(columns))
 
