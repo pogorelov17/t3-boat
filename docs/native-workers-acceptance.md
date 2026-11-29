@@ -98,7 +98,10 @@ transcript is not affected. A code other than 0 there is a failure.
 - Delete one VM in the Boat dashboard while its child waits on a secret card: the child fails, and
   `boat-worker stop VM` still retires the run; `boat-worker list` shows `retired` and the deletion state Boat
   reported. If the deletion is not confirmed, the command exits non-zero; running it again resumes the same
-  deletion operation and never requests the retirement or a confirmed deletion twice. A run is shown `retired`
+  deletion operation by its ID and never requests the retirement or a confirmed deletion twice. A new deletion is
+  requested only when Boat reports the recorded operation failed. A deletion whose operation ID is unknown is
+  confirmed only when `boat info VM` reports the VM gone (404); otherwise stop exits non-zero, names the VM and the
+  unknown outcome, and requests no second deletion. A run is shown `retired`
   only once its provider processes and relay are verified to have stopped; otherwise the command names what still
   runs and exits non-zero.
 - Set the stub's origin to a URL with a user and token (`git config remote.origin.url
