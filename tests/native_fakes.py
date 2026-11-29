@@ -67,6 +67,10 @@ sys.exit(3)
 '''
 
 
+# Some of the tools T3 0.1.11 advertises on its MCP endpoint, as names only.
+TOOLS = ["request_secret", "send_to_user", "t3_thread_list", "t3_thread_send", "delegate_task", "t3_project_list"]
+
+
 def install_boat(tools, root):
     tools.mkdir(parents=True, exist_ok=True)
     (root / "vmtools").mkdir(parents=True, exist_ok=True)
@@ -90,6 +94,7 @@ class FakeT3:
         self.answer = answer
         self.tokens = {}
         self.requests = []
+        self.received = []
         self.lock = threading.Lock()
         fake = self
 
@@ -102,17 +107,29 @@ class FakeT3:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 token = self.headers.get("Authorization", "")[7:]
+                try:
+                    message = json.loads(body)
+                except ValueError:
+                    message = None
                 with fake.lock:
                     fake.requests.append((self.path, token, self.headers.get("Host")))
+                    fake.received.append({"headers": [(k.lower(), v) for k, v in self.headers.items()],
+                                          "message": message})
                 thread = fake.tokens.get(token)
                 if thread is None:
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                message = json.loads(body)
+                if not isinstance(message, dict) or "id" not in message:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 params = message.get("params", {})
-                if params.get("name") == "request_secret":
+                if message.get("method") == "tools/list":
+                    result = {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in TOOLS]}
+                elif params.get("name") == "request_secret":
                     time.sleep(fake.delay)
                     result = fake.secret(thread, params.get("arguments", {}))
                 else:
@@ -126,6 +143,7 @@ class FakeT3:
                 self.send_response(200)
                 self.send_header("Content-Type", kind)
                 self.send_header("Mcp-Session-Id", "session-" + thread)
+                self.send_header("Set-Cookie", "t3=internal")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)

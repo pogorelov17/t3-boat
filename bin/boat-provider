@@ -4,9 +4,10 @@
 T3 starts this program exactly as it would start `codex` or `claude`, for sessions and for its own provider
 probes, with T3_BOAT_RUN naming the run (lib/boat_run.py). The same arguments run on the run's VM through
 `boat ssh`, in the same working folder, with standard input, output and error passed through. Frames from T3 that
-hand the provider T3's MCP endpoint are rewritten to the run's relay port on the VM, and their bearer tokens are
-registered with the run's relay before the frame is sent, so the VM can call T3's MCP tools for exactly the
-sessions T3 opened for this run. An ended run starts nothing.
+hand the provider T3's MCP endpoint are rewritten to the run's relay port on the VM, and T3's bearer token in them
+is replaced by an opaque credential of this process, registered with the run's relay before the frame is sent. The
+VM never receives T3's token; the relay maps the credential back to it, for the tools a worker may use, only while
+this process runs. An ended run starts nothing.
 """
 import os
 import signal
@@ -37,23 +38,28 @@ def main():
     if record.get("state") != "active":
         fail(f"the Boat worker run {vm} has ended and its VM was released; nothing runs for this provider")
     owner = os.getpid()
-    tokens = set()
-    args = [boat_run.rewrite_arg(arg, record, tokens) for arg in sys.argv[1:]]
+    credentials = {}  # T3's MCP token -> this process's opaque credential; only the latter reaches the VM.
+    registered = set()
+    args = [boat_run.rewrite_arg(arg, record, credentials) for arg in sys.argv[1:]]
     try:
         boat_relay.ensure(vm)
     except boat_run.RunError as error:
         fail(str(error))
 
-    def register(found):
-        reply = boat_relay.call(vm, {"op": "register", "owner": owner, "tokens": sorted(found)})
+    def register():
+        """Register this process's new credentials with the relay, before any frame carrying them is sent."""
+        new = {opaque: token for token, opaque in credentials.items() if opaque not in registered}
+        if not new:
+            return
+        reply = boat_relay.call(vm, {"op": "register", "credentials": new})
         if not reply or not reply.get("ok"):
             raise boat_run.RunError(f"the relay of run {vm} refused this provider's MCP session")
+        registered.update(new)
 
-    if tokens:
-        try:
-            register(tokens)
-        except boat_run.RunError as error:
-            fail(str(error))
+    try:
+        register()
+    except boat_run.RunError as error:
+        fail(str(error))
     command = boat_run.provider_command(record, args, os.getcwd(), os.environ)
     child = subprocess.Popen(["boat", "ssh", vm, command], stdin=subprocess.PIPE)
     boat_run.track(vm, owner)
@@ -63,15 +69,12 @@ def main():
         source = sys.stdin.buffer
         try:
             while line := source.readline():
-                found = set()
-                line = boat_run.rewrite_line(line, record, found)
-                if found - tokens:
-                    register(found - tokens)
-                    tokens.update(found)
+                line = boat_run.rewrite_line(line, record, credentials)
+                register()
                 with writing:
                     child.stdin.write(line)
                     child.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError, boat_run.RunError):
+        except (BrokenPipeError, OSError, ValueError, TypeError, boat_run.RunError):
             pass
         finally:
             end_input()
@@ -102,7 +105,7 @@ def main():
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, stop)
     status = child.wait()
-    boat_relay.call(vm, {"op": "release", "owner": owner}, timeout=2)
+    boat_relay.call(vm, {"op": "release"}, timeout=2)
     boat_run.track(vm, owner, live=False)
     sys.stderr.flush()
     # T3 can leave standard input open after the provider exits (its `--version` probes do). The reader thread is

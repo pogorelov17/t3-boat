@@ -3,8 +3,10 @@
 These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a double (native_fakes.py). The real
 T3 0.1.11 and real provider flows are exercised separately (see docs/native-workers-acceptance.md).
 """
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -105,6 +107,14 @@ class NativeBase(unittest.TestCase):
             time.sleep(0.1)
         self.fail("relay did not start")
 
+    def grant(self, vm, thread):
+        """T3 issues `thread` an MCP token; a provider process (here, this test) registers an opaque credential."""
+        token = self.t3.issue(thread)
+        opaque = boat_run.new_credential()
+        reply = boat_relay.call(vm, {"op": "register", "credentials": {opaque: token}})
+        self.assertTrue(reply and reply["ok"], reply)
+        return opaque, token
+
     @staticmethod
     def forward_ready(port):
         import socket
@@ -116,23 +126,176 @@ class NativeBase(unittest.TestCase):
 
 
 class RelayTests(NativeBase):
-    def test_the_vm_reaches_only_mcp_and_only_with_a_token_of_this_run(self):
+    def test_the_vm_reaches_only_mcp_and_only_with_a_credential_of_this_run(self):
         record = self.run_record()
         self.relay("bx_one")
-        mine, other = self.t3.issue("child-1"), self.t3.issue("lead-thread")
         port = record["remote_port"]
-        ping = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t3_thread_list"}}
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        unregistered = boat_run.new_credential()
         self.assertEqual(post(port, None, ping)[0], 403)
-        self.assertEqual(post(port, mine, ping)[0], 403)  # Issued by T3, but not yet registered for this run.
-        self.assertEqual(boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [mine]})["ok"],
-                         True)
+        self.assertEqual(post(port, unregistered, ping)[0], 403)
+        mine, upstream = self.grant("bx_one", "child-1")
+        lead = self.t3.issue("lead-thread")
         self.assertEqual(post(port, mine, ping)[0], 200)
-        self.assertEqual(post(port, other, ping)[0], 403)  # Another thread's token (here, the lead's) is refused.
+        # T3's own tokens are never accepted from the VM, not even the one behind this run's credential.
+        self.assertEqual(post(port, upstream, ping)[0], 403)
+        self.assertEqual(post(port, lead, ping)[0], 403)
         for path in ("/", "/api/auth/websocket-ticket/rpc", "/mcp/../api", "/mcp?x=1", "/.well-known/t3/environment"):
             self.assertEqual(post(port, mine, ping, path)[0], 404, path)
         self.assertTrue(all(path == "/mcp" for path, _, _ in self.t3.requests))
-        boat_relay.call("bx_one", {"op": "release", "owner": os.getpid()})
+        # T3 received the T3 token behind the credential, never the credential itself.
+        self.assertEqual({token for _, token, _ in self.t3.requests}, {upstream})
+        boat_relay.call("bx_one", {"op": "release"})
         self.assertEqual(post(port, mine, ping)[0], 403)
+
+    def test_exactly_one_canonical_authorization_header_is_accepted_and_only_t3s_reaches_t3(self):
+        record = self.run_record()
+        self.relay("bx_one")
+        mine, upstream = self.grant("bx_one", "child-1")
+        other, _ = self.grant("bx_one", "child-2")
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+
+        def raw(headers):
+            connection = http.client.HTTPConnection("127.0.0.1", record["remote_port"], timeout=30)
+            connection.putrequest("POST", "/mcp", skip_accept_encoding=True)
+            for name, value in headers:
+                connection.putheader(name, value)
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(len(ping)))
+            connection.endheaders(ping)
+            status = connection.getresponse().status
+            connection.close()
+            return status
+
+        before = len(self.t3.requests)
+        for headers in ([("Authorization", "Bearer " + mine), ("Authorization", "Bearer " + other)],
+                        [("Authorization", "Bearer " + mine), ("authorization", "Bearer " + mine)],
+                        [("Authorization", "bearer " + mine)], [("Authorization", "Bearer  " + mine)],
+                        [("Authorization", "Bearer " + mine + " x")], [("Authorization", "Basic " + mine)],
+                        [("Authorization", "Bearer " + upstream)]):
+            with self.subTest(headers=[name for name, _ in headers]):
+                self.assertEqual(raw(headers), 403)
+        self.assertEqual(len(self.t3.requests), before)  # Refused here; T3 never saw them.
+        self.assertEqual(raw([("Authorization", "Bearer " + mine), ("Cookie", "t3=session"),
+                              ("Proxy-Authorization", "Bearer " + upstream), ("X-Forwarded-For", "1.2.3.4"),
+                              ("Mcp-Protocol-Version", "2025-06-18")]), 200)
+        received = dict(self.t3.received[-1]["headers"])
+        self.assertEqual([v for k, v in self.t3.received[-1]["headers"] if k == "authorization"],
+                         ["Bearer " + upstream])
+        for name in ("cookie", "proxy-authorization", "x-forwarded-for"):
+            self.assertNotIn(name, received)
+        self.assertEqual(received["mcp-protocol-version"], "2025-06-18")
+
+    def test_mcp_sessions_are_opaque_and_bound_to_the_credential_that_opened_them(self):
+        record = self.run_record()
+        self.relay("bx_one")
+        mine, _ = self.grant("bx_one", "child-1")
+        other, _ = self.grant("bx_one", "child-2")
+        port = record["remote_port"]
+        initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+
+        def send(credential, session=None):
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + credential}
+            if session:
+                headers["Mcp-Session-Id"] = session
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/mcp", data=json.dumps(initialize).encode(),
+                                             headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return response.status, response.headers.get("Mcp-Session-Id"), response.headers.get("Set-Cookie")
+            except urllib.error.HTTPError as error:
+                return error.code, None, None
+
+        status, session, cookie = send(mine)
+        self.assertEqual(status, 200)
+        self.assertRegex(session, r"^t3s_")
+        self.assertNotIn("child-1", session)  # T3's own session ID stays here.
+        self.assertIsNone(cookie)
+        self.assertEqual(send(mine, session)[0], 200)
+        self.assertEqual(self.t3.received[-1]["headers"].count(("mcp-session-id", "session-child-1")), 1)
+        self.assertEqual(send(other, session)[0], 404)  # Another process cannot continue this session...
+        self.assertEqual(send(mine, "session-child-1")[0], 404)  # ...nor name T3's session ID directly.
+
+    def test_only_own_thread_tools_reach_t3_and_tools_list_shows_only_them(self):
+        record = self.run_record()
+        self.relay("bx_one")
+        mine, _ = self.grant("bx_one", "child-1")
+        port = record["remote_port"]
+
+        def tool(name, arguments=None, request_id=1):
+            return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}}}
+
+        before = len(self.t3.received)
+        refused = [tool("t3_thread_list"), tool("t3_thread_send", {"threadId": "lead", "message": "x"}),
+                   tool("delegate_task", {"task": "x"}), tool("t3_project_list"), tool("REQUEST_SECRET"),
+                   tool("request_secret", {"label": "x", "reason": "y", "threadId": "lead"}),
+                   tool("send_to_user", {"message": "x", "threadId": "lead"}),
+                   {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send_to_user",
+                                                                                  "arguments": "x"}}]
+        for payload in refused:
+            with self.subTest(payload=payload["params"]):
+                status, body, kind = post(port, mine, payload)
+                self.assertEqual(status, 200)
+                reply = message(body, kind)
+                self.assertEqual(reply["id"], 1)
+                self.assertTrue(reply["result"]["isError"])
+                self.assertIn("T3 Boat", reply["result"]["content"][0]["text"])
+        for method in ("resources/list", "resources/read", "prompts/get", "logging/setLevel", "completion/complete",
+                       "sampling/createMessage"):
+            with self.subTest(method=method):
+                reply = message(*post(port, mine, {"jsonrpc": "2.0", "id": 2, "method": method,
+                                                   "params": {"uri": "file:///etc/passwd"}})[1:])
+                self.assertEqual(reply["error"]["code"], -32601)
+        # A batch with one refused request reaches T3 not at all; so does an unknown notification or no JSON.
+        batch = [{"jsonrpc": "2.0", "id": 3, "method": "ping"}, tool("t3_thread_list", request_id=4)]
+        replies = message(*post(port, mine, batch)[1:])
+        self.assertEqual(sorted(reply["id"] for reply in replies), [3, 4])
+        self.assertEqual(post(port, mine, {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})[0], 403)
+        self.assertEqual(post(port, mine, [])[0], 403)
+        self.assertEqual(len(self.t3.received), before)
+        # Allowed: the protocol, notifications, and the own-thread tools.
+        self.assertEqual(post(port, mine, {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
+        self.assertEqual(message(*post(port, mine, tool("send_to_user", {"message": "hello"}))[1:])["result"],
+                         {"content": [{"type": "text", "text": "pong"}]})
+        for sse in (False, True):
+            self.t3.sse = sse
+            listed = message(*post(port, mine, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})[1:])
+            self.assertEqual([t["name"] for t in listed["result"]["tools"]], ["request_secret", "send_to_user"])
+        methods = [entry["message"].get("method") or entry["message"].get("params", {}).get("name")
+                   for entry in self.t3.received[before:]]
+        self.assertEqual(methods, ["notifications/initialized", "tools/call", "tools/list", "tools/list"])
+
+    def test_the_control_socket_trusts_the_kernel_not_the_caller(self):
+        self.run_record()
+        self.relay("bx_one")
+        mine, _ = self.grant("bx_one", "child-1")
+        record = boat_run.load("bx_one")
+        # Another process can neither release this process's credentials nor take one over.
+        script = ("import json, sys; sys.path.insert(0, sys.argv[1]); import boat_relay;"
+                  "print(json.dumps([boat_relay.call('bx_one', {'op': 'release', 'owner': int(sys.argv[2])}),"
+                  "boat_relay.call('bx_one', {'op': 'register', 'credentials': {sys.argv[3]: 'stolen'}})]))")
+        replies = json.loads(subprocess.run([sys.executable, "-c", script, str(ROOT / "lib"), str(os.getpid()), mine],
+                                            capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(replies, [{"ok": True, "port": replies[0]["port"]}, {"ok": False}])
+        self.assertEqual(post(record["remote_port"], mine, {"jsonrpc": "2.0", "id": 1, "method": "ping"})[0], 200)
+        for bad in ({}, {"x": "token"}, {mine: boat_run.new_credential()}, {boat_run.new_credential(): "a\r\nb"},
+                    "not a mapping"):
+            with self.subTest(bad=bad):
+                self.assertEqual(boat_relay.call("bx_one", {"op": "register", "credentials": bad}), {"ok": False})
+
+    def test_credentials_of_an_exited_or_reused_process_are_dropped(self):
+        credentials = boat_relay.Credentials()
+        me = boat_run.identity(os.getpid())
+        self.assertIsNotNone(me)
+        reused = dict(me, start=me["start"] + 1)  # Same PID, another incarnation.
+        live, stale = boat_run.new_credential(), boat_run.new_credential()
+        self.assertTrue(credentials.register(me, {live: "t-live"}))
+        self.assertTrue(credentials.register(reused, {stale: "t-stale"}))
+        self.assertFalse(credentials.register(reused, {live: "t-other"}))
+        credentials.prune()
+        self.assertEqual(credentials.token(live), "t-live")
+        self.assertIsNone(credentials.token(stale))
 
     def test_a_secret_file_reaches_the_vm_atomically_before_the_result_reaches_the_provider(self):
         for sse in (False, True):
@@ -141,8 +304,7 @@ class RelayTests(NativeBase):
                 vm = "bx_sse" if sse else "bx_json"
                 record = self.run_record(vm)
                 self.relay(vm)
-                token = self.t3.issue("child-" + vm)
-                boat_relay.call(vm, {"op": "register", "owner": os.getpid(), "tokens": [token]})
+                token, _ = self.grant(vm, "child-" + vm)
                 os.environ["FAKE_BOAT_SSH_DELAY"] = "0.5"  # A slow copy: the result must still wait for it.
                 status, body, kind = post(record["remote_port"], token, secret_call(7))
                 os.environ.pop("FAKE_BOAT_SSH_DELAY")
@@ -162,8 +324,7 @@ class RelayTests(NativeBase):
         tokens = {}
         for vm in records:
             self.relay(vm)
-            tokens[vm] = self.t3.issue("child-" + vm)
-            boat_relay.call(vm, {"op": "register", "owner": os.getpid(), "tokens": [tokens[vm]]})
+            tokens[vm], _ = self.grant(vm, "child-" + vm)
         self.t3.delay = 1.0
         replies = {}
 
@@ -192,8 +353,7 @@ class RelayTests(NativeBase):
         record = self.run_record()
         sent = []
         self.relay("bx_one", deliver=sent.append)
-        token = self.t3.issue("child")
-        boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [token]})
+        token, upstream = self.grant("bx_one", "child")
         secrets = boat_run.secrets_dir()
         secrets.mkdir(parents=True, exist_ok=True)
         (secrets / ("a" * 32)).write_text("x")
@@ -212,11 +372,16 @@ class RelayTests(NativeBase):
                     self.assertNotIn("structuredContent", reply["result"])
                     self.assertNotIn(named, json.dumps(reply))
         self.assertEqual(sent, [])
-        # A file the VM merely names in its request is never read: only T3's result decides.
+        # A file the VM merely names in its request is never read: only T3's result decides. (Since the relay
+        # checks request_secret's arguments, such a request does not even reach T3.)
         self.t3.answer = lambda thread, arguments: {"structuredContent": {"status": "declined"}}
         payload = secret_call(4)
         payload["params"]["arguments"]["file"] = str(secrets / ("a" * 32))
+        before = len(self.t3.received)
         reply = message(*post(record["remote_port"], token, payload)[1:])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(len(self.t3.received), before)
+        reply = message(*post(record["remote_port"], token, secret_call(4))[1:])
         self.assertEqual(reply["result"], {"structuredContent": {"status": "declined"}})
         self.assertEqual(sent, [])
 
@@ -227,13 +392,13 @@ class RelayTests(NativeBase):
             raise subprocess.CalledProcessError(255, "boat")
 
         self.relay("bx_one", deliver=broken)
-        token = self.t3.issue("child")
-        boat_relay.call("bx_one", {"op": "register", "owner": os.getpid(), "tokens": [token]})
+        token, upstream = self.grant("bx_one", "child")
         reply = message(*post(record["remote_port"], token, secret_call(5))[1:])
         self.assertTrue(reply["result"]["isError"])
         self.assertIn("could not deliver", reply["result"]["content"][0]["text"])
         log = (boat_run.run_dir("bx_one") / "relay.log").read_text()
         self.assertNotIn(token, log)
+        self.assertNotIn(upstream, log)
 
     def test_the_reverse_forward_listens_on_the_vm_port_and_reaches_the_relay_here(self):
         # Boat's reverse forward: --local is the port inside the VM, --remote the port on this server.
@@ -319,9 +484,12 @@ class WrapperTests(NativeBase):
                 relay_url = f"http://127.0.0.1:{record['remote_port']}/mcp"
                 self.assertIn(relay_url, lines[1])
                 self.assertNotIn(url, lines[1])
-                self.assertIn(token, lines[1])  # The token itself still reaches only the provider process.
-                # The process has exited, so its token was released again.
-                self.assertEqual(post(record["remote_port"], token, {"jsonrpc": "2.0", "id": 1})[0], 403)
+                # T3's token never reaches the VM: the provider holds an opaque credential of this process instead.
+                self.assertNotIn(token, stdin_file.read_text() + args_file.read_text())
+                (credential,) = re.findall(r"Bearer (t3b_[A-Za-z0-9_-]{43})", lines[1])
+                # The process has exited, so its credential was released again.
+                ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+                self.assertEqual(post(record["remote_port"], credential, ping)[0], 403)
 
     def test_the_exit_status_survives_a_provider_that_exits_while_t3_keeps_stdin_open(self):
         # T3 runs `--version` probes with standard input left open; a reader thread still waiting on it must not
@@ -618,32 +786,46 @@ class StartStopTests(NativeBase):
 class TranslationTests(unittest.TestCase):
     record = {"t3_port": 3773, "remote_port": 47123}
 
-    def test_only_t3_mcp_urls_change_and_their_bearer_tokens_are_collected(self):
-        tokens = set()
+    def test_only_t3_mcp_urls_change_and_t3s_token_is_swapped_for_an_opaque_credential(self):
+        tokens = {}
         frame = {"a": "http://127.0.0.1:3773/mcp", "b": ["http://localhost:3773/mcp", "http://127.0.0.1:3773/api"],
                  "c": {"url": "http://127.0.0.1:3773/mcp", "headers": {"Authorization": "Bearer abc"}},
                  "d": {"url": "http://127.0.0.1:9999/mcp", "headers": {"Authorization": "Bearer other"}},
-                 "e": "see http://127.0.0.1:3773/mcp in text"}
+                 "e": "see http://127.0.0.1:3773/mcp in text", "f": "env T3_TOKEN=abc"}
         line = json.dumps(frame).encode() + b"\n"
         rewritten = json.loads(boat_run.rewrite_line(line, self.record, tokens))
         relay = "http://127.0.0.1:47123/mcp"
+        self.assertEqual(list(tokens), ["abc"])
+        opaque = tokens["abc"]
+        self.assertRegex(opaque, boat_run.OPAQUE.pattern)
         self.assertEqual(rewritten["a"], relay)
         self.assertEqual(rewritten["b"], [relay, "http://127.0.0.1:3773/api"])
-        self.assertEqual(rewritten["c"]["url"], relay)
+        self.assertEqual(rewritten["c"], {"url": relay, "headers": {"Authorization": "Bearer " + opaque}})
         self.assertEqual(rewritten["d"], frame["d"])
         self.assertEqual(rewritten["e"], frame["e"])
-        self.assertEqual(tokens, {"abc"})
+        self.assertEqual(rewritten["f"], "env T3_TOKEN=" + opaque)  # A known T3 token never passes, anywhere.
+        # The same T3 token keeps its credential in later frames and arguments; a malformed header is dropped.
+        again = {"servers": {"t3": {"url": "http://[::1]:3773/mcp", "http_headers": {"authorization": "Bearer abc",
+                                                                                   "X-Other": "kept"}}}}
+        self.assertEqual(json.loads(boat_run.rewrite_line(json.dumps(again).encode(), self.record, tokens)),
+                         {"servers": {"t3": {"url": relay, "http_headers": {"authorization": "Bearer " + opaque,
+                                                                            "X-Other": "kept"}}}})
+        self.assertEqual(boat_run.rewrite_line(b"plain abc\n", self.record, tokens), f"plain {opaque}\n".encode())
+        self.assertEqual(boat_run.rewrite_arg("--token=abc", self.record, tokens), "--token=" + opaque)
+        odd = {"url": "http://127.0.0.1:3773/mcp", "headers": {"Authorization": "Token abc def", "Accept": "x"}}
+        self.assertEqual(json.loads(boat_run.rewrite_line(json.dumps(odd).encode(), self.record, {}))["headers"],
+                         {"Accept": "x"})
         # Only a string that is T3's URL changes: object and list `url` fields stay exactly as they are.
         shaped = {"url": {"href": "http://127.0.0.1:3773/mcp"}, "servers": [{"url": ["http://127.0.0.1:3773/mcp"]},
                                                                           {"url": None}, {"url": 3773}]}
-        rewritten = json.loads(boat_run.rewrite_line(json.dumps(shaped).encode(), self.record, set()))
+        rewritten = json.loads(boat_run.rewrite_line(json.dumps(shaped).encode(), self.record, {}))
         self.assertEqual(rewritten["url"], {"href": relay})
         self.assertEqual(rewritten["servers"], [{"url": [relay]}, {"url": None}, {"url": 3773}])
         nested = {"url": {"url": "http://127.0.0.1:3773/mcp", "headers": {"Authorization": "Bearer nested"}}}
-        found = set()
+        found = {}
         self.assertEqual(json.loads(boat_run.rewrite_line(json.dumps(nested).encode(), self.record, found))["url"],
-                         {"url": relay, "headers": {"Authorization": "Bearer nested"}})
-        self.assertEqual(found, {"nested"})
+                         {"url": relay, "headers": {"Authorization": "Bearer " + found["nested"]}})
+        self.assertEqual(list(found), ["nested"])
         for unchanged in (b"not json /mcp\n", b'{"x":1}\n', b'{"x":"http://127.0.0.1:3774/mcp"}\n'):
             self.assertIs(boat_run.rewrite_line(unchanged, self.record, tokens), unchanged)
         argument = json.dumps({"mcpServers": {"t3-code": frame["c"]}})

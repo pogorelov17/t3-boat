@@ -3,9 +3,20 @@
 One relay runs per run, on this server, started by `boat-worker start` or by the run's first provider process. It
 holds the run's only reverse forward (`boat forward --reverse`), so any number of concurrent provider processes and
 T3 provider probes of the run share it instead of competing for one VM port. The forward ends at a loopback proxy
-that accepts exactly one path, `/mcp`, and only requests whose bearer token T3 issued to a provider process of this
-run (registered by bin/boat-provider over the run's private control socket before the frame that carries it
-reaches the VM). It forwards nothing else of T3 and never reads a path the VM sends.
+that accepts exactly one path, `/mcp`. It forwards nothing else of T3 and never reads a path the VM sends.
+
+Credentials. T3 issues each provider session an MCP token that can act on the whole T3 server. That token stays on
+this server: bin/boat-provider hands the VM an opaque credential of its own process instead and registers the pair
+with this relay over the run's private control socket, which identifies the registering process by its kernel
+credentials, not by what it claims. A request needs exactly one `Authorization: Bearer <opaque>` header naming a
+credential of a live provider process of this run; the relay then sends T3 that process's own T3 token, and no
+other client header but the MCP protocol ones. MCP session IDs are opaque per credential too, so the VM can neither
+name nor continue another session.
+
+Authority. A worker acts only on its own thread. The relay answers `initialize`, `ping`, the protocol
+notifications and `tools/list` (whose result lists only the tools below), and passes `tools/call` only for
+`request_secret` and `send_to_user` with their documented arguments; both act on the caller's own thread and name
+no other thread, project or machine. Every other method or tool is refused here, before T3 sees it.
 
 `request_secret` with `delivery: "file"` (or a pasted `value`) makes T3 write one delivery file here and return
 its path. The proxy holds that result, copies exactly that file to the same path on this run's VM, atomically,
@@ -16,9 +27,12 @@ tool error instead of a path that does not exist on its VM.
 import http.client
 import json
 import os
+import re
+import secrets
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -28,9 +42,21 @@ from pathlib import Path
 
 import boat_run
 
-HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
-       "transfer-encoding", "host", "content-length"}
 SECRET_TOOL = "request_secret"
+# The tools a worker may call, each with the arguments T3 0.1.11 documents for it. Both act on the calling thread.
+ALLOWED_TOOLS = {
+    SECRET_TOOL: {"label", "reason", "url", "placeholder", "delivery", "value", "timeoutMs", "clientRequestId"},
+    "send_to_user": {"message"},
+}
+ALLOWED_METHODS = {"initialize", "ping", "tools/list", "tools/call"}
+ALLOWED_NOTIFICATIONS = {"notifications/initialized", "notifications/cancelled", "notifications/progress"}
+# Client headers T3 receives; everything else the VM sends (cookies, forwarding headers, a second Authorization)
+# stays here. Authorization and Mcp-Session-Id are set by the relay.
+FORWARDED = {"content-type", "accept", "mcp-protocol-version", "last-event-id"}
+DROPPED_RESPONSE = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+                    "transfer-encoding", "content-length", "set-cookie", "mcp-session-id", "www-authenticate"}
+SESSION = re.compile(r"t3s_[A-Za-z0-9_-]{32}")
+UPSTREAM_SESSION = re.compile(r"[\x21-\x7e]{1,1024}")
 MAX_BODY = 16 << 20
 
 
@@ -43,48 +69,139 @@ def log(folder, message):
         pass
 
 
-class Tokens:
-    """Bearer tokens of the run's live provider processes, each owned by one process ID."""
+class Credentials:
+    """Opaque credentials of the run's live provider processes, each mapped to that process's T3 token.
+
+    An owner is a process incarnation (boat_run.identity): a credential dies with its process, and a later process
+    that reuses the PID never inherits it. Each credential has its own MCP sessions, also under opaque IDs.
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.owners = {}
+        self.owners = {}  # (pid, start, boot) -> set of opaque credentials
+        self.upstream = {}  # opaque credential -> T3 token
+        self.sessions = {}  # opaque credential -> {opaque session ID: T3 session ID}
 
-    def register(self, owner, tokens):
+    def register(self, owner, mapping):
+        key = (owner["pid"], owner["start"], owner["boot"])
         with self.lock:
-            self.owners.setdefault(owner, set()).update(tokens)
+            for opaque, token in mapping.items():
+                if opaque in self.upstream and opaque not in self.owners.get(key, ()):
+                    return False  # Another process's credential.
+            for opaque, token in mapping.items():
+                self.upstream[opaque] = token
+                self.sessions.setdefault(opaque, {})
+                self.owners.setdefault(key, set()).add(opaque)
+        return True
 
     def release(self, owner):
         with self.lock:
-            self.owners.pop(owner, None)
+            self._drop((owner["pid"], owner["start"], owner["boot"]))
+
+    def _drop(self, key):
+        for opaque in self.owners.pop(key, ()):
+            self.upstream.pop(opaque, None)
+            self.sessions.pop(opaque, None)
 
     def prune(self):
         with self.lock:
-            for owner in list(self.owners):
-                try:
-                    os.kill(owner, 0)
-                except ProcessLookupError:
-                    self.owners.pop(owner, None)
-                except PermissionError:
-                    pass
+            for key in list(self.owners):
+                if not boat_run.same_process({"pid": key[0], "start": key[1], "boot": key[2]}):
+                    self._drop(key)
 
-    def allowed(self, token):
+    def token(self, opaque):
         with self.lock:
-            return any(token in tokens for tokens in self.owners.values())
+            return self.upstream.get(opaque)
+
+    def session_in(self, opaque, session):
+        """The T3 session behind an opaque session ID this credential was given, else None."""
+        with self.lock:
+            return self.sessions.get(opaque, {}).get(session)
+
+    def session_out(self, opaque, upstream):
+        """The opaque session ID that stands for T3's session `upstream` towards this credential."""
+        with self.lock:
+            sessions = self.sessions.get(opaque)
+            if sessions is None:
+                return None
+            for mine, theirs in sessions.items():
+                if theirs == upstream:
+                    return mine
+            mine = "t3s_" + secrets.token_urlsafe(24)
+            sessions[mine] = upstream
+            return mine
+
+    def end_session(self, opaque, session):
+        with self.lock:
+            self.sessions.get(opaque, {}).pop(session, None)
 
 
-def secret_calls(body):
-    """JSON-RPC ids of the `request_secret` tool calls in one request body (a message or a batch)."""
+def error(message_id, code, text):
+    return {"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": text}}
+
+
+def failed(message_id, text):
+    return {"jsonrpc": "2.0", "id": message_id,
+            "result": {"isError": True, "content": [{"type": "text", "text": text}]}}
+
+
+def review(message):
+    """(allowed, reply, kind) for one client JSON-RPC message. `reply` answers a refused request with an ID;
+    `kind` is "secret" or "tools" when the response to an allowed request must be settled or filtered."""
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return False, None, None
+    message_id = message.get("id")
+    has_id = isinstance(message_id, (str, int)) and not isinstance(message_id, bool)
+    method = message.get("method")
+    if method is None:
+        # A response to a request T3 sent the client.
+        return has_id and ("result" in message or "error" in message), None, None
+    if not isinstance(method, str):
+        return False, None, None
+    if not has_id:
+        return method in ALLOWED_NOTIFICATIONS, None, None
+    if method not in ALLOWED_METHODS:
+        return False, error(message_id, -32601, f"T3 Boat: {method} is not available to a Boat worker"), None
+    if method == "tools/list":
+        return True, None, "tools"
+    if method != "tools/call":
+        return True, None, None
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    arguments = params.get("arguments", {}) if isinstance(params, dict) else None
+    if name not in ALLOWED_TOOLS:
+        return False, failed(message_id, f"T3 Boat: the tool {name!r} is not available to a Boat worker; it may "
+                                         "only use request_secret and send_to_user for its own thread"), None
+    if not isinstance(arguments, dict) or not set(arguments) <= ALLOWED_TOOLS[name]:
+        return False, failed(message_id, f"T3 Boat: {name} was called with arguments a Boat worker may not "
+                                         "pass"), None
+    return True, None, "secret" if name == SECRET_TOOL else None
+
+
+def review_body(body):
+    """(forward, refusal, kinds): whether a POST body may reach T3; else the refusal body (or None for a bare 403);
+    and the response kinds to apply by JSON-RPC ID."""
     try:
         message = json.loads(body)
-    except ValueError:
-        return set()
-    ids = set()
-    for item in message if isinstance(message, list) else [message]:
-        if (isinstance(item, dict) and item.get("method") == "tools/call" and isinstance(item.get("params"), dict)
-                and item["params"].get("name") == SECRET_TOOL and isinstance(item.get("id"), (str, int))):
-            ids.add(json.dumps(item["id"]))
-    return ids
+    except (ValueError, UnicodeDecodeError):
+        return False, None, {}
+    batch = isinstance(message, list)
+    items = message if batch else [message]
+    if not items:
+        return False, None, {}
+    reviewed = [review(item) for item in items]
+    if all(allowed for allowed, _, _ in reviewed):
+        return True, None, {json.dumps(item["id"]): kind for item, (_, _, kind) in zip(items, reviewed) if kind}
+    replies = []
+    for item, (allowed, reply, _) in zip(items, reviewed):
+        if reply is None and isinstance(item, dict) and isinstance(item.get("id"), (str, int)) \
+                and "method" in item:
+            reply = error(item["id"], -32600, "T3 Boat: refused with another request of this batch")
+        if reply is not None:
+            replies.append(reply)
+    if not replies:
+        return False, None, {}
+    return False, replies if batch else replies[0], {}
 
 
 def result_file(result):
@@ -105,9 +222,25 @@ def result_file(result):
     return None
 
 
-def failed(message_id, text):
-    return {"jsonrpc": "2.0", "id": message_id,
-            "result": {"isError": True, "content": [{"type": "text", "text": text}]}}
+def filter_tools(message):
+    """A tools/list response that lists only the tools a worker may call."""
+    result = message.get("result") if isinstance(message, dict) else None
+    if isinstance(result, dict) and isinstance(result.get("tools"), list):
+        result["tools"] = [tool for tool in result["tools"]
+                           if isinstance(tool, dict) and tool.get("name") in ALLOWED_TOOLS]
+    return message
+
+
+def peer(connection):
+    """The process at the other end of a Unix socket, from the kernel: its identity, or None."""
+    try:
+        pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                                 struct.calcsize("3i")))
+    except (OSError, AttributeError):
+        return None
+    if uid != os.getuid():
+        return None
+    return boat_run.identity(pid)
 
 
 class Relay:
@@ -116,7 +249,7 @@ class Relay:
         self.base = base
         self.folder = boat_run.run_dir(vm, base)
         self.record = boat_run.load(vm, base)
-        self.tokens = Tokens()
+        self.credentials = Credentials()
         self.deliver = deliver or self.copy_to_vm
         self.stopping = threading.Event()
         self.forward = None
@@ -148,13 +281,16 @@ class Relay:
         log(self.folder, f"delivered secret file {os.path.basename(path)} to {self.vm}")
         return message
 
-    def settle_body(self, body, content_type, ids):
-        """The response body with every matching request_secret result settled, in its original framing."""
+    def settle_body(self, body, content_type, kinds):
+        """The response body with request_secret results settled and tool lists filtered, in its own framing."""
         def handle(message):
             if isinstance(message, list):
                 return [handle(item) for item in message]
-            if isinstance(message, dict) and json.dumps(message.get("id")) in ids:
+            kind = kinds.get(json.dumps(message.get("id"))) if isinstance(message, dict) else None
+            if kind == "secret":
                 return self.settle(message)
+            if kind == "tools":
+                return filter_tools(message)
             return message
 
         if content_type.startswith("text/event-stream"):
@@ -194,6 +330,14 @@ class Relay:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def answer(self, value):
+                data = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def body(self):
                 if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
                     chunks, total = [], 0
@@ -213,20 +357,49 @@ class Relay:
                     raise ValueError("body too large")
                 return self.rfile.read(length) if length else b""
 
+            def credential(self):
+                """The caller's opaque credential: exactly one canonical bearer header naming a live one."""
+                values = self.headers.get_all("Authorization") or []
+                if len(values) != 1:
+                    return None
+                match = re.fullmatch(r"Bearer (t3b_[A-Za-z0-9_-]{43})", values[0])
+                if match is None or relay.credentials.token(match.group(1)) is None:
+                    return None
+                return match.group(1)
+
             def relay(self):
                 if self.path != "/mcp":
                     return self.deny(404)
-                authorization = self.headers.get("Authorization", "")
-                if not authorization.startswith("Bearer ") or not relay.tokens.allowed(authorization[7:]):
+                opaque = self.credential()
+                if opaque is None:
                     return self.deny(403)
+                sessions = self.headers.get_all("Mcp-Session-Id") or []
+                upstream_session = None
+                if len(sessions) > 1:
+                    return self.deny(400)
+                if sessions:
+                    upstream_session = relay.credentials.session_in(opaque, sessions[0])
+                    if upstream_session is None:
+                        return self.deny(404)  # MCP: an unknown session; the client starts a new one.
                 try:
                     body = self.body()
                 except ValueError:
                     return self.deny(413)
-                ids = secret_calls(body) if self.command == "POST" else set()
-                upstream = http.client.HTTPConnection("127.0.0.1", relay.record["t3_port"], timeout=None)
-                headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+                kinds = {}
+                if self.command == "POST":
+                    forward, refusal, kinds = review_body(body)
+                    if not forward:
+                        log(relay.folder, "refused an MCP request a Boat worker may not make")
+                        return self.answer(refusal) if refusal is not None else self.deny(403)
+                token = relay.credentials.token(opaque)
+                if token is None:
+                    return self.deny(403)
+                headers = {k: v for k, v in self.headers.items() if k.lower() in FORWARDED}
                 headers["Host"] = f"127.0.0.1:{relay.record['t3_port']}"
+                headers["Authorization"] = "Bearer " + token
+                if upstream_session is not None:
+                    headers["Mcp-Session-Id"] = upstream_session
+                upstream = http.client.HTTPConnection("127.0.0.1", relay.record["t3_port"], timeout=None)
                 try:
                     upstream.request(self.command, "/mcp", body=body if self.command == "POST" else None,
                                      headers=headers)
@@ -234,9 +407,16 @@ class Relay:
                 except OSError:
                     return self.deny(502)
                 try:
-                    kept = [(k, v) for k, v in response.getheaders() if k.lower() not in HOP]
-                    if ids:
-                        data = relay.settle_body(response.read(), response.getheader("Content-Type", ""), ids)
+                    kept = [(k, v) for k, v in response.getheaders() if k.lower() not in DROPPED_RESPONSE]
+                    issued = response.getheader("Mcp-Session-Id")
+                    if issued is not None and UPSTREAM_SESSION.fullmatch(issued):
+                        mine = relay.credentials.session_out(opaque, issued)
+                        if mine is not None:
+                            kept.append(("Mcp-Session-Id", mine))
+                    if self.command == "DELETE" and sessions and response.status < 300:
+                        relay.credentials.end_session(opaque, sessions[0])
+                    if kinds:
+                        data = relay.settle_body(response.read(), response.getheader("Content-Type", ""), kinds)
                         self.send_response(response.status, response.reason)
                         for key, value in kept:
                             self.send_header(key, value)
@@ -279,18 +459,24 @@ class Relay:
 
         class Control(socketserver.StreamRequestHandler):
             def handle(self):
+                owner = peer(self.connection)
                 for line in self.rfile:
                     try:
                         request = json.loads(line)
                         op = request.get("op")
                         if op == "register":
-                            tokens = request.get("tokens", [])
-                            if not isinstance(request.get("owner"), int) or not all(
-                                    isinstance(t, str) and t for t in tokens):
+                            mapping = request.get("credentials")
+                            if owner is None or not isinstance(mapping, dict) or not mapping or not all(
+                                    isinstance(o, str) and boat_run.OPAQUE.fullmatch(o) and isinstance(t, str)
+                                    and boat_run.BEARER.fullmatch("Bearer " + t) and not boat_run.OPAQUE.fullmatch(t)
+                                    for o, t in mapping.items()):
                                 raise ValueError
-                            relay.tokens.register(request["owner"], tokens)
+                            if not relay.credentials.register(owner, mapping):
+                                raise ValueError
                         elif op == "release":
-                            relay.tokens.release(request.get("owner"))
+                            if owner is None:
+                                raise ValueError
+                            relay.credentials.release(owner)
                         elif op != "ping":
                             raise ValueError
                         reply = {"ok": True, "port": relay.proxy.server_address[1]}
@@ -365,7 +551,7 @@ class Relay:
                     if self.forward is not None:
                         log(self.folder, f"reverse forward exited with status {self.forward.returncode}; restarting")
                     self.start_forward()
-                self.tokens.prune()
+                self.credentials.prune()
                 self.stopping.wait(2)
         finally:
             self.close()

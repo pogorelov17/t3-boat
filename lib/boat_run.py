@@ -14,6 +14,7 @@ session token T3 issued to one of that run's provider processes.
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 from datetime import datetime, timezone
@@ -132,6 +133,34 @@ def providers(vm, base=None):
     return alive
 
 
+def boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def identity(pid):
+    """One process incarnation: its PID, its start time (clock ticks after boot) and the boot it belongs to. None
+    when no such process runs. A PID can be reused; an identity cannot, so only an identity is ever trusted."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        start = int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+    boot = boot_id()
+    return {"pid": pid, "start": start, "boot": boot} if boot else None
+
+
+def same_process(record):
+    """Whether the incarnation `record` names (an identity dict) is still running. A bare PID never matches."""
+    return (isinstance(record, dict) and isinstance(record.get("pid"), int)
+            and identity(record["pid"]) == {"pid": record["pid"], "start": record.get("start"),
+                                            "boot": record.get("boot")})
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -246,70 +275,130 @@ def mcp_urls(port):
     return {f"http://{host}:{port}/mcp" for host in ("127.0.0.1", "localhost", "[::1]")}
 
 
-def rewrite(value, record, tokens):
-    """Point every T3 MCP URL in a decoded JSON value at the run's relay on the VM; collect their tokens.
+# The credential a provider process on the VM presents to the relay instead of T3's own MCP token. The relay keeps
+# the mapping; T3's token never leaves this server.
+OPAQUE = re.compile(r"t3b_[A-Za-z0-9_-]{43}")
+BEARER = re.compile(r"Bearer ([\x21-\x7e]{1,4096})")
+
+
+def new_credential():
+    return "t3b_" + secrets.token_urlsafe(32)
+
+
+def rewrite(value, record, credentials):
+    """Point every T3 MCP URL in a decoded JSON value at the run's relay on the VM, and swap T3's credential.
 
     T3 hands a provider process its MCP endpoint and bearer token in a JSON frame (Codex `thread/start`, the
-    Claude `mcp_set_servers` request) or an argument. Only a string equal to T3's own `/mcp` URL is changed.
+    Claude `mcp_set_servers` request) or an argument. Only a string equal to T3's own `/mcp` URL is changed; other
+    shapes of a `url` field are kept. The `Authorization` header of such an MCP server becomes an opaque credential
+    of this provider process (`credentials` maps T3's token to it, and the relay maps it back), and any other
+    occurrence of a known T3 token is replaced by its opaque credential too, so T3's token never reaches the VM. A
+    header that is not a plain `Bearer` token is removed, so the VM gets no T3 credential it cannot use.
     """
     sources = mcp_urls(record["t3_port"])
     relay = f"http://127.0.0.1:{record['remote_port']}/mcp"
     changed = False
 
+    def is_source(item):
+        return isinstance(item, str) and item in sources
+
+    def swap_headers(server):
+        nonlocal changed
+        for key in ("headers", "http_headers"):
+            headers = server.get(key)
+            if not isinstance(headers, dict):
+                continue
+            for name in [name for name in headers if isinstance(name, str) and name.lower() == "authorization"]:
+                header = headers[name]
+                match = BEARER.fullmatch(header) if isinstance(header, str) else None
+                if match is None:
+                    del headers[name]
+                else:
+                    token = match.group(1)
+                    if not OPAQUE.fullmatch(token):
+                        token = credentials.setdefault(token, new_credential())
+                    headers[name] = "Bearer " + token
+                changed = True
+
     def walk(node):
         nonlocal changed
         if isinstance(node, dict):
-            if isinstance(node.get("url"), str) and node["url"] in sources:
+            if is_source(node.get("url")):
                 node["url"] = relay
                 changed = True
-                for key in ("headers", "http_headers"):
-                    headers = node.get(key)
-                    if isinstance(headers, dict):
-                        for name, header in headers.items():
-                            if name.lower() == "authorization" and isinstance(header, str) \
-                                    and header.startswith("Bearer ") and len(header) > 7:
-                                tokens.add(header[7:])
+                swap_headers(node)
             for key, item in node.items():
-                if isinstance(item, str) and item in sources:
+                if is_source(item):
                     node[key] = relay
                     changed = True
                 else:
                     walk(item)
         elif isinstance(node, list):
             for index, item in enumerate(node):
-                if isinstance(item, str) and item in sources:
+                if is_source(item):
                     node[index] = relay
                     changed = True
                 else:
                     walk(item)
 
+    def scrub(node):
+        """Replace every remaining occurrence of a known T3 token, in any string, by its opaque credential."""
+        nonlocal changed
+        items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+        for key, item in list(items):
+            if isinstance(item, str):
+                clean = scrub_text(item, credentials)
+                if clean != item:
+                    node[key] = clean
+                    changed = True
+            else:
+                scrub(item)
+
     walk(value)
+    if credentials:
+        scrub(value)
     return changed
 
 
-def rewrite_line(line, record, tokens):
+def scrub_text(text, credentials):
+    for token, opaque in credentials.items():
+        if token in text:
+            text = text.replace(token, opaque)
+    return text
+
+
+def carries(data, credentials):
+    """Whether `data` (bytes) may name T3's MCP endpoint or contain a known T3 token, so it must be decoded."""
+    return b"/mcp" in data or any(token.encode() in data for token in credentials)
+
+
+def rewrite_line(line, record, credentials):
     """One newline-delimited frame from T3 to the provider, rewritten when it names T3's MCP endpoint."""
-    if b"/mcp" not in line:
+    if not carries(line, credentials):
         return line
     try:
         value = json.loads(line)
     except ValueError:
-        return line
-    if not rewrite(value, record, tokens):
+        value = None
+    if value is None or not rewrite(value, record, credentials):
+        if any(token.encode() in line for token in credentials):
+            # Not JSON, yet it holds T3's token: never pass it on as it is.
+            return scrub_text(line.decode("utf-8", "replace"), credentials).encode()
         return line
     return json.dumps(value, separators=(",", ":")).encode() + (b"\n" if line.endswith(b"\n") else b"")
 
 
-def rewrite_arg(arg, record, tokens):
+def rewrite_arg(arg, record, credentials):
     if arg in mcp_urls(record["t3_port"]):
         return f"http://127.0.0.1:{record['remote_port']}/mcp"
-    if "/mcp" not in arg or not arg.lstrip().startswith(("{", "[")):
-        return arg
-    try:
-        value = json.loads(arg)
-    except ValueError:
-        return arg
-    return json.dumps(value, separators=(",", ":")) if rewrite(value, record, tokens) else arg
+    if "/mcp" in arg and arg.lstrip().startswith(("{", "[")):
+        try:
+            value = json.loads(arg)
+        except ValueError:
+            value = None
+        if value is not None and rewrite(value, record, credentials):
+            return json.dumps(value, separators=(",", ":"))
+    return scrub_text(arg, credentials)
 
 
 def provider_command(record, args, cwd, environ):
