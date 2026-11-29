@@ -5,6 +5,7 @@ T3 0.1.11 and real provider flows are exercised separately (see docs/native-work
 """
 import contextlib
 import http.client
+import io
 import json
 import os
 import re
@@ -947,7 +948,7 @@ class StartStopTests(NativeBase):
             scripts.append(stdin)
             return ""
 
-        printed = []
+        printed = self.printed = []  # Everything start printed, also to stderr: kept when the start fails.
         with patch.object(worker, "create_vm", return_value=("bx_run", None)), \
                 patch.object(worker, "output", side_effect=output), \
                 patch.object(worker.boat_relay, "ensure") as ensure, \
@@ -2209,6 +2210,113 @@ class StartStopTests(NativeBase):
             worker.stop("bx_run")
         self.assertEqual(calls, [("bx_run", "bdop_1")])
         self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    NO_PROOF = {"pending": ("pending", {}), "failed": ("failed", {}), "unknown": ("cancelled", {}),
+                "spelled otherwise": ("Completed", {}), "another VM": ("completed", {"vm": "bx_other"}),
+                "another kind": ("completed", {"kind": "snapshot"}),
+                "another operation": ("completed", {"id": "bdop_2"}), "no such operation": (None, {})}
+
+    def start_released_meanwhile(self, deletion):
+        """Start a run whose catalog query fails after a stop saved it released, with `deletion` (its time added) as
+        the confirmation. Returns the warnings the start printed and the saved record's evidence before the rollback."""
+        self.apply("codex")
+        self.driver = "codex"
+        (self.boat / "calls").unlink(missing_ok=True)
+        boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+        seen = {}
+
+        def released_then_failed(record):
+            at = boat_run.now()
+            boat_run.save(dict(record, state="deleted", ended=at, retirement={"status": "done", "at": at,
+                                                                                "problems": []},
+                               deletion=dict(deletion, at=at)))
+            seen["before"] = self.evidence()
+            self.assertTrue(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+            raise RuntimeError("catalog interrupted")
+
+        with patch.object(worker, "discover", side_effect=released_then_failed), \
+                self.assertRaisesRegex(RuntimeError, "^catalog interrupted$"):  # The start's own failure.
+            self.start("maker")
+        return "\n".join(line for line in self.printed if line.startswith("Warning")), seen["before"]
+
+    def test_a_failed_start_counts_a_release_by_an_earlier_confirmation_only_on_boat_proof(self):
+        # A stop released the run while it started, by a confirmation in the shape an earlier version recorded (no
+        # evidence: also what a pending record becomes when only its status is flipped). The rollback must verify
+        # that operation by its ID, as a stop does, before it treats the run as released and removes the instance.
+        earlier = {"status": "confirmed", "operation": "bdop_1"}
+        for case, (status, answer) in self.NO_PROOF.items():
+            with self.subTest(boat=case):
+                shutil.rmtree(self.boat / "ops", ignore_errors=True)
+                if status is not None:
+                    self.boat_operation("bdop_1", status, **answer)
+                warned, before = self.start_released_meanwhile(earlier)
+                self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]])  # No new deletion.
+                self.assertEqual(self.evidence(), before)  # The record is left exactly as it was.
+                self.assertIn("boat-bx_run", self.settings()["providerInstances"])  # So is the instance.
+                self.assertRegex(warned, r"bx_run.*not rolled back.*bdop_1")
+                self.assertIn("boat-worker stop bx_run", warned)
+        with self.subTest(boat="completed"):
+            shutil.rmtree(self.boat / "ops", ignore_errors=True)
+            self.boat_operation("bdop_1", "completed")
+            warned, _ = self.start_released_meanwhile(earlier)
+            self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]])
+            self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
+            record = boat_run.load("bx_run")
+            self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"],
+                              record["deletion"]["evidence"]), ("deleted", "confirmed", "bdop_1", "operation"))
+            self.assertEqual(warned, "")
+        # A confirmation this server recorded with its evidence is proof already: no query, normal cleanup.
+        for evidence, operation in (("operation", "bdop_1"), ("absent", None)):
+            with self.subTest(fast_path=evidence):
+                shutil.rmtree(self.boat / "ops", ignore_errors=True)
+                warned, before = self.start_released_meanwhile(
+                    {"status": "confirmed", "operation": operation, "previous": [], "evidence": evidence})
+                self.assertEqual(self.boat_deletion_calls(), [])
+                self.assertEqual(self.evidence(), before)
+                self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
+                self.assertEqual(warned, "")
+
+    def listed_and_checked(self):
+        """`boat-worker list` as printed, and the exit status of the e2e release check run on that very output."""
+        listing = io.StringIO()
+        with contextlib.redirect_stdout(listing):
+            worker.list_runs()
+        path = self.home / "list"
+        path.write_text(listing.getvalue())
+        check = subprocess.run([sys.executable, str(ROOT / "tests/native_e2e/checks.py"), "released", str(path), "0",
+                                "bx_run"], capture_output=True, text=True)
+        (row,) = listing.getvalue().splitlines()
+        return row.split("\t"), check.returncode
+
+    def test_the_list_and_the_release_check_tell_an_unverified_earlier_confirmation_from_a_proven_deletion(self):
+        for name in ("confirmed", "released"):
+            with self.subTest(saved=name):
+                (self.boat / "calls").unlink(missing_ok=True)
+                shutil.rmtree(self.boat / "ops", ignore_errors=True)
+                self.historical(name)
+                columns, status = self.listed_and_checked()
+                self.assertEqual(columns[-1], "deletion-unverified:bdop_1")  # Not `deleted:bdop_1`.
+                self.assertEqual(status, 1)
+                self.assertEqual(self.boat_deletion_calls(), [])  # Listing asks Boat nothing.
+                # A stop with Boat still reporting the operation pending changes nothing, so neither does the list.
+                self.boat_operation("bdop_1", "pending")
+                with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "bdop_1"):
+                    worker.stop("bx_run")
+                self.assertEqual(self.listed_and_checked(), (columns, 1))
+                # Once Boat reports it completed, the stop records the evidence and the row is a proven deletion.
+                self.boat_operation("bdop_1", "completed")
+                with patch("builtins.print"):
+                    worker.stop("bx_run")
+                columns, status = self.listed_and_checked()
+                self.assertEqual(columns[1:2] + columns[-2:], ["deleted", "retired", "deleted:bdop_1"])
+                self.assertEqual(status, 0)
+                self.assertEqual(self.boat_deletion_calls(), [["deletion", "status", "bdop_1"]] * 2)
+        # Confirmations this server recorded with their evidence keep their rows.
+        at = boat_run.now()
+        record = boat_run.load("bx_run")
+        boat_run.save(dict(record, deletion={"status": "confirmed", "operation": None, "at": at, "previous": [],
+                                             "evidence": "absent"}))
+        self.assertEqual(self.listed_and_checked()[0][-1], "deleted:vm-absent")
 
     @staticmethod
     def corruptions(record):

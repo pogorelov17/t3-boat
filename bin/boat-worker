@@ -816,6 +816,17 @@ def released(record):
     return False
 
 
+def verify_release(record):
+    """Prove, before a release counts a run its saved record names released (state deleted), that the record shows it:
+    a stop and a failed start's rollback decide this alike. A confirmation recorded with its evidence counts as it
+    is, as does a release recorded before runs held their retirement and deletion (it holds neither). A confirmation an
+    earlier version recorded without its evidence counts only once Boat reports that operation completed for this VM
+    (confirm_earlier, which then records the evidence); otherwise this raises RuntimeError, having changed nothing and
+    requested no deletion."""
+    if boat_run.earlier_confirmation(record.get("deletion")):
+        confirm_earlier(record)
+
+
 def roll_back(record, saved=True):
     """Undo a start that failed after its VM was created. The VM is deleted, and the deletion confirmed, even when
     the local cleanup fails; whatever is left is recorded for `boat-worker stop VM`. Never raises.
@@ -848,8 +859,15 @@ def roll_back(record, saved=True):
             not_rolled_back(vm, error)
             return
         if record.get("state") == "deleted":
-            # Released meanwhile by `boat-worker stop`. The instance, which this start may have enabled since, is
-            # removed: the start never handed out its delegation target.
+            # Released meanwhile by `boat-worker stop`. Once that release is proven, the instance, which this start
+            # may have enabled since, is removed: the start never handed out its delegation target. Unproven, the
+            # record and the instance stay as they are, for `boat-worker stop`.
+            try:
+                verify_release(record)
+            except RuntimeError as error:
+                print(f"Warning: the start of {vm} failed and was not rolled back: its saved record names it released, "
+                      f"but that is not proven ({error}). Its provider instance was left as it is.", file=sys.stderr)
+                return
             try:
                 boat_run.remove_instance(record)
             except Exception as error:
@@ -998,8 +1016,7 @@ def stop(vm):
 def release(record):
     vm = record["vm"]
     if record.get("state") == "deleted":
-        if boat_run.earlier_confirmation(record.get("deletion")):
-            confirm_earlier(record)  # Raises, changing nothing, unless Boat reports that operation completed.
+        verify_release(record)  # Raises, changing nothing, unless the record proves the release.
         print(f"{vm} was already released (deletion {(record.get('deletion') or {}).get('operation')})")
         return
     problems = []
@@ -1033,7 +1050,10 @@ def list_runs():
         columns = [str(record.get(key) or "-") for key in
                    ("vm", "state", "instance", "provider", "model", "effort", "role")]
         columns.append({"done": "retired", "failed": "retirement-failed"}.get(retirement, "-"))
-        columns.append("deleted:" + (deletion.get("operation") or "vm-absent") if deletion.get("status") == "confirmed"
+        # Read-only: a confirmation an earlier version recorded without its evidence is shown as unverified until a
+        # stop has Boat's proof for it (confirm_earlier), never as a deletion.
+        columns.append(f"deletion-unverified:{deletion['operation']}" if boat_run.earlier_confirmation(deletion)
+                       else "deleted:" + (deletion.get("operation") or "vm-absent") if deletion.get("status") == "confirmed"
                        else f"deletion-{deletion['status']}" if deletion.get("status") else "-")
         print("\t".join(columns))
 
