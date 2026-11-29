@@ -1045,6 +1045,10 @@ def list_runs():
     if not rows:
         print("No native Boat worker runs on this server.")
     for record in rows:
+        if boat_run.record_problem(record):
+            # load() verified the VM identifier. Other fields cannot establish release.
+            print(record["vm"], "invalid-record", *(["-"] * 7), sep="\t")
+            continue
         retirement = (record.get("retirement") or {}).get("status")
         deletion = record.get("deletion") or {}
         columns = [str(record.get(key) or "-") for key in

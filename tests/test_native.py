@@ -2288,6 +2288,28 @@ class StartStopTests(NativeBase):
         (row,) = listing.getvalue().splitlines()
         return row.split("\t"), check.returncode
 
+    def test_list_cannot_certify_a_record_rejected_by_stop(self):
+        self.historical("released")
+        self.boat_operation("bdop_1", "completed")
+        with patch("builtins.print"):
+            worker.stop("bx_run")
+        released = boat_run.load("bx_run")
+        self.assertEqual(self.listed_and_checked()[1], 0)
+        for name, changes in self.corruptions(released):
+            with self.subTest(corruption=name):
+                if changes.get("vm") != "bx_run":
+                    continue  # A mismatched VM is rejected by load(), before listing.
+                boat_run.save(changes)
+                self.assertIsNotNone(boat_run.record_problem(changes))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    worker.list_runs()
+                self.assertEqual(output.getvalue().split()[:2], ["bx_run", "invalid-record"])
+        damaged = dict(released["deletion"])
+        del damaged["evidence"]
+        boat_run.save(dict(released, deletion=damaged))
+        self.assertEqual(self.listed_and_checked()[1], 1)
+
     def test_the_list_and_the_release_check_tell_an_unverified_earlier_confirmation_from_a_proven_deletion(self):
         for name in ("confirmed", "released"):
             with self.subTest(saved=name):
