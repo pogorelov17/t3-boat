@@ -1319,6 +1319,88 @@ class StartStopTests(NativeBase):
         with self.assertRaisesRegex(RuntimeError, "not a Boat deletion operation"):
             worker.delete_check_vm("bx_run", "x; rm -rf /")
 
+    MISSING = object()
+
+    def boat_answer(self, status=MISSING, op="bdop_7", vm="bx_run", kind="sandbox"):
+        operation = {"id": op, "targetId": vm, "kind": kind}
+        if status is not self.MISSING:
+            operation["status"] = status
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps({"operation": operation}))
+
+    def test_only_boats_exact_failed_status_for_this_operation_and_vm_proves_a_deletion_failed(self):
+        # Blank, missing, differently spelled, future or non-text statuses prove nothing: the outcome stays
+        # unknown, the operation ID is still reported (so it is saved and resumed), and DeletionFailed, the one
+        # outcome that allows a new request, is never raised.
+        unknown = [self.MISSING, None, "", " ", "Failed", "FAILED", " failed", "failed\n", "failure", "error",
+                   "cancelled", "canceled", "rejected", "aborted", "queued", "deleting", "completed-with-errors",
+                   "x" * 5000, 0, 1, True, ["failed"], {"status": "failed"}]
+        for resume in (None, "bdop_7"):
+            for status in unknown:
+                with self.subTest(resume=resume, status=status), patch.object(worker.time, "sleep"), \
+                        patch.object(worker.subprocess, "run", side_effect=[self.boat_answer(status)]):
+                    seen = []
+                    with self.assertRaises(RuntimeError) as caught:
+                        worker.delete_check_vm("bx_run", resume, lambda *a: seen.append(a))
+                    self.assertNotIsInstance(caught.exception, worker.DeletionFailed)
+                    self.assertIn("bdop_7", str(caught.exception))
+                    self.assertIn("unknown", str(caught.exception))
+                    self.assertLess(len(str(caught.exception)), 600)
+                    self.assertEqual(seen, [("bdop_7", "unknown")])
+            # Boat's exact `failed`, for this operation of this VM: an authoritative failure.
+            with self.subTest(resume=resume, status="failed"), patch.object(worker.time, "sleep"), \
+                    patch.object(worker.subprocess, "run", side_effect=[self.boat_answer("pending"),
+                                                                        self.boat_answer("failed")]):
+                seen = []
+                with self.assertRaises(worker.DeletionFailed) as caught:
+                    worker.delete_check_vm("bx_run", resume, lambda *a: seen.append(a))
+                self.assertEqual((caught.exception.operation, caught.exception.status), ("bdop_7", "failed"))
+                self.assertEqual(seen, [("bdop_7", "pending"), ("bdop_7", "failed")])
+        # `failed` for another operation, another VM or another kind identifies nothing: no ID is reported at all.
+        for answer, resume in ((self.boat_answer("failed", op="bdop_8"), "bdop_7"),
+                               (self.boat_answer("failed", vm="bx_other"), None),
+                               (self.boat_answer("failed", vm="bx_other"), "bdop_7"),
+                               (self.boat_answer("failed", kind="volume"), None),
+                               (self.boat_answer("failed", op="bdop_x;"), None)):
+            with self.subTest(answer=answer.stdout, resume=resume), \
+                    patch.object(worker.subprocess, "run", side_effect=[answer]):
+                seen = []
+                with self.assertRaisesRegex(RuntimeError, "unexpected deletion operation") as caught:
+                    worker.delete_check_vm("bx_run", resume, lambda *a: seen.append(a))
+                self.assertNotIsInstance(caught.exception, worker.DeletionFailed)
+                self.assertEqual(seen, [])
+
+    def test_an_unknown_deletion_status_keeps_its_operation_and_is_never_replayed(self):
+        # Against the Boat double: Boat answers the request with statuses that are not its exact `failed`. Each
+        # stop keeps the operation ID, resumes it by that ID, and never requests a second deletion; only Boat's
+        # later `completed` for that operation releases the run.
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        (self.boat / "delete-status").write_text("Failed")
+        with patch.object(worker.time, "sleep"), patch.object(worker.boat_relay, "stop"), patch("builtins.print"), \
+                patch("sys.stderr"), self.assertRaisesRegex(RuntimeError, "bdop_1.*unknown"):
+            worker.stop("bx_run")
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["deletion"]["status"], record["deletion"]["operation"]), ("unknown", "bdop_1"))
+        for later in ("", "cancelled", "FAILED"):
+            (self.boat / "ops" / "bdop_1.next").write_text(later)
+            with self.subTest(later=later), patch.object(worker.time, "sleep"), \
+                    patch.object(worker.boat_relay, "stop"), patch("builtins.print"), \
+                    self.assertRaisesRegex(RuntimeError, "bdop_1.*unknown"):
+                worker.stop("bx_run")
+            record = boat_run.load("bx_run")
+            self.assertEqual((record["deletion"]["status"], record["deletion"]["operation"], record["state"]),
+                             ("unknown", "bdop_1", "ended"))
+            self.assertEqual(record["deletion"]["previous"], [])
+        (self.boat / "ops" / "bdop_1.next").write_text("completed")
+        with patch.object(worker.time, "sleep"), patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(self.boat_calls("delete"), [["delete", "--yes", "bx_run"]])
+        self.assertEqual(self.boat_calls("deletion"), [["deletion", "status", "bdop_1"]] * 4)
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
+                         ("deleted", "confirmed", "bdop_1"))
+
     def test_stop_retires_the_instance_keeps_its_name_and_deletes_the_vm(self):
         self.apply("claudeAgent")
         self.driver = "codex"

@@ -240,10 +240,20 @@ def provision(name, environment):
 
 OPERATION_ID = re.compile(r"bdop_[a-zA-Z0-9]+")
 PENDING = ("pending", "processing", "unconfirmed")
+# The one status by which Boat reports that a deletion operation ended without deleting its VM. Only this exact
+# value, for the very operation and VM asked about, is proof that a new deletion may be requested.
+FAILED = "failed"
+UNKNOWN = "unknown"  # Recorded for any other status: blank, missing, not text, spelled otherwise, or new.
+SHOWN_STATUS = re.compile(r"[A-Za-z0-9 _.:-]{0,40}")
+
+
+def shown_status(status):
+    """A status as a message may show it: short plain text only, so Boat's answer cannot flood or forge a line."""
+    return repr(status) if isinstance(status, str) and SHOWN_STATUS.fullmatch(status) else "a status that is not short plain text"
 
 
 class DeletionFailed(RuntimeError):
-    """Boat reported that one deletion operation ended without deleting the VM: an authoritative outcome."""
+    """Boat reported exactly `failed` for one deletion operation of the VM: an authoritative outcome."""
 
     def __init__(self, vm, operation, status):
         super().__init__(f"Boat reports that deletion {operation} of {vm} {status}. Check: boat deletion status "
@@ -256,8 +266,10 @@ def delete_check_vm(vm, operation_id=None, progress=None):
 
     With `operation_id`, resume confirming that deletion instead of requesting another. `progress(operation_id,
     status)` is called whenever Boat reports the operation, so a caller can record it before the wait ends. Raises
-    DeletionFailed when Boat reports that the operation ended without completing, and RuntimeError when the outcome
-    is not known (no answer, an unexpected answer, or still pending when the wait ends).
+    DeletionFailed only when Boat answers exactly `failed` for this operation of this VM, and RuntimeError when the
+    outcome is not known: no answer, an answer about another operation or VM, still pending when the wait ends, or
+    any other status (blank, missing, not text, spelled otherwise or new). For such a status the operation ID is
+    still reported to `progress`, as UNKNOWN, so it is kept and resumed and never replaced by a new request.
     """
     deadline = time.monotonic() + 90
     if operation_id is None:
@@ -272,11 +284,11 @@ def delete_check_vm(vm, operation_id=None, progress=None):
                                     text=True, check=True, timeout=20)
             operation = json.loads(result.stdout)["operation"]
             identity = operation["id"]
-            status = operation["status"]
             if (operation["targetId"] != vm or operation["kind"] != "sandbox"
                     or not isinstance(identity, str) or not OPERATION_ID.fullmatch(identity)
-                    or not isinstance(status, str) or (operation_id and identity != operation_id)):
+                    or (operation_id and identity != operation_id)):
                 raise ValueError("unexpected deletion operation")
+            status = operation.get("status")
         except (ValueError, TypeError, KeyError) as exc:
             raise RuntimeError(f"Boat returned an unexpected deletion operation for {vm}. Check Boat.") from exc
         except subprocess.SubprocessError as exc:
@@ -285,12 +297,18 @@ def delete_check_vm(vm, operation_id=None, progress=None):
             status = "unconfirmed"
         else:
             operation_id = identity
+            known = status if status == "completed" or status == FAILED or status in PENDING else UNKNOWN
             if progress is not None:
-                progress(operation_id, status)
-            if status == "completed":
+                progress(operation_id, known)
+            if known == "completed":
                 return operation_id
-            if status not in PENDING:
+            if known == FAILED:
                 raise DeletionFailed(vm, operation_id, status)
+            if known == UNKNOWN:
+                raise RuntimeError(f"The outcome of deletion {operation_id} of {vm} is unknown: Boat reports "
+                                   f"{shown_status(status)}, which proves neither that it completed nor that it "
+                                   f"failed, so no new deletion is requested. Check: boat deletion status "
+                                   f"{operation_id}")
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Deletion of {vm} is {status}. Check: boat deletion status {operation_id}")
         command = ["boat", "deletion", "status", operation_id, "--json"]
