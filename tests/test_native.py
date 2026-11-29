@@ -1857,6 +1857,296 @@ class StartStopTests(NativeBase):
         self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
                          ("deleted", "confirmed", "bdop_9"))
 
+    def test_a_rollback_never_trusts_a_deletion_that_lost_its_status_and_a_restored_record_recovers(self):
+        # A start's rollback confirms the deletion of its VM but cannot retire the run locally, so the run stays
+        # ended. Its saved deletion then loses its status and operation, keeping its confirmation evidence. A
+        # second rollback must not read that as "never requested": it writes and requests nothing. Once the record
+        # is restored, a stop finishes the retirement without a second deletion.
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "low", "a worker", self.stub)
+        boat_run.save(record)
+        deleting, calls = self.deletions(("completed", "bdop_1"), ("completed", "bdop_2"))
+        printing, printed = self.printing()
+        with deleting, printing, patch("sys.stderr"), patch.object(worker.boat_run, "remove_instance"), \
+                patch.object(worker, "stop_providers"), \
+                patch.object(worker.boat_relay, "stop", side_effect=boat_run.RunError("the relay still runs")):
+            worker.roll_back(dict(record))
+            saved = boat_run.load("bx_run")
+            self.assertEqual((saved["state"], saved["retirement"]["status"], saved["deletion"]["status"],
+                              saved["deletion"]["operation"]), ("ended", "failed", "confirmed", "bdop_1"))
+            original = (boat_run.run_dir("bx_run") / "run.json").read_bytes()
+            del saved["deletion"]["status"], saved["deletion"]["operation"]
+            boat_run.save(saved)
+            before = self.evidence()
+            with self.assertRaisesRegex(boat_run.BadRecord, "deletion"):
+                boat_run.saved("bx_run")
+            worker.roll_back(dict(record))
+            self.assertEqual(self.evidence(), before)
+            self.assertEqual(calls, [("bx_run", None)])
+            self.assertTrue(any("was not rolled back" in line for line in printed), printed)
+        with self.assertRaises(boat_run.RunError):
+            worker.stop("bx_run")
+        self.assertEqual(self.evidence(), before)
+        self.assertEqual(calls, [("bx_run", None)])
+        (boat_run.run_dir("bx_run") / "run.json").write_bytes(original)
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        saved = boat_run.load("bx_run")
+        self.assertEqual((saved["state"], saved["retirement"]["status"], saved["deletion"]["operation"]),
+                         ("deleted", "done", "bdop_1"))
+
+    def test_a_deletion_is_requested_only_for_a_record_without_one_never_for_an_invalid_one(self):
+        record = self.ended_run("bx_run", None)
+        for deletion in ({"at": boat_run.now(), "previous": [], "evidence": "operation"}, None, "requested",
+                         {"status": "pending", "operation": None, "at": boat_run.now()}):
+            with self.subTest(deletion=deletion):
+                deleting, calls = self.deletions(("completed", "bdop_1"))
+                with deleting, patch.object(worker, "vm_absent") as absent, \
+                        self.assertRaisesRegex(boat_run.BadRecord, "no deletion is requested"):
+                    worker.confirm_deletion(dict(record, deletion=deletion))
+                self.assertEqual(calls, [])
+                absent.assert_not_called()
+        deleting, calls = self.deletions(("completed", "bdop_1"))
+        with deleting:
+            self.assertEqual(worker.confirm_deletion(dict(record)), "bdop_1")
+        self.assertEqual(calls, [("bx_run", None)])
+
+    def captured_saves(self):
+        """boat_run.save, also keeping a copy of each record it saved (as JSON reads it back)."""
+        real, records = boat_run.save, []
+
+        def save(record, base=None):
+            real(record, base)
+            records.append(json.loads(json.dumps(record)))
+
+        return patch.object(worker.boat_run, "save", side_effect=save), records
+
+    def genuine_records(self):
+        """Every run record this server's writers save while runs go through starts, failed starts and stops:
+        each deletion outcome (pending, Boat's unknown and failed status, a lost answer, an unknown outcome, the VM
+        reported gone, a completed operation), a failed and a done retirement, and the provisional record of a
+        start that failed before its full record was made."""
+        self.apply("codex")
+        self.driver = "codex"
+        capturing, records = self.captured_saves()
+
+        def fresh():
+            boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+
+        def stop(*outcomes, absent=None, relay=None):
+            deleting, _ = self.deletions(*outcomes)
+            with deleting, patch.object(worker, "vm_absent", return_value=absent), \
+                    patch.object(worker.boat_relay, "stop", side_effect=relay), contextlib.suppress(RuntimeError):
+                worker.stop("bx_run")
+
+        with contextlib.ExitStack() as patches:
+            for patcher in (capturing, patch("builtins.print"), patch("sys.stderr"),
+                            patch.object(worker, "PERSIST_DELAY", 0)):
+                patches.enter_context(patcher)
+            fresh()
+            self.start("maker")
+            stop(("pending", "bdop_1"), relay=boat_run.RunError("the relay still runs"))
+            stop(("unknown", "bdop_1"))
+            stop(("failed", "bdop_1"), ("lost", None))
+            stop(absent=False)
+            stop(absent=True)
+            fresh()
+            self.start("maker")
+            stop(("completed", "bdop_2"))
+            fresh()
+            deleting, _ = self.deletions(("pending", "bdop_3"))
+            with deleting, patch.object(worker.boat_relay, "stop"), \
+                    patch.object(worker, "create_vm", return_value=("bx_run", None)), \
+                    patch.object(worker.boat_run, "new_record", side_effect=boat_run.RunError("no full record")), \
+                    self.assertRaisesRegex(boat_run.RunError, "no full record"):
+                worker.start_native(provider="codex", model="gpt-6.2-astra", effort="high")
+            stop(("completed", "bdop_3"))
+        fresh()
+        return records
+
+    @staticmethod
+    def shape(record):
+        deletion = record.get("deletion") or {}
+        return (record["state"], "version" in record, (record.get("retirement") or {}).get("status"),
+                deletion.get("status"), deletion.get("operation") is None, deletion.get("evidence"))
+
+    def test_every_record_the_production_writers_save_is_trusted_by_a_release(self):
+        records = self.genuine_records()
+        shapes = {self.shape(record) for record in records}
+        for expected in [("starting", True, None, None, True, None), ("active", True, None, None, True, None),
+                         ("ended", True, "failed", "requested", True, None),
+                         ("ended", True, "failed", "pending", False, None),
+                         ("ended", True, "done", "unknown", False, None), ("ended", True, "done", "failed", False, None),
+                         ("ended", True, "done", "requested", True, None),
+                         ("ended", True, "done", "confirmed", True, "absent"),
+                         ("deleted", True, "done", "confirmed", True, "absent"),
+                         ("deleted", True, "done", "confirmed", False, "operation"),
+                         ("ended", False, "done", "pending", False, None),
+                         ("deleted", False, "done", "confirmed", False, "operation")]:
+            self.assertIn(expected, shapes)
+        for record in records:
+            with self.subTest(shape=self.shape(record)):
+                boat_run.save(record)
+                self.assertEqual(boat_run.saved("bx_run"), record)
+
+    def test_records_of_earlier_versions_and_requests_without_an_id_are_trusted_and_never_repeated(self):
+        self.apply("codex")
+        at = boat_run.now()
+        ended = dict(boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub),
+                     state="ended", ended=at, retirement={"status": "done", "at": at, "problems": []})
+        legacy_released = dict(ended, state="deleted")
+        del legacy_released["retirement"]
+        cases = [  # (record, Boat shows the VM, expected deletion calls, final state)
+            (dict(ended, deletion={"status": "confirmed", "operation": "bdop_4", "at": at}), True, [], "deleted"),
+            (legacy_released, True, [], "deleted"),
+            (dict(ended, deletion={"status": "failed", "operation": None, "at": at}), True, [], "ended"),
+            (dict(ended, deletion={"status": "failed", "operation": None, "at": at}), False, [], "deleted"),
+            (dict(ended, deletion={"status": "requested", "operation": None, "at": at, "previous": ["bdop_3"],
+                                   "error": "Boat did not answer"}), True, [], "ended"),
+            (dict(ended, deletion={"status": "running", "operation": "bdop_5", "at": at}), True,
+             [("bx_run", "bdop_5")], "deleted"),
+        ]
+        for record, shown, expected, state in cases:
+            with self.subTest(deletion=record.get("deletion"), shown=shown):
+                boat_run.save(record)
+                self.assertEqual(boat_run.saved("bx_run"), record)
+                deleting, calls = self.deletions(("completed", "bdop_5"))
+                with deleting, patch.object(worker, "vm_absent", return_value=not shown), \
+                        patch.object(worker.boat_relay, "stop"), patch("builtins.print"), \
+                        contextlib.suppress(RuntimeError):
+                    worker.stop("bx_run")
+                self.assertEqual(calls, expected)
+                self.assertEqual(boat_run.load("bx_run")["state"], state)
+
+    @staticmethod
+    def corruptions(record):
+        """Plausible corruptions of a genuine record: a field dropped or of the wrong type, an unknown field, or
+        parts that contradict each other or its state. Yields (name, corrupted record)."""
+        def variant(change):
+            copy = json.loads(json.dumps(record))
+            change(copy)
+            return copy
+
+        def drop(*path):
+            def change(copy):
+                for key in path[:-1]:
+                    copy = copy[key]
+                del copy[path[-1]]
+            return change
+
+        def put(*path_value):
+            *path, value = path_value
+
+            def change(copy):
+                for key in path[:-1]:
+                    copy = copy[key]
+                copy[path[-1]] = value
+            return change
+
+        wrong = {"version": "1", "vm": None, "instance": "boat-bx_other", "provider": "pi", "model": 5, "effort": None,
+                 "role": 5, "label": None, "workspace": 7, "t3_port": "3773", "remote_port": True,
+                 "secrets_dir": None, "state": "paused", "created": 0, "ended": 5}
+        for key in record:
+            if key not in ("retirement", "deletion"):
+                if key != "ended":  # A time no release step reads, and absent from some test records.
+                    yield f"no {key}", variant(drop(key))
+                yield f"{key} of a wrong type", variant(put(key, wrong[key]))
+        yield "an unknown field", variant(put("extra", 1))
+        if "version" in record:
+            yield "version 2", variant(put("version", 2))
+        state = record["state"]
+        if state in ("starting", "active"):
+            at = boat_run.now()
+            yield "a retirement while running", variant(put("retirement", {"status": "done", "at": at, "problems": []}))
+            yield "a deletion while running", variant(put("deletion", {"status": "requested", "operation": None,
+                                                                       "at": at, "previous": []}))
+            yield "ended while running", variant(put("ended", at))
+        retirement, deletion = record.get("retirement"), record.get("deletion")
+        if retirement is not None:
+            for key in retirement:
+                yield f"retirement without {key}", variant(drop("retirement", key))
+            yield "a retirement that is text", variant(put("retirement", "done"))
+            yield "a retirement status that is not written", variant(put("retirement", "status", "maybe"))
+            yield "retirement problems that are text", variant(put("retirement", "problems", "relay"))
+            yield "retirement problems that are not text", variant(put("retirement", "problems", [5]))
+            yield "a retirement time that is not text", variant(put("retirement", "at", 5))
+            yield "a retirement with an unknown field", variant(put("retirement", "extra", 1))
+            flipped = "failed" if retirement["status"] == "done" else "done"
+            yield "a retirement status contradicting its problems", variant(put("retirement", "status", flipped))
+            if state == "deleted":
+                yield "released without its retirement", variant(drop("retirement"))
+                yield "released with a failed retirement", variant(put("retirement", {
+                    "status": "failed", "at": retirement["at"], "problems": ["relay"]}))
+        if deletion is not None:
+            yield "a deletion without status and operation", variant(
+                lambda copy: (copy["deletion"].pop("status"), copy["deletion"].pop("operation")))
+            for key in ("status", "operation", "at"):
+                yield f"deletion without {key}", variant(drop("deletion", key))
+            if deletion.get("evidence") == "absent":
+                yield "confirmed absent without evidence", variant(drop("deletion", "evidence"))
+            yield "a deletion that is text", variant(put("deletion", "confirmed"))
+            for value in (None, 5, "", "x" * 41, "pending\nforged"):
+                yield f"deletion status {value!r}", variant(put("deletion", "status", value))
+            for value in (5, "", "bdop_1; rm", ["bdop_1"]):
+                yield f"deletion operation {value!r}", variant(put("deletion", "operation", value))
+            yield "deletion previous that is text", variant(put("deletion", "previous", "bdop_1"))
+            yield "deletion previous that are not IDs", variant(put("deletion", "previous", [5]))
+            yield "a deletion time that is not text", variant(put("deletion", "at", None))
+            yield "a deletion error that is not text", variant(put("deletion", "error", 5))
+            yield "a deletion with an unknown field", variant(put("deletion", "extra", 1))
+            yield "deletion evidence that is not written", variant(put("deletion", "evidence", "maybe"))
+            if deletion["status"] != "confirmed":
+                yield "confirmation evidence of an unconfirmed deletion", variant(put("deletion", "evidence", "operation"))
+            if deletion["operation"] is None:
+                yield "a pending deletion without its ID", variant(put("deletion", "status", "pending"))
+                if deletion["status"] == "confirmed":
+                    yield "confirmed by an operation without its ID", variant(put("deletion", "evidence", "operation"))
+            else:
+                yield "a request with an operation ID", variant(put("deletion", "status", "requested"))
+                if deletion["status"] == "confirmed":
+                    yield "confirmed absent with an operation ID", variant(put("deletion", "evidence", "absent"))
+            if state == "deleted":
+                yield "released without its deletion", variant(drop("deletion"))
+                pending = {"status": "pending", "operation": deletion["operation"] or "bdop_9",
+                           "at": deletion["at"], "previous": []}
+                yield "released with a pending deletion", variant(put("deletion", pending))
+
+    def test_a_corrupted_record_is_refused_before_any_retirement_or_deletion_and_its_bytes_are_kept(self):
+        records = {self.shape(record): record for record in self.genuine_records()}
+        path = boat_run.run_dir("bx_run") / "run.json"
+        for record in records.values():
+            for name, corrupted in self.corruptions(record):
+                with self.subTest(shape=self.shape(record), corruption=name):
+                    boat_run.save(record)
+                    original = path.read_bytes()
+                    path.write_text(json.dumps(corrupted, indent=2, sort_keys=True) + "\n")
+                    before = self.evidence()
+                    with self.assertRaises(boat_run.BadRecord):
+                        boat_run.saved("bx_run")
+                    deleting, calls = self.deletions(("completed", "bdop_9"))
+                    with deleting, patch.object(worker, "vm_absent", return_value=True) as absent, \
+                            patch.object(worker.boat_relay, "stop") as relay_stop, \
+                            patch.object(worker, "stop_providers") as providers_stop, \
+                            patch.object(worker.boat_run, "set_instance") as set_instance, \
+                            patch.object(worker.boat_run, "remove_instance") as remove_instance, \
+                            patch("builtins.print"), patch("sys.stderr"):
+                        with self.assertRaises(boat_run.RunError):
+                            worker.stop("bx_run")
+                        worker.roll_back(dict(record))
+                    self.assertEqual(self.evidence(), before)
+                    self.assertEqual(calls, [])
+                    for spy in (absent, relay_stop, providers_stop, set_instance, remove_instance):
+                        spy.assert_not_called()
+                    path.write_bytes(original)
+                    self.assertEqual(boat_run.saved("bx_run"), record)
+                    operation = (record.get("deletion") or {}).get("operation") or "bdop_9"
+                    deleting, calls = self.deletions(("completed", operation))
+                    with deleting, patch.object(worker, "vm_absent", return_value=True), \
+                            patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+                        worker.stop("bx_run")
+                    self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+                    self.assertLessEqual(len(calls), 1)
+
     def test_a_release_killed_during_its_request_frees_the_lock_and_its_unknown_request_is_never_repeated(self):
         # A real `boat-worker stop` is killed (with its `boat delete`) while the request is in flight: only
         # "requested", without an operation ID, was saved. The lock went with the process, so the next stop runs at

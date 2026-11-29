@@ -692,7 +692,14 @@ def confirm_deletion(record):
     unless Boat reports the VM gone, its outcome stays unknown and this raises, requesting nothing. Writes are
     retried; a confirmation that still cannot be recorded raises instead of being reported."""
     vm = record["vm"]
-    deletion = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
+    # Only a record without any deletion is proof that none was requested; one that is not a deletion record this
+    # server writes may have lost the outcome of a request, so nothing is requested from it.
+    problem = boat_run.deletion_problem(record["deletion"]) if "deletion" in record else None
+    if problem:
+        raise boat_run.BadRecord(f"The deletion of {vm} recorded on this server cannot be trusted ({problem}), so "
+                                 f"no deletion is requested. Check {vm} in Boat and its record "
+                                 f"{boat_run.run_dir(vm) / 'run.json'}")
+    deletion = record.get("deletion") or {}
     if deletion.get("status") == "confirmed":
         return deletion.get("operation")
     operation = deletion.get("operation")

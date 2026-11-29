@@ -52,6 +52,20 @@ class BadRecord(RunError):
 
 
 STATES = ("starting", "active", "ended", "deleted")
+# The fields of a full run record (new_record) and the types each holds; a start whose very first record could not
+# be made rolls back from a provisional record of only PROVISIONAL. An ended or released run's record may also have
+# PARTS: when it ended, and what the steps of its release recorded.
+FIELDS = {"version": int, "vm": str, "instance": str, "provider": str, "model": (str, type(None)), "effort": str,
+          "role": (str, type(None)), "label": str, "workspace": str, "t3_port": int, "remote_port": int,
+          "secrets_dir": str, "state": str, "created": str}
+PROVISIONAL = ("vm", "instance", "provider", "state")
+PARTS = ("ended", "retirement", "deletion")
+OPERATION_ID = re.compile(r"bdop_[a-zA-Z0-9]+")
+DELETION_STATUS = re.compile(r"[A-Za-z0-9 _.:-]{1,40}")
+DELETION_FIELDS = {"status", "operation", "at", "previous", "error", "evidence"}
+# The statuses a deletion is recorded in before Boat named its operation: requested (its answer never arrived),
+# failed (how earlier versions recorded that) and confirmed (Boat reported the VM gone).
+WITHOUT_OPERATION = ("requested", "failed", "confirmed")
 
 
 def home():
@@ -114,13 +128,88 @@ def saved(vm, missing_ok=False, base=None):
         if missing_ok:
             return None
         raise
-    path = run_dir(vm, base) / "run.json"
-    if record.get("state") not in STATES:
-        raise BadRecord(f"{path}: the run's state {record.get('state')!r} is not one this server records")
-    for part in ("retirement", "deletion"):
-        if part in record and not isinstance(record[part], dict):
-            raise BadRecord(f"{path}: the run's {part} is not a record this server writes")
+    problem = record_problem(record)
+    if problem:
+        raise BadRecord(f"{run_dir(vm, base) / 'run.json'}: not a run record this server writes: {problem}")
     return record
+
+
+def _typed(value, kind):
+    return isinstance(value, kind) and not isinstance(value, bool)
+
+
+def record_problem(record):
+    """What makes `record` differ from every run record this server writes, or wrote in earlier versions; None
+    when it is one of them. A release decides from the record what is left to do, so a part that is missing, of
+    another type or contradicts the rest is never read as a step not taken (such as a deletion never requested)."""
+    fields = FIELDS if "version" in record else PROVISIONAL
+    if set(record) - set(PARTS) != set(fields):
+        return f"its fields are {sorted(record)}"
+    for key in fields:
+        if not _typed(record[key], FIELDS[key]):
+            return f"its {key} is not a {getattr(FIELDS[key], '__name__', 'text or null')}"
+    if "version" in record and (record["version"] != 1 or not all(
+            0 < record[port] < 65536 for port in ("t3_port", "remote_port"))):
+        return "its version or ports are not ones this server writes"
+    if not VM_ID.fullmatch(record["vm"]) or record["instance"] != instance_id(record["vm"]):
+        return f"its instance {record['instance']!r} is not the run's"
+    if record["provider"] not in CLI:
+        return f"its provider {record['provider']!r} is not one this server runs"
+    state = record["state"]
+    if state not in STATES:
+        return f"its state {state!r} is not one this server records"
+    if state in ("starting", "active"):
+        if any(part in record for part in PARTS) or "version" not in record:
+            return f"a {state} run has a part only a release records"
+        return None
+    if not _typed(record.get("ended", ""), str):
+        return "the time it ended is not text"
+    retirement, deletion = record.get("retirement"), record.get("deletion")
+    problem = (retirement_problem(retirement) if "retirement" in record else None) or \
+        (deletion_problem(deletion) if "deletion" in record else None)
+    if problem:
+        return problem
+    if state == "deleted" and (retirement is not None or deletion is not None) and not (
+            retirement is not None and retirement["status"] == "done" and
+            deletion is not None and deletion["status"] == "confirmed"):
+        return "it is released, but its retirement is not done or its deletion is not confirmed"
+    return None
+
+
+def retirement_problem(retirement):
+    if not isinstance(retirement, dict) or set(retirement) != {"status", "at", "problems"}:
+        return "its retirement is not a record this server writes"
+    problems = retirement["problems"]
+    if retirement["status"] not in ("done", "failed") or not _typed(retirement["at"], str) or \
+            not isinstance(problems, list) or not all(_typed(item, str) for item in problems) or \
+            (retirement["status"] == "done") != (not problems):
+        return "its retirement does not hold a status, time and problems that agree"
+    return None
+
+
+def deletion_problem(deletion):
+    """What makes `deletion` differ from every deletion record this server writes, or None. Earlier versions wrote
+    no `previous` or `evidence`, and recorded Boat's own status for an operation."""
+    if not isinstance(deletion, dict) or not {"status", "operation", "at"} <= set(deletion) <= DELETION_FIELDS:
+        return "its deletion does not hold a status, operation and time"
+    status, operation, evidence = deletion["status"], deletion["operation"], deletion.get("evidence")
+    if not _typed(status, str) or not DELETION_STATUS.fullmatch(status):
+        return "its deletion status is not one this server records"
+    if not (operation is None or (_typed(operation, str) and OPERATION_ID.fullmatch(operation))):
+        return "its deletion operation is not a Boat deletion operation"
+    previous = deletion.get("previous", [])
+    if not _typed(deletion["at"], str) or not _typed(deletion.get("error", ""), str) or \
+            not isinstance(previous, list) or \
+            not all(_typed(op, str) and OPERATION_ID.fullmatch(op) for op in previous):
+        return "its deletion time, error or previous operations are not ones this server records"
+    if operation is None and status not in WITHOUT_OPERATION or operation is not None and status == "requested":
+        return f"its deletion status {status!r} contradicts its operation"
+    if status == "confirmed":
+        if evidence not in (("operation", None) if operation else ("absent",)):
+            return "its deletion's confirmation does not agree with its operation"
+    elif "evidence" in deletion:
+        return "its deletion holds confirmation evidence but is not confirmed"
+    return None
 
 
 def save(record, base=None):
