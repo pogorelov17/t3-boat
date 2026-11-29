@@ -495,7 +495,9 @@ def stop_providers(vm):
     T3 keeps a Codex app server open after its turns; deleting the VM under it reads as a crash. Each process that
     is still running after the grace period gets SIGTERM, which boat-provider turns into end of input on the VM.
     Only recorded process incarnations are signalled, each through a pidfd (boat_run.signal_process); a bare PID
-    without its identity is reported and never signalled, since its PID may belong to another process by now.
+    without its identity is never signalled, since its PID may belong to another process by now. Raises RunError
+    unless every recorded provider process is verified to have exited, so a run is never reported retired while
+    one may still run.
     """
     for signum, grace in ((None, PROVIDER_GRACE), (signal.SIGTERM, PROVIDER_GRACE), (signal.SIGKILL, 0)):
         if signum is not None:
@@ -506,9 +508,16 @@ def stop_providers(vm):
             time.sleep(0.5)
         if not boat_run.providers(vm):
             break
+    problems = []
+    left = sorted(process["pid"] for process in boat_run.providers(vm))
+    if left:
+        problems.append(f"provider processes of {vm} are still running: PID {', '.join(map(str, left))}")
     for pid in boat_run.unverified_providers(vm):
-        print(f"Warning: {vm} has an old provider record for PID {pid} without its process identity; it was not "
-              "signalled. End that process yourself if it is still a boat-provider of this run.", file=sys.stderr)
+        problems.append(f"the provider record {boat_run.run_dir(vm) / 'procs' / str(pid)} has no process identity "
+                        f"and PID {pid} is in use, so its stop cannot be verified; it was not signalled. End that "
+                        "process if it is a boat-provider of this run, then remove the record")
+    if problems:
+        raise boat_run.RunError("; ".join(problems))
 
 
 def save_quietly(record, problems=None):

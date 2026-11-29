@@ -953,6 +953,64 @@ class StartStopTests(NativeBase):
         self.assertEqual(boat_run.unverified_providers("bx_run"), [bystanders[0].pid])
         self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
 
+    def test_a_run_is_not_retired_while_a_provider_process_may_still_run(self):
+        self.apply("codex")
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)
+        record["state"] = "active"
+        boat_run.save(record)
+        survivor = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(survivor.kill)
+        boat_run.track("bx_run", survivor.pid)
+        # The signals do not reach it (as for a process this user may no longer signal): it keeps running.
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "PROVIDER_GRACE", 0.2), \
+                patch.object(worker.boat_run, "signal_process", return_value=False), patch("sys.stderr"):
+            problems = worker.end_run(record)
+        self.assertIsNone(survivor.poll())
+        self.assertTrue(any(str(survivor.pid) in p and "still running" in p for p in problems), problems)
+        self.assertEqual(boat_run.load("bx_run")["retirement"]["status"], "failed")
+        survivor.kill()
+        survivor.wait()
+        # A record without its process identity whose PID is in use cannot be verified as stopped either.
+        bystander = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(bystander.kill)
+        (boat_run.run_dir("bx_run") / "procs" / str(bystander.pid)).touch()
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "PROVIDER_GRACE", 0.2), \
+                patch("sys.stderr"):
+            problems = worker.end_run(record)
+        self.assertIsNone(bystander.poll())  # Never signalled.
+        self.assertTrue(any(str(bystander.pid) in p and "cannot be verified" in p for p in problems), problems)
+        self.assertEqual(boat_run.load("bx_run")["retirement"]["status"], "failed")
+        (boat_run.run_dir("bx_run") / "procs" / str(bystander.pid)).unlink()
+        with patch.object(worker.boat_relay, "stop"), patch("sys.stderr"):
+            self.assertEqual(worker.end_run(record), [])
+        self.assertEqual(boat_run.load("bx_run")["retirement"]["status"], "done")
+
+    def test_a_run_is_not_retired_while_its_relay_still_runs(self):
+        self.apply("codex")
+        record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)
+        record["state"] = "active"
+        boat_run.save(record)
+        folder = boat_run.run_dir("bx_run")
+        stubborn = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 60"])
+        self.addCleanup(stubborn.kill)
+        time.sleep(0.2)
+        (folder / "relay.pid").write_text(json.dumps(boat_run.identity(stubborn.pid)))
+        with self.assertRaisesRegex(boat_run.RunError, "relay of run bx_run is still running"):
+            boat_relay.stop("bx_run", wait=1)
+        self.assertTrue((folder / "relay.pid").exists())  # Kept, so a retry can stop exactly that process.
+        stubborn.kill()
+        stubborn.wait()
+        # A relay that answers for the run without a process record is not stopped either.
+        (folder / "relay.pid").unlink()
+        relay = self.relay("bx_run")
+        with self.assertRaisesRegex(boat_run.RunError, "still running"):
+            boat_relay.stop("bx_run", wait=1)
+        with patch.object(worker, "stop_providers"), patch.object(worker.boat_relay, "stop",
+                                                                  side_effect=boat_run.RunError("relay up")):
+            self.assertEqual(worker.end_run(dict(record)), ["relay up"])
+        relay.stopping.set()
+        boat_relay.stop("bx_run", wait=5)  # Once it has stopped, stop verifies that and succeeds.
+
     def test_signals_go_only_to_the_recorded_incarnation_through_a_pidfd(self):
         process = subprocess.Popen(["sleep", "60"])
         self.addCleanup(process.kill)

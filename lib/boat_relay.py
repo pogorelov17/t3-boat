@@ -656,7 +656,8 @@ def record_relay(folder, pid):
 
 
 def stop(vm, base=None, wait=10):
-    """Stop the run's relay, if one runs; it also stops on its own once the run has ended.
+    """Stop the run's relay, if one runs, and verify that it has stopped; it also stops on its own once the run has
+    ended. Raises RunError when the recorded relay still runs, or a relay still answers on the run's socket.
 
     Only the recorded relay incarnation is signalled, through a pidfd. A bare PID without its identity is never
     signalled: that relay still stops by itself within seconds once its run is no longer active.
@@ -670,12 +671,17 @@ def stop(vm, base=None, wait=10):
     if isinstance(process, dict):
         boat_run.signal_process(process, signal.SIGTERM)
     deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if call(vm, {"op": "ping"}, base, timeout=1) is None and not boat_run.same_process(process):
+    while True:
+        running = boat_run.same_process(process)
+        answering = call(vm, {"op": "ping"}, base, timeout=1) is not None
+        if not running and not answering:
+            path.unlink(missing_ok=True)
+            return
+        if time.monotonic() >= deadline:
             break
         time.sleep(0.2)
-    if not boat_run.same_process(process):
-        path.unlink(missing_ok=True)
+    raise boat_run.RunError(f"the relay of run {vm} is still running"
+                            + (f" (PID {process['pid']})" if running else " and answers on its control socket"))
 
 
 def main(vm):
