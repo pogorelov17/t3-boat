@@ -6,6 +6,7 @@ only its provider process runs on the VM. `boat-worker start --linked` instead r
 it as a T3 environment; children delegated there live in the VM's T3.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -612,6 +613,22 @@ def save_quietly(record, problems=None):
             problems.append(str(error))
 
 
+# Seconds a release (`boat-worker stop`, or a failed start's rollback) waits for another release of the same run to
+# finish before it gives up, having changed nothing. It covers the longest release: the run lock, the providers'
+# grace periods, the relay's stop, Boat's deletion wait and the retried writes.
+RELEASE_WAIT = 240
+
+
+def refresh(record):
+    """Bring `record` up to the run's saved record, which holds every outcome a step durably recorded (also by
+    another process, such as a start that saved since `record` was read); kept as it is when none can be read."""
+    try:
+        record.update(boat_run.load(record["vm"]))
+    except boat_run.RunError:
+        pass
+    return record
+
+
 def end_run(record, remove=False):
     """Local retirement of a run on this server: it starts nothing more, its instance is retired (or removed, for
     a run that never ran a thread), its provider processes end and its relay stops, each verified. Every step is
@@ -619,15 +636,22 @@ def end_run(record, remove=False):
     problems), so a later `boat-worker stop` can finish it. A retirement that cannot be recorded counts as failed.
     Deleting the VM is a separate step (confirm_deletion)."""
     problems = []
-    record["state"] = "ended"
-    record.setdefault("ended", boat_run.now())
+
+    def mark_ended():
+        refresh(record)  # A start may have saved since this record was read; its record is never overwritten.
+        record["state"] = "ended"
+        record.setdefault("ended", boat_run.now())
+
     try:
-        # Under the run lock, which provider admission also takes: every provider admitted before this point has
-        # recorded its identity, so stop_providers finds it, and every later one sees the run ended.
+        # Under the run lock, which provider admission and a start's saves also take: every provider admitted
+        # before this point has recorded its identity, so stop_providers finds it, and every later admission and
+        # save sees the run ended.
         with boat_run.run_lock(record["vm"], f"retirement of run {record['vm']}"):
+            mark_ended()
             persist(record)
     except boat_run.RunError as error:
         problems.append(str(error))
+        mark_ended()
         save_quietly(record)  # Still mark it ended, so a provider admitted later sees that; the retry relocks.
     steps = [lambda: boat_run.remove_instance(record) if remove else boat_run.set_instance(record, False),
              lambda: stop_providers(record["vm"]), lambda: boat_relay.stop(record["vm"])]
@@ -748,7 +772,37 @@ def released(record):
 
 def roll_back(record):
     """Undo a start that failed after its VM was created. The VM is deleted, and the deletion confirmed, even when
-    the local cleanup fails; whatever is left is recorded for `boat-worker stop VM`. Never raises."""
+    the local cleanup fails; whatever is left is recorded for `boat-worker stop VM`. Never raises.
+
+    It is a release like `boat-worker stop`, under the run's release lock and from the run's saved record read under
+    it, so a stop that runs meanwhile waits for it, and a stop that released the run first is never repeated: no
+    second deletion, and the release it recorded is never overwritten by this start's older copy."""
+    vm = record["vm"]
+    with contextlib.ExitStack() as held:
+        try:
+            boat_run.run_dir(vm).mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass  # Nothing can be recorded for the run, so nothing will be deleted either (confirm_deletion).
+        if boat_run.run_dir(vm).is_dir():
+            try:
+                held.enter_context(boat_run.release_lock(vm, f"rollback of the start of run {vm}", RELEASE_WAIT))
+            except boat_run.RunError as error:
+                print(f"Warning: the start of {vm} failed and was not rolled back: {error}. Run: boat-worker stop "
+                      f"{vm}", file=sys.stderr)
+                return
+        refresh(record)
+        if record.get("state") == "deleted":
+            # Released meanwhile by `boat-worker stop`. The instance, which this start may have enabled since, is
+            # removed: the start never handed out its delegation target.
+            try:
+                boat_run.remove_instance(record)
+            except Exception as error:
+                print(f"Warning: cleanup of {vm} on this server: {error}", file=sys.stderr)
+            return
+        undo_start(record)
+
+
+def undo_start(record):
     vm = record["vm"]
     problems = end_run(record, remove=True)
     try:
@@ -863,8 +917,17 @@ def stop(vm):
     if the local retirement has a problem, and the local retirement finishes even if Boat cannot confirm the
     deletion. Running stop again finishes only what is left. The child threads the run ran stay in T3 with their
     rows and transcripts; nothing new can start for the run.
+
+    One release of a run happens at a time, under its release lock (see boat_run.release_lock), from the run's saved
+    record read under that lock; a stop that has to wait longer than RELEASE_WAIT raises, having changed nothing.
     """
-    record = boat_run.load(vm)
+    boat_run.load(vm)  # A run this server knows, before any lock is taken for it.
+    with boat_run.release_lock(vm, f"release of run {vm}", RELEASE_WAIT):
+        release(boat_run.load(vm))
+
+
+def release(record):
+    vm = record["vm"]
     if record.get("state") == "deleted":
         print(f"{vm} was already released (deletion {(record.get('deletion') or {}).get('operation')})")
         return

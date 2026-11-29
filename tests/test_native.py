@@ -3,6 +3,7 @@
 These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a double (native_fakes.py). The real
 T3 0.1.11 and real provider flows are exercised separately (see docs/native-workers-acceptance.md).
 """
+import contextlib
 import http.client
 import json
 import os
@@ -1551,6 +1552,209 @@ class StartStopTests(NativeBase):
             worker.stop("bx_run")
         self.assertEqual(calls, [])  # Without a durable record of the request, Boat is never asked to delete.
         self.assertEqual(boat_run.load("bx_run")["state"], "active")
+
+    # Concurrent releases. Barriers make each interleaving deterministic: a deletion double that holds the first
+    # request in flight until the test releases it, and an event set once a second caller finds the run's release
+    # lock held, so the test knows that caller is waiting rather than racing.
+
+    def held_deletion(self):
+        """A double of delete_check_vm: the first call reports its operation bdop_1 pending, sets `entered` and
+        waits for `release` before Boat completes it; any later call completes at once (a new request gets the next
+        bdop_N, a resumed one its own ID). Records each call as (vm, operation_id)."""
+        calls, entered, release = [], threading.Event(), threading.Event()
+
+        def delete(vm, operation_id=None, progress=None):
+            calls.append((vm, operation_id))
+            operation = operation_id or f"bdop_{len(calls)}"
+            if len(calls) == 1:
+                progress(operation, "pending")
+                entered.set()
+                self.assertTrue(release.wait(60), "the test never released the held deletion")
+            progress(operation, "completed")
+            return operation
+
+        return patch.object(worker, "delete_check_vm", side_effect=delete), calls, entered, release
+
+    @staticmethod
+    def contention(name="release.lock"):
+        """An event set once a caller finds the run's lock file `name` held by another holder."""
+        waiting, real = threading.Event(), boat_run.fcntl.flock
+
+        def flock(fd, operation):
+            try:
+                return real(fd, operation)
+            except BlockingIOError:
+                try:
+                    if os.readlink(f"/proc/self/fd/{fd}").endswith("/" + name):
+                        waiting.set()
+                except OSError:
+                    pass
+                raise
+
+        return patch.object(boat_run.fcntl, "flock", side_effect=flock), waiting
+
+    @staticmethod
+    def in_thread(function, *args, **kwargs):
+        outcome = {}
+
+        def run():
+            try:
+                outcome["result"] = function(*args, **kwargs)
+            except BaseException as error:  # Reported to the test, which asserts on it.
+                outcome["error"] = error
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    def starting(self, snapshot_of=None):
+        """The patches of a start on the simulated VM, without the printing that self.start() captures."""
+        return [patch.object(worker, "create_vm", return_value=("bx_run", None)),
+                patch.object(worker, "output", return_value=""), patch.object(worker.boat_relay, "ensure"),
+                patch.object(worker, "wait_for_tunnel"),
+                patch.object(worker.model_catalog, "provider_snapshot",
+                             side_effect=snapshot_of or (lambda instance: snapshot(instance, "codex")))]
+
+    def printing(self):
+        printed = []
+        return patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))), printed
+
+    def test_two_concurrent_stops_request_one_deletion_and_the_second_reports_the_release(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls, entered, release = self.held_deletion()
+        contending, waiting = self.contention()
+        printing, printed = self.printing()
+        with deleting, contending, printing, patch.object(worker.boat_relay, "stop"):
+            first, one = self.in_thread(worker.stop, "bx_run")
+            self.assertTrue(entered.wait(30))  # The first stop's deletion request is in flight.
+            second, two = self.in_thread(worker.stop, "bx_run")
+            self.assertTrue(waiting.wait(10), "the second stop did not wait for the first")
+            self.assertEqual(calls, [("bx_run", None)])
+            release.set()
+            first.join(60)
+            second.join(60)
+        self.assertEqual((one.get("error"), two.get("error")), (None, None))
+        self.assertEqual(calls, [("bx_run", None)])  # One deletion, never resumed or requested again.
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"],
+                          record["retirement"]["status"]), ("deleted", "confirmed", "bdop_1", "done"))
+        self.assertEqual(sum("already released (deletion bdop_1)" in line for line in printed), 1, printed)
+
+    def test_a_stop_during_a_start_rollback_waits_for_it_and_deletes_nothing_again(self):
+        self.apply("codex")
+        deleting, calls, entered, release = self.held_deletion()
+        contending, waiting = self.contention()
+        printing, printed = self.printing()
+        with contextlib.ExitStack() as patches:
+            for patcher in [*self.starting(), deleting, contending, printing, patch("sys.stderr"),
+                            patch.object(worker.boat_relay, "stop")]:
+                patches.enter_context(patcher)
+            starting, started = self.in_thread(worker.start_native, provider="codex", model="gpt-9-none",
+                                               effort="high")
+            self.assertTrue(entered.wait(30))  # The rollback's deletion request is in flight.
+            stopping, stopped = self.in_thread(worker.stop, "bx_run")
+            self.assertTrue(waiting.wait(10), "the stop did not wait for the rollback")
+            release.set()
+            starting.join(60)
+            stopping.join(60)
+        self.assertRegex(str(started.get("error")), "not available on the VM")
+        self.assertIsNone(stopped.get("error"))
+        self.assertEqual(calls, [("bx_run", None)])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"],
+                          record["retirement"]["status"]), ("deleted", "confirmed", "bdop_1", "done"))
+        self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
+        self.assertTrue(any("already released (deletion bdop_1)" in line for line in printed), printed)
+
+    def test_a_start_ended_by_a_concurrent_stop_rolls_back_without_a_second_deletion_or_a_stale_overwrite(self):
+        # The stop releases the run while the start waits for T3's catalog; the start then finds its run ended. Its
+        # rollback reads the saved record, sees the release, and neither overwrites it with the start's older copy
+        # nor requests another deletion. It removes the instance, since the start never handed out its target.
+        self.apply("codex")
+        discovering, resume = threading.Event(), threading.Event()
+
+        def catalog_after_the_stop(instance):
+            discovering.set()
+            self.assertTrue(resume.wait(60))
+            return snapshot(instance, "codex")
+
+        deleting, calls = self.deletions(("completed", "bdop_1"))
+        printing, printed = self.printing()
+        with contextlib.ExitStack() as patches:
+            for patcher in [*self.starting(catalog_after_the_stop), deleting, printing, patch("sys.stderr"),
+                            patch.object(worker.boat_relay, "stop")]:
+                patches.enter_context(patcher)
+            starting, started = self.in_thread(worker.start_native, "maker")
+            self.assertTrue(discovering.wait(30))  # The run is active and its instance enabled.
+            worker.stop("bx_run")
+            self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+            resume.set()
+            starting.join(60)
+        self.assertRegex(str(started.get("error")), "ended while it started")
+        self.assertEqual(calls, [("bx_run", None)])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"],
+                          record["retirement"]["status"]), ("deleted", "confirmed", "bdop_1", "done"))
+        self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
+        self.assertFalse(any("Delegation target" in line for line in printed), printed)
+
+    def test_a_release_killed_during_its_request_frees_the_lock_and_its_unknown_request_is_never_repeated(self):
+        # A real `boat-worker stop` is killed (with its `boat delete`) while the request is in flight: only
+        # "requested", without an operation ID, was saved. The lock went with the process, so the next stop runs at
+        # once; with no ID and Boat still showing the VM, the outcome is unknown and nothing is requested again.
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        (self.boat / "delete-hold").touch()
+        process = subprocess.Popen([ROOT / "bin/boat-worker", "stop", "bx_run"], env=os.environ,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 60
+            while not (self.boat / "delete-entered").exists():
+                self.assertLess(time.monotonic(), deadline, "the stop never requested the deletion")
+                self.assertIsNone(process.poll())
+                time.sleep(0.05)
+            self.assertEqual(boat_run.load("bx_run")["deletion"]["status"], "requested")
+        finally:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(30)
+        (self.boat / "delete-hold").unlink()
+        began = time.monotonic()
+        with patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "bx_run.*outcome is unknown"):
+            worker.stop("bx_run")
+        self.assertLess(time.monotonic() - began, 15)  # It never waited for the killed holder.
+        self.assertEqual(len(self.boat_calls("delete")), 1)
+        self.assertIsNone(boat_run.load("bx_run")["deletion"]["operation"])
+        (self.boat / "bx_run").mkdir(parents=True, exist_ok=True)
+        (self.boat / "bx_run" / "gone").touch()  # Boat now reports the VM gone (deleted, or ended by its TTL).
+        with patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(len(self.boat_calls("delete")), 1)
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_release_that_cannot_get_the_release_lock_in_time_changes_nothing_and_names_the_holder(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        before = boat_run.load("bx_run")
+        deleting, calls = self.deletions()
+        printing, printed = self.printing()
+        with boat_run.release_lock("bx_run", "release of run bx_run by a stuck test", timeout=1), deleting, \
+                printing, patch.object(worker, "RELEASE_WAIT", 0.3), patch.object(worker.boat_relay, "stop"):
+            began = time.monotonic()
+            with self.assertRaisesRegex(boat_run.RunError, r"release of run bx_run did not happen: PID \d+ "
+                                        r"\(release of run bx_run by a stuck test\).*nothing was changed"):
+                worker.stop("bx_run")
+            self.assertLess(time.monotonic() - began, 5)
+            # A rollback that cannot get the lock leaves the run to `boat-worker stop` and requests nothing.
+            worker.roll_back(dict(before))
+        self.assertEqual(calls, [])
+        self.assertEqual(boat_run.load("bx_run"), before)
+        self.assertTrue(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        self.assertTrue(any("was not rolled back" in line and "boat-worker stop bx_run" in line
+                            for line in printed), printed)
 
     def test_ending_a_run_stops_its_provider_processes_before_the_vm_goes(self):
         self.apply("codex")

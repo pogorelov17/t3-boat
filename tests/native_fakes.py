@@ -73,6 +73,13 @@ def refuse(status, code, text):
 if args[0] == "delete":
     # Each request is a new operation bdop_N. Its status is FAKE_BOAT_ROOT/delete-status (default completed); a
     # completed one deletes the VM. With FAKE_BOAT_ROOT/delete-lost, Boat acts on the request but its answer is lost.
+    # With FAKE_BOAT_ROOT/delete-hold, the request first marks delete-entered and waits (at most 60 s) for
+    # delete-release before Boat acts on it: a barrier, so a test can act while a request is in flight.
+    if (root / "delete-hold").exists():
+        (root / "delete-entered").touch()
+        held = time.monotonic() + 60
+        while not (root / "delete-release").exists() and time.monotonic() < held:
+            time.sleep(0.05)
     vm, ops = args[2], root / "ops"
     ops.mkdir(exist_ok=True)
     op = f"bdop_{len([p for p in ops.iterdir() if '.' not in p.name]) + 1}"

@@ -122,19 +122,11 @@ def _holder(fd):
 
 
 @contextlib.contextmanager
-def run_lock(vm, purpose, base=None, timeout=None):
-    """The run's one synchronization point, shared by provider admission and launch, relay start, activation and
-    retirement. Whoever holds it sees and changes the run's state without a race: a retirement that has set the
-    run's state to ended is seen by every later admission, and every provider admitted earlier has recorded its
-    identity, so the retirement finds it. It is held only for short local steps (reading and writing the run's
-    files, spawning a process), never across a wait or a remote call. A step that cannot get it within `timeout`
-    seconds raises RunError naming the step (`purpose`, which names the run), the holder and that nothing was
-    changed."""
+def _held(vm, name, what, purpose, base, timeout):
     folder = run_dir(vm, base)
     if not folder.is_dir():
         raise RunError(f"No Boat worker run {vm} on this server")
-    timeout = LOCK_TIMEOUT if timeout is None else timeout
-    fd = os.open(folder / "run.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    fd = os.open(folder / name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         deadline = time.monotonic() + timeout
         while True:
@@ -143,7 +135,7 @@ def run_lock(vm, purpose, base=None, timeout=None):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise RunError(f"{purpose} did not happen: {_holder(fd)} has held the run's lock for "
+                    raise RunError(f"{purpose} did not happen: {_holder(fd)} has held {what} for "
                                    f"more than {timeout:g} s, so nothing was changed. Retry once it has finished"
                                    ) from None
                 time.sleep(0.05)
@@ -156,6 +148,31 @@ def run_lock(vm, purpose, base=None, timeout=None):
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def run_lock(vm, purpose, base=None, timeout=None):
+    """The run's one synchronization point, shared by provider admission and launch, relay start, activation and
+    retirement. Whoever holds it sees and changes the run's state without a race: a retirement that has set the
+    run's state to ended is seen by every later admission, and every provider admitted earlier has recorded its
+    identity, so the retirement finds it. It is held only for short local steps (reading and writing the run's
+    files, spawning a process), never across a wait or a remote call. A step that cannot get it within `timeout`
+    seconds raises RunError naming the step (`purpose`, which names the run), the holder and that nothing was
+    changed."""
+    with _held(vm, "run.lock", "the run's lock", purpose, base, LOCK_TIMEOUT if timeout is None else timeout):
+        yield
+
+
+@contextlib.contextmanager
+def release_lock(vm, purpose, timeout, base=None):
+    """Held by whoever releases the run (`boat-worker stop`, or the rollback of a start that failed) for the whole
+    release: its retirement, its VM deletion request and the wait for Boat's answer, and the saving of each outcome.
+    So one release at a time decides, from the run's saved record read under this lock, what is left to do, and a
+    second release that waits for it then sees its outcome instead of a copy read before it. Unlike the run lock it
+    is held across waits and remote calls, so a release waits for it at most `timeout` seconds and then raises
+    RunError naming the holder and that nothing was changed. A holder that dies releases it with its process."""
+    with _held(vm, "release.lock", "the run's release lock", purpose, base, timeout):
+        yield
 
 
 def ended(vm):
