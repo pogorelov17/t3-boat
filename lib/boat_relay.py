@@ -301,12 +301,40 @@ class Relay:
 
         return Control
 
+    def forward_command(self):
+        """The run's reverse forward. With `--reverse`, Boat's `--local` is the port that listens inside the VM and
+        `--remote` the port on this server it reaches (observed with Boat CLI 1.0.111, whose forward event reports
+        them as `sandboxPort` and `localPort`; its help text describes the flags the other way round)."""
+        return ["boat", "forward", self.vm, "--reverse", "--json", "--bind", "127.0.0.1",
+                "--local", str(self.record["remote_port"]), "--remote", str(self.proxy.server_address[1])]
+
+    def forward_matches(self, event):
+        """Whether Boat's forward event describes the run's VM port reaching this relay, and nothing else."""
+        return (isinstance(event, dict) and event.get("id") in (None, self.vm)
+                and event.get("sandboxPort") == self.record["remote_port"]
+                and event.get("localPort") == self.proxy.server_address[1])
+
+    def watch_forward(self, process):
+        """Read the forward's events; close a forward whose ports Boat reports differently from the run's."""
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("event") != "forward":
+                continue
+            if self.forward_matches(event):
+                log(self.folder, f"reverse forward ready: VM 127.0.0.1:{event['sandboxPort']} -> relay")
+            else:
+                log(self.folder, "reverse forward refused: Boat reported other ports than the run's; relay stops")
+                self.stopping.set()
+                process.terminate()
+        process.stdout.close()
+
     def start_forward(self):
-        port = self.proxy.server_address[1]
-        self.forward = subprocess.Popen(
-            ["boat", "forward", self.vm, "--reverse", "--bind", "127.0.0.1",
-             "--remote", str(self.record["remote_port"]), "--local", str(port)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.forward = subprocess.Popen(self.forward_command(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+        threading.Thread(target=self.watch_forward, args=(self.forward,), daemon=True).start()
         log(self.folder, f"reverse forward started: VM 127.0.0.1:{self.record['remote_port']} -> relay")
 
     def active(self):

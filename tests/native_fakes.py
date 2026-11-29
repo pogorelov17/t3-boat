@@ -3,7 +3,9 @@
 Everything here is simulated. A "VM" is the folder FAKE_BOAT_ROOT/VM: `boat ssh` runs the command with `sh` and
 HOME set to its `home` folder, with every occurrence of FAKE_BOAT_COORD (this server's home) in the command moved
 under its `coord` folder, so a file written "at the same absolute path on the VM" lands in the VM folder and never
-on the coordinator's copy. `boat forward --reverse` listens on the VM port as the real reverse forward does.
+on the coordinator's copy. `boat forward --reverse` listens on the VM port given as `--local` and reaches this
+server's port given as `--remote`, as the real Boat CLI does (its help text says the opposite; its forward event
+does not), and prints the same forward event.
 """
 import hashlib
 import json
@@ -30,12 +32,18 @@ if args[0] == "ssh":
     env = dict(os.environ, HOME=str(home), PATH=str(root / "vmtools") + ":" + os.environ["PATH"])
     os.execve("/bin/sh", ["sh", "-c", command.replace(coord, str(root / vm / "coord") + coord)], env)
 if args[0] == "forward":
+    # Boat CLI 1.0.111, as observed: with --reverse, --local is the port that listens inside the sandbox and
+    # --remote the port on this machine it reaches (the CLI's own event names them sandboxPort and localPort).
     vm = args[1]
-    remote = int(args[args.index("--remote") + 1]); local = int(args[args.index("--local") + 1])
+    if "--reverse" not in args:
+        sys.exit(2)
+    vm_port = int(args[args.index("--local") + 1]); coord_port = int(args[args.index("--remote") + 1])
     with open(root / "forwards", "a") as log:
-        log.write(f"{vm} {remote} {local}\n")
+        log.write(f"{vm} {vm_port} {coord_port}\n")
     server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", remote)); server.listen(64)
+    server.bind(("127.0.0.1", vm_port)); server.listen(64)
+    print(json.dumps({"direction": "reverse", "event": "forward", "id": vm, "localAddress": "127.0.0.1",
+                      "localPort": coord_port, "sandboxAddress": "127.0.0.1", "sandboxPort": vm_port}), flush=True)
     def pipe(a, b):
         try:
             while data := a.recv(65536):
@@ -48,7 +56,7 @@ if args[0] == "forward":
                 except OSError: pass
     while True:
         client, _ = server.accept()
-        upstream = socket.create_connection(("127.0.0.1", local))
+        upstream = socket.create_connection(("127.0.0.1", coord_port))
         threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
         threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
 if args[0] == "delete":

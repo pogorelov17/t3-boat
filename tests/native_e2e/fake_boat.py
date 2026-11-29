@@ -56,8 +56,11 @@ def main(args):
         sock = connect({"op": "exec", "vm": args[1], "command": args[2]}, [0, 1, 2])
         return answer(sock).get("status", 255)
     if command == "forward":
-        vm, remote, local = args[1], option(args, "--remote"), int(option(args, "--local"))
-        sock = connect({"op": "forward", "vm": vm, "remote": remote})
+        # The real Boat CLI with --reverse: --local listens inside the sandbox, --remote is this machine's port.
+        if "--reverse" not in args:
+            return 2
+        vm, vm_port, local = args[1], option(args, "--local"), int(option(args, "--remote"))
+        sock = connect({"op": "forward", "vm": vm, "remote": vm_port})
         line = b""
         while not line.endswith(b"\n"):
             byte = sock.recv(1)
@@ -66,6 +69,8 @@ def main(args):
             line += byte
         if not json.loads(line).get("ok"):
             return 1
+        print(json.dumps({"direction": "reverse", "event": "forward", "id": vm, "localAddress": "127.0.0.1",
+                          "localPort": local, "sandboxAddress": "127.0.0.1", "sandboxPort": int(vm_port)}), flush=True)
         while True:
             fds = array.array("i")
             message, ancillary, _, _ = sock.recvmsg(1, socket.CMSG_SPACE(fds.itemsize))

@@ -235,6 +235,29 @@ class RelayTests(NativeBase):
         log = (boat_run.run_dir("bx_one") / "relay.log").read_text()
         self.assertNotIn(token, log)
 
+    def test_the_reverse_forward_listens_on_the_vm_port_and_reaches_the_relay_here(self):
+        # Boat's reverse forward: --local is the port inside the VM, --remote the port on this server.
+        record = self.run_record()
+        relay = self.relay("bx_one")
+        (line,) = (self.boat / "forwards").read_text().splitlines()
+        self.assertEqual(line, f"bx_one {record['remote_port']} {relay.proxy.server_address[1]}")
+        deadline = time.monotonic() + 10
+        while "reverse forward ready" not in (boat_run.run_dir("bx_one") / "relay.log").read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+
+    def test_a_forward_whose_ports_are_inverted_is_refused(self):
+        # A Boat CLI that reports the forward the other way round (its VM port is not the run's) is not used.
+        record = self.run_record()
+        relay = boat_relay.Relay("bx_one")
+        relay.proxy = type("Proxy", (), {"server_address": ("127.0.0.1", 1)})()
+        event = {"direction": "reverse", "event": "forward", "id": "bx_one", "localPort": record["remote_port"],
+                 "sandboxPort": 1}
+        self.assertFalse(relay.forward_matches(event))
+        self.assertTrue(relay.forward_matches(dict(event, localPort=1, sandboxPort=record["remote_port"])))
+        self.assertFalse(relay.forward_matches(dict(event, localPort=1, sandboxPort=record["remote_port"],
+                                                    id="bx_two")))
+
     def test_the_relay_stops_once_the_run_has_ended(self):
         record = self.run_record()
         relay = self.relay("bx_one")
