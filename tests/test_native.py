@@ -717,6 +717,47 @@ class WrapperTests(NativeBase):
         self.assertEqual(boat_run.providers("bx_order2"), [])
         self.assertEqual(boat_run.load("bx_order2")["retirement"]["status"], "done")
 
+    def test_a_provider_whose_startup_finishes_after_retirement_began_launches_nothing(self):
+        # Admitted while the run was active, then stalled in its startup; the retirement ends the run, and only then
+        # does the startup finish (a relay answers). The launch, under the run lock, sees the ended run.
+        import socket
+        import socketserver
+        record = self.run_record("bx_late")
+        self.fake_cli("codex")
+        self.stalled_relay("bx_late")
+        provider = subprocess.Popen([ROOT / "bin/boat-provider", "app-server"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.home,
+                                    env=dict(os.environ, **{boat_run.RUN_ENV: "bx_late"}))
+        self.addCleanup(provider.kill)
+        deadline = time.monotonic() + 30
+        while not boat_run.providers("bx_late"):
+            self.assertLess(time.monotonic(), deadline, "the provider was not admitted")
+            time.sleep(0.05)
+        retirement = threading.Thread(target=lambda: (patch("sys.stderr").start(), worker.end_run(dict(record))))
+        with patch.object(worker, "PROVIDER_GRACE", 6):
+            retirement.start()
+            while boat_run.load("bx_late").get("state") != "ended":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+
+            class Answer(socketserver.StreamRequestHandler):
+                def handle(self):
+                    for _ in self.rfile:
+                        self.wfile.write(b'{"ok": true, "port": 1}\n')
+
+            server = socketserver.UnixStreamServer(str(boat_run.run_dir("bx_late") / "relay.sock"), Answer)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                out, err = provider.communicate(b"", timeout=20)  # Its startup finishes now.
+            finally:
+                server.shutdown()
+                server.server_close()
+            retirement.join(60)
+        patch.stopall()
+        self.assertEqual(provider.returncode, 127, err)
+        self.assertIn(b"has ended", err)
+        self.assertEqual(self.ssh_calls(), [])
+
     def test_a_running_provider_is_ended_by_retirement_and_leaves_no_vm_process(self):
         record = self.run_record("bx_order3")
         path = self.boat / "vmtools" / "codex"
