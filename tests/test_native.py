@@ -920,6 +920,83 @@ class StartStopTests(NativeBase):
         self.assertIn("retired", printed[0].split("\t"))
         self.assertIn("deleted:bdop_5", printed[0].split("\t"))
 
+    def saving(self, fails):
+        """A double of boat_run.save that raises OSError whenever `fails(record, attempt)` says so."""
+        real, attempts = boat_run.save, []
+
+        def save(record, base=None):
+            attempts.append(json.loads(json.dumps(record)))
+            if fails(record, len(attempts)):
+                raise OSError("disk full")
+            return real(record, base)
+
+        return patch.object(worker.boat_run, "save", side_effect=save), attempts
+
+    def test_a_confirmed_deletion_that_cannot_be_recorded_is_not_reported_and_a_retry_never_deletes_again(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("completed", "bdop_6"))
+        confirmed = lambda record, _: (record.get("deletion") or {}).get("status") == "confirmed"
+        saving, _ = self.saving(confirmed)
+        printed = []
+        with deleting, saving, patch.object(worker.boat_relay, "stop"), patch.object(worker, "PERSIST_DELAY", 0), \
+                patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))), \
+                self.assertRaisesRegex(RuntimeError, "bdop_6.*could not be recorded.*boat-worker stop bx_run"):
+            worker.stop("bx_run")
+        self.assertFalse(any("Deleted" in line for line in printed), printed)
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["deletion"]["operation"]),
+                         ("ended", "pending", "bdop_6"))
+        deleting, calls = self.deletions(("completed", "bdop_6"))
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", "bdop_6")])  # The recorded operation is checked; no second deletion.
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_released_state_that_cannot_be_recorded_fails_and_a_retry_only_records_it(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("completed", "bdop_8"))
+        saving, _ = self.saving(lambda record, _: record.get("state") == "deleted")
+        with deleting, saving, patch.object(worker.boat_relay, "stop"), patch.object(worker, "PERSIST_DELAY", 0), \
+                patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "could not be recorded"):
+            worker.stop("bx_run")
+        self.assertEqual(boat_run.load("bx_run")["state"], "ended")
+        deleting, calls = self.deletions()
+        with deleting, patch.object(worker.boat_relay, "stop"), patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_transient_write_failures_are_retried_and_the_release_still_completes_once(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("completed", "bdop_10"))
+        saving, attempts = self.saving(lambda record, attempt: attempt % 2 == 1)  # Every other write fails.
+        with deleting, saving, patch.object(worker.boat_relay, "stop"), patch.object(worker, "PERSIST_DELAY", 0), \
+                patch("builtins.print"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["deletion"]["status"], record["retirement"]["status"]),
+                         ("deleted", "confirmed", "done"))
+
+    def test_no_vm_deletion_is_requested_unless_the_request_is_recorded_first(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        deleting, calls = self.deletions(("completed", "bdop_11"))
+        saving, _ = self.saving(lambda record, _: True)
+        with deleting, saving, patch.object(worker.boat_relay, "stop"), patch.object(worker, "PERSIST_DELAY", 0), \
+                patch("builtins.print"), patch("sys.stderr"), \
+                self.assertRaisesRegex(RuntimeError, "not fully released"):
+            worker.stop("bx_run")
+        self.assertEqual(calls, [])  # Without a durable record of the request, Boat is never asked to delete.
+        self.assertEqual(boat_run.load("bx_run")["state"], "active")
+
     def test_ending_a_run_stops_its_provider_processes_before_the_vm_goes(self):
         self.apply("codex")
         record = boat_run.new_record("bx_run", "codex", "gpt-6.2-astra", "high", "a worker", self.stub)

@@ -487,6 +487,7 @@ def exact_model(selector, models):
 
 
 PROVIDER_GRACE = 15  # Seconds T3 has to close a retired run's sessions before boat-worker ends them.
+PERSIST_DELAY = 0.5  # Seconds before the first retry of a run record write that failed.
 
 
 def stop_providers(vm):
@@ -520,20 +521,38 @@ def stop_providers(vm):
         raise boat_run.RunError("; ".join(problems))
 
 
+PERSIST_ATTEMPTS = 4
+
+
+def persist(record):
+    """Save the run record, retrying a write that fails; raises RunError when it still cannot be saved. A step
+    that changed something remote is reported as done only after its outcome has been saved here."""
+    for attempt in range(PERSIST_ATTEMPTS):
+        try:
+            boat_run.save(record)
+            return
+        except (OSError, boat_run.RunError, ProfileError) as error:
+            problem = error
+        if attempt + 1 < PERSIST_ATTEMPTS:
+            time.sleep(PERSIST_DELAY * (attempt + 1))
+    raise boat_run.RunError(f"cannot save the run record of {record['vm']}: {problem}")
+
+
 def save_quietly(record, problems=None):
     """Persist the run record; a failure is collected (or ignored) so the next cleanup step still runs."""
     try:
-        boat_run.save(record)
-    except (OSError, boat_run.RunError, ProfileError) as error:
+        persist(record)
+    except boat_run.RunError as error:
         if problems is not None:
-            problems.append(f"cannot save the run record: {error}")
+            problems.append(str(error))
 
 
 def end_run(record, remove=False):
     """Local retirement of a run on this server: it starts nothing more, its instance is retired (or removed, for
-    a run that never ran a thread), its provider processes end and its relay stops. Every step is attempted even
-    when an earlier one fails; the outcome is recorded as `retirement` ("done" or "failed" with its problems), so
-    a later `boat-worker stop` can finish it. Deleting the VM is a separate step (confirm_deletion)."""
+    a run that never ran a thread), its provider processes end and its relay stops, each verified. Every step is
+    attempted even when an earlier one fails; the outcome is recorded as `retirement` ("done" or "failed" with its
+    problems), so a later `boat-worker stop` can finish it. A retirement that cannot be recorded counts as failed.
+    Deleting the VM is a separate step (confirm_deletion)."""
     problems = []
     record["state"] = "ended"
     record.setdefault("ended", boat_run.now())
@@ -546,45 +565,68 @@ def end_run(record, remove=False):
         except Exception as error:  # Collected and reported; the remaining steps and the VM deletion still run.
             problems.append(str(error) or type(error).__name__)
     record["retirement"] = {"status": "failed" if problems else "done", "at": boat_run.now(), "problems": problems}
-    save_quietly(record, problems)
+    try:
+        persist(record)
+    except boat_run.RunError as error:
+        problems.append(str(error))
+        record["retirement"] = dict(record["retirement"], status="failed", problems=problems)
     return problems
+
+
+RESUMABLE = ("pending", "processing", "unconfirmed")
 
 
 def confirm_deletion(record):
     """Delete the run's VM and wait for Boat to confirm it; returns the deletion operation ID.
 
-    Each status Boat reports is recorded as `deletion` before the wait ends, so an interrupted or unconfirmed
+    The request is recorded before Boat is asked (no deletion is requested that this server could not track), and
+    each status Boat reports is recorded as `deletion` before the wait ends, so an interrupted or unconfirmed
     deletion is resumed by the next `boat-worker stop` (it checks the same operation instead of starting another),
-    and a confirmed one is never requested again. A failed deletion is requested anew."""
+    and a confirmed one is never requested again. Writes are retried; a confirmation that still cannot be recorded
+    raises instead of being reported. A failed deletion is requested anew."""
+    vm = record["vm"]
     deletion = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
     if deletion.get("status") == "confirmed":
         return deletion["operation"]
-    resume = deletion.get("operation") if deletion.get("status") in ("pending", "processing", "unconfirmed") else None
+    resume = deletion.get("operation") if deletion.get("status") in RESUMABLE else None
+    if resume is None:
+        record["deletion"] = {"status": "requested", "operation": None, "at": boat_run.now()}
+        persist(record)
 
     def progress(operation, status):
         record["deletion"] = {"status": status, "operation": operation, "at": boat_run.now()}
         save_quietly(record)
 
     try:
-        operation = delete_check_vm(record["vm"], resume, progress)
+        operation = delete_check_vm(vm, resume, progress)
     except BaseException as error:
         last = record.get("deletion") if isinstance(record.get("deletion"), dict) else {}
-        known = last.get("operation") if last.get("status") in ("pending", "processing", "unconfirmed") else None
+        known = last.get("operation") if last.get("status") in RESUMABLE else None
         record["deletion"] = {"status": last.get("status") if known else "failed", "operation": known or None,
                               "at": boat_run.now(), "error": str(error) or type(error).__name__}
         save_quietly(record)
         raise
-    record["deletion"] = {"status": "confirmed", "operation": operation, "at": boat_run.now()}
-    save_quietly(record)
+    confirmed = dict(record, deletion={"status": "confirmed", "operation": operation, "at": boat_run.now()})
+    try:
+        persist(confirmed)  # Only a recorded confirmation counts, here and for released().
+        record.update(confirmed)
+    except boat_run.RunError as error:
+        raise RuntimeError(f"Boat confirmed the deletion of {vm} (operation {operation}), but it could not be "
+                           f"recorded on this server ({error}). Run again: boat-worker stop {vm}") from None
     return operation
 
 
 def released(record):
-    """Mark a run released once both its local retirement and its VM deletion are done."""
+    """Mark a run released once both its local retirement and its VM deletion are done, and record it; raises
+    when that cannot be recorded, so a release is never reported that this server did not save."""
     if (record.get("retirement") or {}).get("status") == "done" and \
             (record.get("deletion") or {}).get("status") == "confirmed":
-        record["state"] = "deleted"
-        save_quietly(record)
+        try:
+            persist(dict(record, state="deleted"))
+            record["state"] = "deleted"
+        except boat_run.RunError as error:
+            raise RuntimeError(f"{record['vm']} is released, but that could not be recorded on this server "
+                               f"({error}). Run again: boat-worker stop {record['vm']}") from None
         return True
     return False
 
@@ -601,7 +643,10 @@ def roll_back(record):
               file=sys.stderr)
     for problem in problems:
         print(f"Warning: cleanup of {vm} on this server: {problem}. Run: boat-worker stop {vm}", file=sys.stderr)
-    released(record)
+    try:
+        released(record)
+    except RuntimeError as error:
+        print(f"Warning: {error}", file=sys.stderr)
 
 
 def start_native(role=None, instance=None, provider=None, model=None, effort=None):
