@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""The binary of a native worker run's T3 provider instance: run the provider CLI on the run's Boat VM.
+
+T3 starts this program exactly as it would start `codex` or `claude`, for sessions and for its own provider
+probes, with T3_BOAT_RUN naming the run (lib/boat_run.py). The same arguments run on the run's VM through
+`boat ssh`, in the same working folder, with standard input, output and error passed through. Frames from T3 that
+hand the provider T3's MCP endpoint are rewritten to the run's relay port on the VM, and T3's bearer token in them
+is replaced by an opaque credential of this process, registered with the run's relay before the frame is sent. The
+VM never receives T3's token; the relay maps the credential back to it, for the tools a worker may use, only while
+this process runs.
+
+Admission. Before it starts anything, the process is admitted to the run under the run's lock (boat_run.admit): the
+run must be active, and its identity is recorded, so a retirement finds and ends it. The VM process is launched
+under the same lock only while the run is still active, so an ended run starts nothing, and it is ended when this
+process dies.
+"""
+import os
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import boat_relay
+import boat_run
+
+
+GRACE = 8  # Seconds a stopped VM process has to exit after its input ends.
+
+
+def fail(message):
+    sys.stderr.write(f"T3 Boat worker: {message}\n")
+    sys.exit(127)
+
+
+def die_with_parent():
+    """In the `boat ssh` child, before it runs: end it when this process dies, even by SIGKILL, so a provider that
+    is killed never leaves its VM session behind. (Linux; elsewhere the child is ended by end of input.)"""
+    parent = os.getppid()
+    try:
+        LIBC.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except AttributeError:
+        return
+    if os.getppid() != parent:
+        os._exit(1)  # The parent died before the request took effect.
+
+
+try:
+    import ctypes
+    LIBC = ctypes.CDLL(None, use_errno=True)
+except (ImportError, OSError):
+    LIBC = None
+
+
+def main():
+    vm = os.environ.get(boat_run.RUN_ENV, "")
+    owner = os.getpid()
+    stopping = threading.Event()  # Set by SIGTERM, SIGINT or SIGHUP, at any point of this process's life.
+    signals = []
+    child = None
+    writing = threading.Lock()
+
+    def end_input():
+        with writing:
+            try:
+                child.stdin.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def stop_child(signum):
+        """End the VM process the way a closed session does, by ending its input; signal it only if it stays."""
+        if child.poll() is not None:
+            return
+        threading.Thread(target=end_input, daemon=True).start()
+
+        def insist():
+            try:
+                child.wait(GRACE)
+            except subprocess.TimeoutExpired:
+                child.send_signal(signum)
+
+        threading.Thread(target=insist, daemon=True).start()
+
+    def stop(signum, _frame):
+        signals.append(signum)
+        stopping.set()
+        if child is not None:
+            stop_child(signum)
+
+    # Installed first, so a stop request before the VM process exists is remembered and nothing is launched.
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
+    try:
+        # Admitted under the run lock: the run is active and this process's identity is recorded, so a retirement
+        # from now on sees it and ends it. Nothing is started, here or on the VM, before that.
+        record = boat_run.admit(vm, owner)
+    except boat_run.RunError as error:
+        fail(str(error))
+    credentials = {}  # T3's MCP token -> this process's opaque credential; only the latter reaches the VM.
+    registered = set()
+
+    def register():
+        """Register this process's new credentials with the relay, before any frame carrying them is sent."""
+        new = {opaque: token for token, opaque in credentials.items() if opaque not in registered}
+        if not new:
+            return
+        reply = boat_relay.call(vm, {"op": "register", "credentials": new})
+        if not reply or not reply.get("ok"):
+            raise boat_run.RunError(f"the relay of run {vm} refused this provider's MCP session")
+        registered.update(new)
+
+    def withdraw():
+        if registered:
+            boat_relay.call(vm, {"op": "release"}, timeout=2)
+        boat_run.track(vm, owner, live=False)
+
+    try:
+        args = [boat_run.rewrite_arg(arg, record, credentials) for arg in sys.argv[1:]]
+        boat_relay.ensure(vm, cancelled=stopping)
+        register()
+        command = boat_run.provider_command(record, args, os.getcwd(), os.environ)
+        # The whole VM command passes the final check too, so nothing assembled around the checked arguments (the
+        # folder, the passed variables) can carry a known T3 token to the VM.
+        boat_run.check_clean(command.encode("utf-8", "surrogateescape"), credentials, "the provider command")
+        # Launched under the run lock, only while the run is still active and no stop was requested: a retirement
+        # that began meanwhile has ended the run, so nothing reaches the VM after it.
+        with boat_run.run_lock(vm, f"launch of provider process {owner} of run {vm}"):
+            if boat_run.load(vm).get("state") != "active":
+                raise boat_run.RunError(boat_run.ended(vm))
+            if stopping.is_set():
+                raise boat_run.RunError(f"this provider of run {vm} was stopped before its VM process started")
+            child = subprocess.Popen(["boat", "ssh", vm, command], stdin=subprocess.PIPE,
+                                     preexec_fn=die_with_parent if LIBC is not None else None)
+    except boat_run.RunError as error:
+        withdraw()
+        fail(str(error))
+    except BaseException:
+        withdraw()
+        raise
+    if stopping.is_set():
+        stop_child(signals[-1])  # A stop that arrived while the VM process was being started.
+
+    def write(frame):
+        with writing:
+            child.stdin.write(frame)
+            child.stdin.flush()
+
+    def pump():
+        source = sys.stdin.buffer
+        try:
+            # Every frame passes the final credential check before any byte of it is written.
+            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register)
+        except boat_run.RunError as error:
+            # Fail closed: the frame is not sent, and the provider's input ends, as when T3 closes the session.
+            sys.stderr.write(f"T3 Boat worker: {error}\n")
+        except (BrokenPipeError, OSError, ValueError, TypeError):
+            pass
+        finally:
+            end_input()
+
+    threading.Thread(target=pump, daemon=True).start()
+    status = child.wait()
+    withdraw()
+    sys.stderr.flush()
+    # T3 can leave standard input open after the provider exits (its `--version` probes do). The reader thread is
+    # then still blocked on it, and a normal interpreter exit would abort on that thread's lock instead of
+    # returning the provider's status, so leave without finalizing it.
+    os._exit(status if status >= 0 else 128 - status)
+
+
+if __name__ == "__main__":
+    main()

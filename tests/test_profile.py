@@ -467,11 +467,29 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("steps.md: contains a NUL byte at offset 5", result.stderr)
         self.assert_disabled("codex-only", "contains a NUL byte")
 
-    def test_lead_instructions_resolve_the_worker_project_before_delegating(self):
+    def test_lead_instructions_delegate_natively_to_the_printed_target(self):
         save(self.home, "codex-only")
         self.serve("codex-only")
         skill = self.skill("codex")
         steps = skill[skill.index("## Start a worker"):skill.index("## Parent updates")]
+        start = steps.index("Run `boat-worker start` from this stub")
+        delegate = steps.index("Call T3's native `delegate_task` from this thread with `target` set to exactly the "
+                               "printed `Delegation target`")
+        self.assertLess(start, delegate)
+        self.assertIn("and no `environmentId` or `projectId`", steps)
+        self.assertIn("The owner never selects a provider for it.", steps)
+        self.assertIn("Never reuse one run's target for another brief, and never point the lead's own instances at "
+                      "a worker.", steps)
+        cleanup = skill[skill.index("## Cleanup"):]
+        self.assertIn("Run `boat-worker stop VM_ID`", cleanup)
+        worker = (ROOT / "bin/boat-worker").read_text()
+        self.assertIn('print("Delegation target: "', worker)  # The line the skill tells the lead to use.
+
+    def test_linked_worker_instructions_resolve_the_worker_project_before_delegating(self):
+        save(self.home, "codex-only")
+        self.serve("codex-only")
+        skill = self.skill("codex")
+        steps = skill[skill.index("`boat-worker start --linked [ROLE]`"):skill.index("## Parent updates")]
         resolve = steps.index("call `t3_project_list` with `environmentId` set to that environment ID")
         delegate = steps.index("`delegate_task` with a `target` holding the linked `environmentId`, the resolved "
                                "`projectId`, and the `providerInstanceId`, exact `model` and `options`")

@@ -104,7 +104,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(rows, {"codex": LEADS["codex+claude"], "claudeAgent": None})
         self.assertEqual(worker.probe_rows(LEADS["claude-only"], "claude-only"), {"claudeAgent": LEADS["claude-only"]})
 
-    def test_start_uses_the_bound_environment_writes_the_guide_and_deletes_on_failure(self):
+    def test_linked_start_uses_the_bound_environment_writes_the_guide_and_deletes_on_failure(self):
         project = self.home / "project"
         project.mkdir()
         for command in (["git", "init", "-q"], ["git", "config", "remote.origin.url", "https://github.com/sample/repo.git"],
@@ -137,8 +137,8 @@ elif a[0] != 'delete': sys.exit(10)
                 calls = self.home / "calls"
                 calls.unlink(missing_ok=True)
                 env = self.env | {"PATH": str(boat.parent) + ":" + self.env["PATH"], "T3_BOAT_PROFILE": profile}
-                result = subprocess.run([ROOT / "bin/boat-worker", "start", *([role] if role else [])], cwd=project,
-                                        env=env, text=True, capture_output=True)
+                result = subprocess.run([ROOT / "bin/boat-worker", "start", "--linked", *([role] if role else [])],
+                                        cwd=project, env=env, text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"for {'a worker' if role is None else 'the harbor-crew ' + role + ' role'}", result.stdout)
                 invoked = [json.loads(line) for line in calls.read_text().splitlines()]
@@ -175,7 +175,7 @@ esac
             subprocess.run(command, cwd=project, env=self.env, check=True)
         return project, self.env | {"PATH": f"{tools}:{self.env['PATH']}"}
 
-    def test_a_long_valid_guide_reaches_both_providers_on_a_dual_provider_worker(self):
+    def test_a_long_valid_guide_reaches_both_providers_on_a_dual_provider_linked_worker(self):
         # 71698 bytes passed twice in one argument exceeded the kernel's 128 KiB argument limit (E2BIG).
         package = write_package(self.home / "long", roles={"scribe": 1}, sets={})
         role_file = package / "crew/scribe/ROLE.md"
@@ -191,7 +191,7 @@ esac
         for name, body in (("codex", "echo 'Logged in using ChatGPT'"), ("claude", 'case "$1" in --version) echo 2.1.330 ;; *) echo \'{"loggedIn":true,"apiProvider":"firstParty","authMethod":"oauth_token"}\' ;; esac')):
             (vmtools / name).write_text(f"#!/bin/sh\n{body}\n")
             (vmtools / name).chmod(0o755)
-        result = subprocess.run([ROOT / "bin/boat-worker", "start", "scribe"], cwd=project, env=env | {
+        result = subprocess.run([ROOT / "bin/boat-worker", "start", "--linked", "scribe"], cwd=project, env=env | {
             "T3_BOAT_PROFILE": "codex+claude"}, text=True, capture_output=True)
         self.assertNotIn("Argument list too long", result.stderr)
         self.assertIn("exit status 7", result.stderr)  # The double's own failure, after the guides were written.

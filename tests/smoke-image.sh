@@ -404,16 +404,39 @@ cat > "$tools/boat" <<'MOCK'
 case "$1 $2" in
   'new --json') echo '{"event":"ready","id":"bx_worker"}' ;;
   'ssh bx_worker') cat > "$HOME/worker-script"; exit 1 ;;
-  'delete --yes') test "$3" = bx_worker && touch "$HOME/worker-deleted" ;;
+  'delete --yes') test "$3" = bx_worker && touch "$HOME/worker-deleted" &&
+    echo '{"operation":{"id":"bdop_smoke","targetId":"bx_worker","kind":"sandbox","status":"completed"}}' ;;
   *) exit 1 ;;
 esac
 MOCK
 chmod +x "$tools/boat"
 cd /data/start-here
-if PATH="$tools:$PATH" boat-worker start $ROLE; then exit 1; fi
+# A role whose assignment has several entries needs one chosen; a native run starts no VM without it.
+instance=
+if [ -n "$ROLE" ]; then
+  profile=$(jq -r .profile /data/profiles/selection.json)
+  entries=$(jq -r --arg role "$ROLE" '.playbook.assignments[$role].entries | length' "/data/profiles/$profile.applied.json")
+  if [ "$entries" -gt 1 ]; then
+    if PATH="$tools:$PATH" boat-worker start $ROLE 2>/dev/null; then exit 1; fi
+    test ! -e "$HOME/worker-script"
+    instance="--instance 1"
+  fi
+fi
+# Native (the default): the VM gets the provider's instructions, the stub folder and no T3 of its own.
+if PATH="$tools:$PATH" boat-worker start $ROLE $instance; then exit 1; fi
 test -e "$HOME/worker-deleted"
 grep -Fq -- "$TEXT" "$HOME/worker-script"
 grep -Fq 'Your result for the lead states only what you observed' "$HOME/worker-script"
+grep -Fq "git config remote.origin.url https://github.com/sample/new-app.git" "$HOME/worker-script"
+! grep -Fq 'npm install' "$HOME/worker-script"
+# The failed start deleted its VM, Boat confirmed it, and the run was retired on this server.
+jq -e '.state == "deleted" and .retirement.status == "done" and .deletion.status == "confirmed"
+  and .deletion.operation == "bdop_smoke"' "$HOME/.t3-boat/runs/bx_worker/run.json" >/dev/null
+rm "$HOME/worker-script" "$HOME/worker-deleted"
+# Linked: the VM gets its own T3, enabled for the profile's providers.
+if PATH="$tools:$PATH" boat-worker start --linked $ROLE; then exit 1; fi
+test -e "$HOME/worker-deleted"
+grep -Fq -- "$TEXT" "$HOME/worker-script"
 grep -Fq '"enabled": true' "$HOME/worker-script"
 rm "$HOME/worker-script" "$HOME/worker-deleted"
 SH
