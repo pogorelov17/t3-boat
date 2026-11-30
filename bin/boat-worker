@@ -966,14 +966,19 @@ def lifetime_settings():
         state, _ = read_applied(runtime_profile(home))
     git = {}
     for key, name in vm_lifetime.GIT_KEYS.items():
-        found = subprocess.run(["git", "config", "--local", "--get", "boat.vm." + name], text=True,
-                               capture_output=True)
+        found = subprocess.run(["git", "config", "--local", "--get", "boat.vm." + name], capture_output=True)
         if found.returncode == 0:  # 1: not set.
-            # Only the newline git ends its answer with is removed: a value with spaces around it is invalid.
-            git[key] = found.stdout[:-1] if found.stdout.endswith("\n") else found.stdout
+            # Read as bytes: only the one newline git ends its answer with is removed, and the rest is decoded
+            # strictly, so a value with spaces, a carriage return or other bytes around it stays invalid.
+            value = found.stdout[:-1] if found.stdout.endswith(b"\n") else found.stdout
+            try:
+                git[key] = value.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError(f"boat.vm.{name}: {value!r} is not valid UTF-8 text, so not a duration") from None
         elif found.returncode != 1:
+            reason = found.stderr.decode("utf-8", "replace").strip()
             raise ValueError(f"boat.vm.{name} cannot be read from this project's git config: "
-                             f"{found.stderr.strip() or 'git exited with status ' + str(found.returncode)}")
+                             f"{reason or 'git exited with status ' + str(found.returncode)}")
     return vm_lifetime.resolve(state.get("vm_lifetime"), git)
 
 

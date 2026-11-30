@@ -1740,6 +1740,27 @@ class StartStopTests(NativeBase):
         self.assertIn("vm_lifetime.extend_by", result.stderr)
         self.assertEqual(self.boat_calls("new"), [])
 
+    def test_a_git_value_with_a_carriage_return_or_bytes_that_are_not_utf8_is_invalid_and_names_its_key(self):
+        # Only the newline git ends its answer with is removed; the rest is decoded strictly and checked as it is.
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_never"}) + "\n"
+        for value in (b"2h\r", b"2h\xa0", b"\xff2h", b"2h\n"):
+            with self.subTest(value=value):
+                subprocess.run([b"git", b"config", b"--local", b"boat.vm.extend-by", value], cwd=self.stub,
+                               check=True)
+                created = len(self.boat_calls("new"))
+                self.assertEqual(subprocess.run(["git", "config", "--local", "--get", "boat.vm.extend-by"],
+                                                cwd=self.stub, capture_output=True).stdout, value + b"\n")
+                result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                        env=dict(os.environ), capture_output=True, timeout=60)
+                subprocess.run(["git", "config", "--local", "--unset", "boat.vm.extend-by"], cwd=self.stub,
+                               check=True)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(stderr.startswith("Boat worker: "), stderr)
+                self.assertIn("boat.vm.extend-by", stderr)
+                self.assertEqual(len(self.boat_calls("new")), created)  # No VM was asked for.
+
     # Repair round 1 (B2, B6, A1) ---------------------------------------------------------------------------------
     def failed_start(self):
         result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
