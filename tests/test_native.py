@@ -73,6 +73,15 @@ def message(text, content_type):
     return json.loads(text)
 
 
+def gone(pid):
+    """Whether process `pid` has exited (a zombie counts as exited). One read of /proc, so a process reaped at any
+    moment counts as exited instead of raising."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
 def secret_call(request_id, label="Deploy key", client="secret-1"):
     return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {
         "name": "request_secret", "arguments": {"label": label, "reason": "test", "delivery": "file",
@@ -974,13 +983,7 @@ class RenewalChildrenTests(unittest.TestCase):
             children.finish(process, 10)
         self.assertEqual(process.returncode, -signal.SIGKILL)
         deadline = time.monotonic() + 10
-        while True:  # The group's other process ends too (it is reparented, so another process reaps it).
-            try:
-                os.kill(grandchild, 0)
-            except ProcessLookupError:
-                break
-            if Path(f"/proc/{grandchild}/stat").read_text().split()[2] == "Z":
-                break
+        while not gone(grandchild):  # The group's other process ends too (it is reparented; another process reaps it).
             self.assertLess(time.monotonic(), deadline, "the child's process group was not ended")
             time.sleep(0.05)
 
@@ -1829,14 +1832,6 @@ class StartStopTests(NativeBase):
         self.assertEqual((record["state"], record["model"]), ("active", "gpt-6.2-astra"))
         self.assertIsNone(boat_run.record_problem(record))
 
-    @staticmethod
-    def gone(pid):
-        """Whether process `pid` has exited (a zombie counts as exited)."""
-        try:
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
-        except (FileNotFoundError, ProcessLookupError):
-            return True
-
     def renewing_relay(self):
         """A started run (its relay not yet started) whose VM is due for renewal while a bound thread runs. Returns
         the fake T3 CLI's folder and the saved record."""
@@ -1862,7 +1857,7 @@ class StartStopTests(NativeBase):
             time.sleep(0.1)
         time.sleep(0.3)
         child = int(started_file.read_text().split()[0])
-        self.assertFalse(self.gone(child))
+        self.assertFalse(gone(child))
         began = time.monotonic()
         with patch("builtins.print"), patch("sys.stderr"):
             worker.stop("bx_run")  # The first stop: it raises unless the whole release is confirmed.
@@ -1871,7 +1866,7 @@ class StartStopTests(NativeBase):
         self.assertEqual((record["state"], record["retirement"]["status"], record["deletion"]["status"]),
                          ("deleted", "done", "confirmed"))
         self.assertFalse(boat_run.same_process(relay))
-        self.assertTrue(self.gone(child), "the renewal's subprocess was left running")
+        self.assertTrue(gone(child), "the renewal's subprocess was left running")
         return record
 
     def test_the_first_stop_succeeds_while_the_relay_waits_for_a_slow_turn_lookup(self):
