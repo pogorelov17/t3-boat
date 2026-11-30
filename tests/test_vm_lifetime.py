@@ -60,5 +60,42 @@ class ResolveTests(unittest.TestCase):
             vm_lifetime.resolve({"renew_every": "1h"}, {})
 
 
+class DecideTests(unittest.TestCase):
+    SETTINGS = {"renew_before_expiry": 900, "extend_by": 3600, "max_lifetime": 43200}
+    CREATED = 1_000_000.0
+
+    def decide(self, age, left, running=True):
+        now = self.CREATED + age
+        return vm_lifetime.decide(now, self.CREATED, now + left, self.SETTINGS, running)
+
+    def test_a_running_turn_renews_a_young_vm_that_has_little_time_left(self):
+        for left in (900, 600, 1):
+            with self.subTest(left=left):
+                self.assertTrue(self.decide(3000, left))
+
+    def test_no_renewal_when_the_turn_is_not_running(self):
+        self.assertFalse(self.decide(3000, 600, running=False))
+
+    def test_no_renewal_once_the_vm_reaches_its_maximum_lifetime(self):
+        for age in (43200, 50000):
+            with self.subTest(age=age):
+                self.assertFalse(self.decide(age, 600))
+        self.assertTrue(self.decide(43199, 600))
+
+    def test_no_renewal_while_more_than_renew_before_expiry_is_left(self):
+        for left in (901, 3000):
+            with self.subTest(left=left):
+                self.assertFalse(self.decide(600, left))
+
+    def test_no_renewal_once_the_vm_has_expired(self):
+        for left in (0, -60):
+            with self.subTest(left=left):
+                self.assertFalse(self.decide(3700, left))
+
+    def test_an_unknown_turn_status_counts_as_running(self):
+        self.assertTrue(self.decide(3000, 600, running=None))
+        self.assertFalse(self.decide(600, 3000, running=None))
+
+
 if __name__ == "__main__":
     unittest.main()

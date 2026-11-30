@@ -32,6 +32,18 @@ def parse_duration(value):
     return seconds
 
 
+def decide(now, created, archive_after, settings, turn_running):
+    """Whether to renew the VM now (all times in epoch seconds): a turn of the run is running (None, when T3 could
+    not tell, counts as running; `max_lifetime` bounds the cost), the VM is younger than `max_lifetime`, it has not
+    expired yet, and at most `renew_before_expiry` seconds are left."""
+    if turn_running is False:
+        return False
+    if now - created >= settings["max_lifetime"]:
+        return False
+    left = archive_after - now
+    return 0 < left <= settings["renew_before_expiry"]
+
+
 def git_name(key):
     return "boat.vm." + GIT_KEYS[key]
 
