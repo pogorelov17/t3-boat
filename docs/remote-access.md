@@ -35,5 +35,4 @@ Only after that command remains running without an error, create a pairing link 
 docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url http://127.0.0.1:3773
 ```
 
-
 Open the URL on that client, or paste it into **Settings → Environments → Add environment → Remote link**. Issue a fresh link for each client.

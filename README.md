@@ -47,7 +47,7 @@ T3 Boat runs T3 Code on your own Linux server, where you plan work with an AI te
 
 ## Why T3 Boat
 
-- **Isolated work.** Every agent runs on its own disposable VM, never on your server.
+- **Isolated work.** Every worker runs on its own disposable VM, never on your server.
 - **Your data stays home.** Chats, questions and history stay on your server.
 - **Credentials stay home too.** T3 credentials never leave your server; a worker can only ask you for a secret.
 - **Nothing left running.** A VM lives while its agent works and is deleted after.
@@ -77,7 +77,7 @@ docker run -d --name t3-boat --hostname "$(hostname -s)" --restart unless-stoppe
   "pogorelov17/t3-boat:${VERSION:?run the commands above first}"
 ```
 
-**2. Run setup.** On a fresh volume the first command only prints the questions setup will ask and stops; run the second once you have your answers. Setup asks for your provider subscriptions and sign-in, an optional playbook, the lead model, a GitHub repository (or to defer it) and a Boat worker environment, then verifies a worker on a temporary VM; see [docs/setup.md](docs/setup.md).
+**2. Run setup.** On a fresh volume, run the first command to see the questions, run the second once you have your answers, then follow its instruction to restart the container and rerun the first command. Setup asks for your provider subscriptions and sign-in, an optional playbook, the lead model, a GitHub repository (or to defer it) and a Boat worker environment, then verifies a worker on a temporary VM; see [docs/setup.md](docs/setup.md).
 
 ```sh
 docker exec -it t3-boat t3-boat setup
@@ -98,7 +98,7 @@ docker restart t3-boat
 docker exec t3-boat t3 connect status --base-dir /data/.t3
 ```
 
-**4. Open your first chat.** Open a chat in your repository and describe the task, such as “Fix the failing date test, explain why it broke and open a pull request with the fix.” The lead turns it into a brief for a worker on a fresh VM and posts the result in your chat.
+**4. Open your first chat.** Open a chat in your repository, or in the **Start here** workspace if you deferred the repository, and describe the task, such as “Fix the failing date test, explain why it broke and open a pull request with the fix.” The lead turns it into a brief for a worker on a fresh VM and posts the result in your chat.
 
 ## Learn more
 
