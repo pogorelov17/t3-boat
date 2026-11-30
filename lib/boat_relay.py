@@ -48,6 +48,7 @@ import vm_lifetime
 SECRET_TOOL = "request_secret"
 RENEW_INTERVAL = 60  # Seconds at least between two renewal checks of the run's VM (vm_lifetime.py).
 T3_TIMEOUT = 20  # Seconds one `t3 thread show` may take.
+clock = time.time  # The wall clock renewal decisions read (tests control it).
 EXTEND_TIMEOUT = 60  # Seconds one `boat extend` may take.
 # The tools a worker may call, each with the arguments T3 0.1.11 documents for it. Both act on the calling thread.
 ALLOWED_TOOLS = {
@@ -335,6 +336,63 @@ class Relay:
         self.forward = None
         self.proxy = None
         self.control = None
+        self.last_renewal_check = None  # clock() of the last renewal check
+        self.max_lifetime_logged = False
+
+    # VM renewal ------------------------------------------------------------------------------------------------------
+    def renew(self):
+        """One renewal check of the run's VM (lib/vm_lifetime.py), at most once every RENEW_INTERVAL seconds: while
+        the run is starting or active, a turn of it runs in T3 and the VM is younger than its maximum lifetime, a VM
+        with at most `renew_before_expiry` seconds left is extended by `extend_by`, and its new expiry is saved in the
+        run record. A run saved without lifetime settings is never renewed. Every problem is logged and the check
+        is simply made again a minute later: it never ends the relay. The parent thread is not told."""
+        now = clock()
+        if self.last_renewal_check is not None and 0 <= now - self.last_renewal_check < RENEW_INTERVAL:
+            return
+        self.last_renewal_check = now
+        try:
+            record = boat_run.load(self.vm, self.base)
+            settings = record.get("vm_lifetime")
+            if record.get("state") not in ("starting", "active") or not isinstance(settings, dict) \
+                    or boat_run.record_problem(record):
+                return
+            created, archive_after = boat_run.timestamp(record["created"]), record["archive_after"]
+            if now - created >= settings["max_lifetime"]:
+                if not self.max_lifetime_logged:
+                    log(self.folder, "renewal stopped: max lifetime reached")
+                    self.max_lifetime_logged = True
+                return
+            if not vm_lifetime.decide(now, created, archive_after, settings, None):
+                return  # Not due whatever T3 says, so T3 is not asked.
+            running = turn_running(record["instance"], self.base)
+            if running is None:
+                log(self.folder, "turn status unknown (T3 could not be asked); treated as running")
+            if not vm_lifetime.decide(now, created, archive_after, settings, running):
+                return
+        except Exception as error:  # Never ends the relay; checked again a minute later.
+            log(self.folder, f"renewal check failed: {type(error).__name__}")
+            return
+        try:
+            expiry = extend(self.vm, settings["extend_by"])
+        except (OSError, subprocess.SubprocessError) as error:
+            status = getattr(error, "returncode", None)
+            log(self.folder, f"renew failed: boat extend {self.vm} " +
+                (f"exited with status {status}" if status is not None else f"did not answer ({type(error).__name__})")
+                + f"; retried in {RENEW_INTERVAL} s")
+            return
+        expiry = expiry if expiry is not None else clock() + settings["extend_by"]
+        try:
+            with boat_run.run_lock(self.vm, f"VM renewal of run {self.vm}", self.base):
+                saved = boat_run.load(self.vm, self.base)
+                if saved.get("state") in ("starting", "active") and not boat_run.record_problem(saved):
+                    saved["archive_after"] = expiry
+                    boat_run.save(saved, self.base)
+        except Exception as error:
+            log(self.folder, f"renewed {self.vm}, but its new expiry could not be saved ({type(error).__name__}); "
+                             f"checked again in {RENEW_INTERVAL} s")
+            return
+        log(self.folder, f"renewed {self.vm} by {settings['extend_by']} s; it now expires at "
+                         + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry)))
 
     # Secret delivery -------------------------------------------------------------------------------------------
     def copy_to_vm(self, path):
@@ -632,6 +690,7 @@ class Relay:
                         log(self.folder, f"reverse forward exited with status {self.forward.returncode}; restarting")
                     self.start_forward()
                 self.credentials.prune()
+                self.renew()
                 self.stopping.wait(2)
         finally:
             self.close()

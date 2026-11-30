@@ -504,6 +504,140 @@ class RelayTests(NativeBase):
         self.assertFalse(self.forward_ready(record["remote_port"]))
         self.assertIsNotNone(relay.forward.poll())
 
+    # VM renewal (vm_lifetime.py) -------------------------------------------------------------------------------------
+    # The relay's clock is controlled: self.now is the time it sees. Boat's expiry in its answer is fixed here.
+    EXPIRY = "2026-11-30T16:00:00.000Z"
+
+    def renewal_run(self, left, age=3000, state="active", lifetime=True, **statuses):
+        """A run whose VM was created `age` seconds before self.now and has `left` seconds left, with the default
+        lifetime settings, and T3 threads bound to its instance with `statuses`."""
+        self.now = time.time()
+        self.clock = patch.object(boat_relay, "clock", side_effect=lambda: self.now)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        record = self.run_record(state=state)
+        record["created"] = datetime.fromtimestamp(self.now - age, timezone.utc).isoformat(timespec="seconds")
+        if lifetime:
+            record["vm_lifetime"] = dict(boat_relay.vm_lifetime.DEFAULTS)
+            record["archive_after"] = self.now + left
+        boat_run.save(record)
+        self.assertIsNone(boat_run.record_problem(record))
+        self.t3_root = self.threads(**statuses)
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {"id": "bx_one", "archiveAfter": self.EXPIRY,
+                                                                         "ttlSeconds": 3600}}))
+        return record
+
+    def relay_log(self):
+        path = boat_run.run_dir("bx_one") / "relay.log"
+        return path.read_text() if path.exists() else ""
+
+    def wait_for(self, condition, what, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail(f"{what} did not happen within {seconds} s")
+            time.sleep(0.1)
+
+    def test_a_running_child_renews_a_vm_with_little_time_left_exactly_once_and_records_its_expiry(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        self.relay("bx_one")
+        self.wait_for(lambda: "renewed" in self.relay_log(), "the renewal")
+        self.assertEqual(self.extends(), [["extend", "bx_one", "--ttl", "3600", "--json"]])
+        expiry = datetime(2026, 11, 30, 16, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], expiry)
+        boat_run.saved("bx_one")  # Still a record this server writes (raises BadRecord otherwise).
+        time.sleep(4.5)  # Two more turns of the relay's loop within the same minute: no second renewal.
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(self.relay_log().count("renewed"), 1)
+
+    def test_a_second_check_within_a_minute_asks_nothing(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        boat_run.save(dict(boat_run.load("bx_one"), archive_after=self.now + 600))  # As if it were not renewed.
+        calls = (self.t3_root / "calls").read_text()
+        for later in (1, 30, 59):
+            self.now = record["archive_after"] - 600 + later
+            relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual((self.t3_root / "calls").read_text(), calls)  # T3 was not asked either.
+        self.now += 1  # 60 s after the first check.
+        relay.renew()
+        self.assertEqual(len(self.extends()), 2)
+
+    def test_no_renewal_while_no_bound_thread_is_running(self):
+        for statuses in ({"child-1": "completed"}, {}):
+            with self.subTest(statuses=statuses):
+                (self.boat / "extends").unlink(missing_ok=True)
+                self.renewal_run(600, **statuses)
+                boat_relay.Relay("bx_one").renew()
+                self.assertEqual(self.extends(), [])
+                self.assertNotIn("renewed", self.relay_log())
+
+    def test_no_renewal_for_an_ended_run_whose_relay_stops(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        boat_run.save(dict(record, state="ended", ended=boat_run.now()))
+        relay.renew()
+        self.assertEqual(self.extends(), [])
+        thread = threading.Thread(target=relay.serve, kwargs={"forward": False}, daemon=True)
+        thread.start()
+        thread.join(15)
+        self.assertFalse(thread.is_alive())  # The relay stopped without a renewal.
+        self.assertEqual(self.extends(), [])
+
+    def test_no_renewal_once_the_vm_reaches_its_maximum_lifetime_which_is_logged_once(self):
+        self.renewal_run(600, age=43200, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        for _ in range(3):
+            relay.renew()
+            self.now += 61
+        self.assertEqual(self.extends(), [])
+        self.assertEqual(self.relay_log().count("renewal stopped: max lifetime reached"), 1)
+
+    def test_no_renewal_while_more_than_renew_before_expiry_is_left(self):
+        self.renewal_run(3000, **{"child-1": "running"})
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+        self.assertFalse((self.t3_root / "calls").exists())  # Nothing was due, so T3 was not asked.
+
+    def test_a_failed_renewal_is_logged_and_retried_a_minute_later_while_the_relay_keeps_serving(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        (self.boat / "extend-status").write_text("1")
+        self.relay("bx_one")
+        self.wait_for(lambda: "renew failed" in self.relay_log(), "the failed renewal")
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], record["archive_after"])
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+        self.assertTrue(self.forward_ready(record["remote_port"]))
+        self.now += 61
+        self.wait_for(lambda: len(self.extends()) == 2, "the retry")
+        self.wait_for(lambda: self.relay_log().count("renew failed") == 2, "the second failure's log line")
+        (self.boat / "extend-status").unlink()
+        self.now += 61
+        self.wait_for(lambda: "renewed" in self.relay_log(), "the renewal after the failures")
+        self.assertEqual(len(self.extends()), 3)
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+
+    def test_a_run_saved_without_lifetime_settings_is_never_renewed(self):
+        self.renewal_run(600, lifetime=False, **{"child-1": "running"})
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+
+    def test_an_unknown_turn_status_is_logged_and_counts_as_running(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        (self.t3_root / "fail").touch()
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertIn("turn status unknown", self.relay_log())
+
+    def test_without_boats_expiry_the_renewal_records_now_plus_extend_by(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {"id": "bx_one"}}))
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], self.now + 3600)
+
 
 class RenewalHelperTests(NativeBase):
     """What the relay's renewal check asks: whether a turn of the run is running, and Boat to extend the VM."""
