@@ -46,4 +46,3 @@ def selector(entry):
     """A compact human-readable provider/model selector."""
     key = "model" if "model" in entry else "family"
     return f"{entry['provider']} / {key}:{entry[key]} / {entry['effort']}"
-
