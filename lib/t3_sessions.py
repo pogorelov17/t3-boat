@@ -155,10 +155,13 @@ def reading(home=None):
         db.close()
 
 
-def bindings(instance, home=None):
-    """Every thread binding of a session of exactly `instance` in T3's projection: [(thread, session, status)]."""
+def bindings(instance, home=None, required=False):
+    """Every thread binding of a session of exactly `instance` in T3's projection: [(thread, session, status)]. A
+    missing database has none, unless `required`: then it raises DetachError, since the projection cannot be read."""
     with reading(home) as db:
         if db is None:
+            if required:
+                raise DetachError(f"T3's database {database(home)} does not exist")
             return []
         return [tuple(row) for row in db.execute(
             f"SELECT b.thread_id, s.provider_session_id, s.status FROM {BINDINGS} b JOIN {SESSIONS} s "

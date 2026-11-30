@@ -943,13 +943,18 @@ def undo_start(record, missing_ok=False):
         print(f"Warning: {error}", file=sys.stderr)
 
 
-def save_while_running(record, step):
-    """Save a starting run's record under the run lock, unless a retirement has ended it meanwhile."""
+def save_while_running(record, step, changes):
+    """Save a start step's own field `changes` into the starting run's saved record, read again under the run lock,
+    unless a retirement has ended the run meanwhile; `record` then holds the saved record. So every field another
+    process saved meanwhile, such as the expiry the run's relay records when it renews the VM, is kept."""
     vm = record["vm"]
     with boat_run.run_lock(vm, f"{step} of run {vm}"):
-        if boat_run.load(vm).get("state") not in ("starting", "active"):
+        saved = boat_run.saved(vm)
+        if saved.get("state") not in ("starting", "active"):
             raise RuntimeError(f"The run {vm} was ended while it started; nothing more is started for it")
-        persist(record)
+        saved.update(changes)
+        persist(saved)
+    record.update(saved)
 
 
 def lifetime_settings():
@@ -964,7 +969,8 @@ def lifetime_settings():
         found = subprocess.run(["git", "config", "--local", "--get", "boat.vm." + name], text=True,
                                capture_output=True)
         if found.returncode == 0:  # 1: not set.
-            git[key] = found.stdout.strip()
+            # Only the newline git ends its answer with is removed: a value with spaces around it is invalid.
+            git[key] = found.stdout[:-1] if found.stdout.endswith("\n") else found.stdout
         elif found.returncode != 1:
             raise ValueError(f"boat.vm.{name} cannot be read from this project's git config: "
                              f"{found.stderr.strip() or 'git exited with status ' + str(found.returncode)}")
@@ -1000,11 +1006,9 @@ def start_native(role=None, instance=None, provider=None, model=None, effort=Non
                                "see the message above") from None
         boat_relay.ensure(vm)
         wait_for_tunnel(record)
-        record["state"] = "active"
-        save_while_running(record, "activation")
+        save_while_running(record, "activation", {"state": "active"})
         boat_run.set_instance(record, True)
-        record["model"] = exact_model(selector, discover(record))
-        save_while_running(record, "model choice")
+        save_while_running(record, "model choice", {"model": exact_model(selector, discover(record))})
     except BaseException:
         roll_back(record, saved)
         raise

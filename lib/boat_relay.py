@@ -48,8 +48,10 @@ import vm_lifetime
 SECRET_TOOL = "request_secret"
 RENEW_INTERVAL = 60  # Seconds at least between two renewal checks of the run's VM (vm_lifetime.py).
 T3_TIMEOUT = 20  # Seconds one `t3 thread show` may take.
+LOOKUP_TIMEOUT = 30  # Seconds one whole turn lookup may take, over every bound thread.
 EXTEND_TIMEOUT = 60  # Seconds one `boat extend` may take.
-clock = time.time  # The wall clock renewal decisions read (tests control it).
+clock = time.time  # The wall clock: a VM's age and expiry (tests control it).
+monotonic = time.monotonic  # The clock that spaces renewal checks and bounds a lookup (tests control it).
 # The tools a worker may call, each with the arguments T3 0.1.11 documents for it. Both act on the calling thread.
 ALLOWED_TOOLS = {
     SECRET_TOOL: {"label", "reason", "url", "placeholder", "delivery", "value", "timeoutMs", "clientRequestId"},
@@ -274,42 +276,127 @@ def filter_tools(message):
     return message
 
 
-def turn_running(instance, home=None):
+class Cancelled(Exception):
+    """The relay is stopping: the renewal's running child process was ended, and no new one starts."""
+
+
+class Children:
+    """The child processes of the relay's renewal checks (`t3 thread show`, `boat extend`). Each runs in its own
+    process group, its output captured as bytes, so no diagnostic it prints can fail its caller. A stopping relay
+    ends them at once (cancel) instead of waiting for them, and none starts after that."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.running = set()
+
+    def start(self, command):
+        """Start `command`; raises Cancelled once the relay is stopping, or OSError when it cannot start."""
+        with self.lock:
+            if self.cancelled:
+                raise Cancelled()
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True)
+            self.running.add(process)
+        return process
+
+    def finish(self, process, timeout):
+        """The standard output (bytes) of `process` once it has exited with status 0. Raises Cancelled when the
+        relay ended it, TimeoutExpired (having ended it) when it takes longer than `timeout` seconds, and
+        CalledProcessError when it exits with another status."""
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            self.kill(process)
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            timed_out = True
+        with self.lock:
+            self.running.discard(process)
+            if self.cancelled:
+                raise Cancelled()
+        if timed_out:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, process.args, stdout, stderr)
+        return stdout
+
+    def run(self, command, timeout):
+        return self.finish(self.start(command), timeout)
+
+    @staticmethod
+    def kill(process):
+        """End `process` and its process group, unless it has already been reaped."""
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def cancel(self):
+        """End every running child now; no child starts after this. Its caller's finish raises Cancelled."""
+        with self.lock:
+            self.cancelled = True
+            for process in self.running:
+                self.kill(process)
+
+
+def turn_running(instance, home=None, children=None):
     """Whether a turn of the run is running in T3: True when a thread bound to a session of provider instance
-    `instance` has status `running` (`t3 thread show THREAD --json`), False when every bound thread reports another
-    status or none is bound, and None when that cannot be told (T3's bindings or a thread's status cannot be read).
-    The thread IDs come from T3's projection (t3_sessions.bindings), since `t3 thread list` omits child threads."""
+    `instance` has status `running` (`t3 thread show THREAD --json`), False when T3's projection can be read and
+    every bound thread reports another status or none is bound, and None when that cannot be told: the projection
+    is missing or cannot be read, a thread's status cannot be read or is null, or the lookup took LOOKUP_TIMEOUT
+    seconds in all. A running thread wins over unknown ones. The thread IDs come from T3's projection
+    (t3_sessions.bindings), since `t3 thread list` omits child threads. Raises Cancelled when the relay stops."""
+    children = children or Children()
+    deadline = monotonic() + LOOKUP_TIMEOUT
     try:
-        threads = sorted({thread for thread, _, _ in t3_sessions.bindings(instance, home)})
-    except Exception:  # T3's database cannot be read now; the caller treats the turn as running.
+        threads = sorted({thread for thread, _, _ in t3_sessions.bindings(instance, home, required=True)})
+    except Exception:  # T3's database is missing or cannot be read now; the caller treats the turn as running.
         return None
     unknown = False
     for thread in threads:
+        left = deadline - monotonic()
+        if left <= 0:
+            return None  # The lookup's time is spent; the threads not asked are unknown.
         try:
-            result = subprocess.run(["t3", "thread", "show", thread, "--json"], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, check=True, timeout=T3_TIMEOUT)
-            status = json.loads(result.stdout)["thread"]["status"]
+            status = json.loads(children.run(["t3", "thread", "show", thread, "--json"],
+                                             min(T3_TIMEOUT, left)))["thread"]["status"]
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
             unknown = True
             continue
         if status == "running":
             return True
+        if not isinstance(status, str) or not status:
+            unknown = True  # A null or missing status says nothing about the turn.
     return None if unknown else False
 
 
-def extend(vm, seconds):
-    """Ask Boat to let `vm` live `seconds` more from now (`boat extend VM --ttl SECONDS --json`, which sets the time
-    left, Boat CLI 1.0.112). Returns the new expiry Boat reports for `vm` (its `archiveAfter`) in epoch seconds, or
-    None when its answer holds none. Raises CalledProcessError or TimeoutExpired when Boat does not extend it."""
-    result = subprocess.run(["boat", "extend", vm, "--ttl", str(seconds), "--json"], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, check=True, timeout=EXTEND_TIMEOUT)
+def extend_command(vm, seconds):
+    """`boat extend VM --ttl SECONDS --json`, which sets the time `vm` has left to `seconds` (Boat CLI 1.0.112)."""
+    return ["boat", "extend", vm, "--ttl", str(seconds), "--json"]
+
+
+def reported_expiry(vm, stdout):
+    """The new expiry Boat's `boat extend` answer reports for `vm` (its `archiveAfter`) in epoch seconds, or None
+    when it holds none."""
     try:
-        sandbox = json.loads(result.stdout)["sandbox"]
+        sandbox = json.loads(stdout)["sandbox"]
         if sandbox["id"] != vm:
             return None
         return datetime.fromisoformat(sandbox["archiveAfter"].replace("Z", "+00:00")).timestamp()
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
+
+
+def extend(vm, seconds, children=None):
+    """Ask Boat to let `vm` live `seconds` more from now (extend_command). Returns the new expiry Boat reports
+    (reported_expiry). Raises CalledProcessError or TimeoutExpired when Boat does not extend it."""
+    children = children or Children()
+    return reported_expiry(vm, children.run(extend_command(vm, seconds), EXTEND_TIMEOUT))
 
 
 def peer(connection):
@@ -336,50 +423,69 @@ class Relay:
         self.forward = None
         self.proxy = None
         self.control = None
-        self.last_renewal_check = None  # clock() of the last renewal check
+        self.last_renewal_check = None  # monotonic() of the last renewal check
         self.max_lifetime_logged = False
+        self.children = Children()  # The renewal's child processes, ended when the relay stops.
+        self.renewal = None  # The thread that runs the renewal checks while the relay serves.
 
     # VM renewal ------------------------------------------------------------------------------------------------------
     def renew(self):
-        """One renewal check of the run's VM (lib/vm_lifetime.py), at most once every RENEW_INTERVAL seconds: while
-        the run is starting or active, a turn of it runs in T3 and the VM is younger than its maximum lifetime, a VM
-        with at most `renew_before_expiry` seconds left is extended by `extend_by`, and its new expiry is saved in the
-        run record. A run saved without lifetime settings is never renewed. Every problem is logged and the check
-        is simply made again a minute later: it never ends the relay. The parent thread is not told."""
-        now = clock()
-        if self.last_renewal_check is not None and 0 <= now - self.last_renewal_check < RENEW_INTERVAL:
+        """One renewal check of the run's VM (lib/vm_lifetime.py), at most once every RENEW_INTERVAL seconds on the
+        monotonic clock: while the run is starting or active, a turn of it runs in T3 and the VM is younger than its
+        maximum lifetime, a VM with at most `renew_before_expiry` seconds left is extended by `extend_by`, and its new
+        expiry is saved in the run record. A run saved without lifetime settings is never renewed. Every problem is
+        logged and the check is simply made again a minute later: it never ends the relay. The parent thread is not
+        told. Once the relay stops, its running child process is ended and the check ends (Children.cancel)."""
+        started = monotonic()
+        if self.last_renewal_check is not None and started - self.last_renewal_check < RENEW_INTERVAL:
             return
-        self.last_renewal_check = now
+        self.last_renewal_check = started
         try:
-            record = boat_run.load(self.vm, self.base)
-            settings = record.get("vm_lifetime")
-            if record.get("state") not in ("starting", "active") or not isinstance(settings, dict) \
-                    or boat_run.record_problem(record):
-                return
-            created, archive_after = boat_run.timestamp(record["created"]), record["archive_after"]
-            if now - created >= settings["max_lifetime"]:
-                if not self.max_lifetime_logged:
-                    log(self.folder, "renewal stopped: max lifetime reached")
-                    self.max_lifetime_logged = True
-                return
-            if not vm_lifetime.decide(now, created, archive_after, settings, None):
-                return  # Not due whatever T3 says, so T3 is not asked.
-            running = turn_running(record["instance"], self.base)
-            if running is None:
-                log(self.folder, "turn status unknown (T3 could not be asked); treated as running")
-            if not vm_lifetime.decide(now, created, archive_after, settings, running):
-                return
+            self.check_renewal()
+        except Cancelled:
+            log(self.folder, "renewal check ended: the relay is stopping")
         except Exception as error:  # Never ends the relay; checked again a minute later.
             log(self.folder, f"renewal check failed: {type(error).__name__}")
+
+    def due(self, record, now):
+        """The run's lifetime settings when `record` makes its VM due for renewal at wall time `now`, whatever T3
+        says (vm_lifetime.decide); else None."""
+        settings = record.get("vm_lifetime")
+        if record.get("state") not in ("starting", "active") or not isinstance(settings, dict) \
+                or boat_run.record_problem(record):
+            return None
+        created = boat_run.timestamp(record["created"])
+        if now - created >= settings["max_lifetime"]:
+            if not self.max_lifetime_logged:
+                log(self.folder, "renewal stopped: max lifetime reached")
+                self.max_lifetime_logged = True
+            return None
+        return settings if vm_lifetime.decide(now, created, record["archive_after"], settings, None) else None
+
+    def check_renewal(self):
+        record = boat_run.load(self.vm, self.base)
+        if self.due(record, clock()) is None:
+            return  # Not due whatever T3 says, so T3 is not asked.
+        running = turn_running(record["instance"], self.base, self.children)  # Slow: no lock is held.
+        if running is None:
+            log(self.folder, "turn status unknown (T3 could not be asked); treated as running")
+        if running is False:
             return
+        # Admission, under the run lock that retirement takes to end the run: the record and the time are read
+        # again after the lookup, and the call starts before the lock is released. So a retirement either ends the
+        # run first, and no call starts, or comes after the call has started, and its stop of this relay ends it.
+        with boat_run.run_lock(self.vm, f"VM renewal of run {self.vm}", self.base):
+            settings = self.due(boat_run.load(self.vm, self.base), clock())
+            if settings is None:
+                return
+            try:
+                process = self.children.start(extend_command(self.vm, settings["extend_by"]))
+            except OSError as error:
+                return self.renew_failed(error)
         try:
-            expiry = extend(self.vm, settings["extend_by"])
+            expiry = reported_expiry(self.vm, self.children.finish(process, EXTEND_TIMEOUT))
         except (OSError, subprocess.SubprocessError) as error:
-            status = getattr(error, "returncode", None)
-            log(self.folder, f"renew failed: boat extend {self.vm} " +
-                (f"exited with status {status}" if status is not None else f"did not answer ({type(error).__name__})")
-                + f"; retried in {RENEW_INTERVAL} s")
-            return
+            return self.renew_failed(error)
         expiry = expiry if expiry is not None else clock() + settings["extend_by"]
         try:
             with boat_run.run_lock(self.vm, f"VM renewal of run {self.vm}", self.base):
@@ -393,6 +499,19 @@ class Relay:
             return
         log(self.folder, f"renewed {self.vm} by {settings['extend_by']} s; it now expires at "
                          + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry)))
+
+    def renew_failed(self, error):
+        status = getattr(error, "returncode", None)
+        log(self.folder, f"renew failed: boat extend {self.vm} " +
+            (f"exited with status {status}" if status is not None else f"did not answer ({type(error).__name__})")
+            + f"; retried in {RENEW_INTERVAL} s")
+
+    def renewing(self):
+        """The renewal thread: a check (renew) every turn until the relay stops. It runs apart from the serve loop,
+        so slow renewal I/O never holds up the relay's stop."""
+        while not self.stopping.is_set():
+            self.renew()
+            self.stopping.wait(2)
 
     # Secret delivery -------------------------------------------------------------------------------------------
     def copy_to_vm(self, path):
@@ -684,18 +803,21 @@ class Relay:
             thread.start()
         log(self.folder, "relay ready")
         try:
+            self.renewal = threading.Thread(target=self.renewing, daemon=True)
+            self.renewal.start()
             while not self.stopping.is_set() and self.active():
                 if forward and (self.forward is None or self.forward.poll() is not None):
                     if self.forward is not None:
                         log(self.folder, f"reverse forward exited with status {self.forward.returncode}; restarting")
                     self.start_forward()
                 self.credentials.prune()
-                self.renew()
                 self.stopping.wait(2)
         finally:
             self.close()
 
     def close(self):
+        self.stopping.set()  # Also when the run has ended: the renewal thread stops too.
+        self.children.cancel()  # A renewal's running child process ends now; none starts after this.
         if self.forward is not None and self.forward.poll() is None:
             self.forward.terminate()
             try:
@@ -707,6 +829,8 @@ class Relay:
                 server.shutdown()
                 server.server_close()
         (self.folder / "relay.sock").unlink(missing_ok=True)
+        if self.renewal is not None:
+            self.renewal.join(5)  # Its child, if any, has been ended; at most a local read or write is left.
         log(self.folder, "relay stopped")
 
 
