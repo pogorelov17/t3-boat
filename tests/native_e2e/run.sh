@@ -30,6 +30,10 @@ export NWT_CHROME_PROFILE=$E/chrome T3_RUNTIME
 
 umask 077
 rm -rf /tmp/nwt-coord  # The simulated VMs' copies of coordinator paths, on this host.
+# Production workers already have `/data` and `/data/.t3` as root-owned 0755 directories. The simulated VMs run
+# directly on this host, so model that fixed, non-writable ancestor layout at the coordinator's absolute path.
+# Native bootstrap may prepare only its final `scratch` child; project and secret setup keep their existing path.
+sudo -n install -d -m 755 -o root -g root /tmp/nwt-coord /tmp/nwt-coord/home /tmp/nwt-coord/home/.t3
 rm -rf "$E" && mkdir -p "$E/sock" "$E/vms" "$E/evidence" && chmod 777 "$E/sock"
 log() { printf '%s %s\n' "$(date +%T)" "$*" | tee -a "$E/evidence/run.log"; }
 in_coord() { docker exec -w "$STUB" nwt-coord "$@"; }
@@ -86,6 +90,9 @@ cleanup() {
   docker rm -f nwt-coord >/dev/null 2>&1 || true
   [[ -f $E/agent.pid ]] && kill "$(cat "$E/agent.pid")" 2>/dev/null || true
   rm -f "$E/pair-url" "$E"/dummy-*
+  # Make the fixed test-only path removable after bootstrap gave its scratch child to the worker UID.
+  sudo -n chown -R "$(id -u):$(id -g)" /tmp/nwt-coord >/dev/null 2>&1 || true
+  rm -rf /tmp/nwt-coord
 }
 trap cleanup EXIT
 
@@ -332,9 +339,18 @@ cwd = parent.get("cwd")
 direct = isinstance(cwd, str) and os.path.dirname(cwd) == root and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", os.path.basename(cwd))
 same = child.get("cwd") == cwd
 default_exec = any(f" pwd={cwd} " in text for text in child.get("assistant", [])) if direct else False
+ancestor = os.stat(os.path.dirname(root))
+scratch = os.stat(root)
+workspace = os.stat(cwd) if direct else None
+permissions = ((ancestor.st_uid, ancestor.st_gid, ancestor.st_mode & 0o777) == (0, 0, 0o755)
+               and (scratch.st_uid, scratch.st_gid, scratch.st_mode & 0o777) == (os.getuid(), os.getgid(), 0o700)
+               and workspace is not None
+               and (workspace.st_uid, workspace.st_gid, workspace.st_mode & 0o777)
+                   == (os.getuid(), os.getgid(), 0o700))
 print("scratch workspace:", cwd if direct else "not a direct managed scratch child")
 print("Codex child kept scratch workspace:", same, "default exec cwd:", default_exec)
-sys.exit(0 if direct and same and default_exec else 1)
+print("root-owned fixed ancestor and unprivileged scratch root/child:", permissions)
+sys.exit(0 if direct and same and default_exec and permissions else 1)
 PY
 sessions() { in_coord python3 /opt/nwt/harness/sessions.py "boat-$CODEX_VM" "boat-$CLAUDE_VM" "boat-$CRASH_VM" >"$1"; }
 # Both children of the Codex instance are bound to one live T3 session: one Codex app server serves both.
