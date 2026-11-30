@@ -252,10 +252,6 @@ class Package:
         except (OSError, ValueError):
             commit = ""
         self.commit = commit if re.fullmatch(r"[0-9a-f]{7,64}", commit) else None
-        rules = data.get("model_rules", [])
-        if not isinstance(rules, list):
-            raise PlaybookError(f"{manifest_path}: model_rules must be a list")
-        self.model_rules = rules
         sets = data.get("model_sets", {})
         if not isinstance(sets, dict) or not all(isinstance(v, str) for v in sets.values()):
             raise PlaybookError(f"{manifest_path}: model_sets must map names to file paths")
@@ -283,10 +279,7 @@ class Package:
                                     "family and effort for each entry")
             result[role] = [{"provider": PROVIDER_IDS[e["provider"]], "family": e["family"].strip(),
                              "effort": e["effort"].strip()} for e in entries]
-        exceptions = data.get("exceptions", [])
-        if not isinstance(exceptions, list):
-            raise PlaybookError(f"{path}: exceptions must be a list")
-        return {"roles": result, "exceptions": exceptions, "path": path}
+        return {"roles": result, "path": path}
 
     # The loaded package, from memory only.
 

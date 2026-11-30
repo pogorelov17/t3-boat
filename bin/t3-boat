@@ -666,11 +666,6 @@ def set_role(profile, role, provider, family, model, effort):
     exact = resolved_assignment(row, available)
     if exact is None:
         raise RoleError(f"{role_models.selector(row)} does not resolve to a currently selectable model and effort")
-    assignments = role_models.effective(package, model_set, overrides)
-    violations = role_models.rule_violations(package, assignments,
-                                             resolver=lambda entry: resolved_assignment(entry, available))
-    if violations:
-        raise RoleError("override violates the playbook model rules: " + "; ".join(violations))
     previous = role_models.effective(package, model_set, attachment.get("role_overrides", {}))[role]
     before = ", ".join(role_models.selector(entry) for entry in previous["entries"]) or "team lead chooses"
     updated = json.loads(json.dumps(state))

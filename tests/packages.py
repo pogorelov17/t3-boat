@@ -25,7 +25,7 @@ CUSTOM_SETS = {
 }
 
 
-def write_package(root, roles=None, sets=None, name="harbor-crew", rules=None, version="7.1.0", lead_role=None):
+def write_package(root, roles=None, sets=None, name="harbor-crew", version="7.1.0", lead_role=None):
     """Write a package to `root` and return its path. `roles` maps role names to instance counts."""
     root = Path(root)
     roles = CUSTOM_ROLES if roles is None else roles
@@ -44,10 +44,7 @@ def write_package(root, roles=None, sets=None, name="harbor-crew", rules=None, v
     for set_name, assignments in sets.items():
         path = root / "assignments" / f"{set_name}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"schema": 1, "name": set_name, "roles": assignments,
-                                    "exceptions": [{"role": "rigger", "instance": 2, "reason": "test"}]}))
+        path.write_text(json.dumps({"schema": 1, "name": set_name, "roles": assignments}))
         manifest["model_sets"][set_name] = f"assignments/{set_name}.json"
-    if rules is not None:
-        manifest["model_rules"] = rules
     (root / "team.json").write_text(json.dumps(manifest, indent=2))
     return root

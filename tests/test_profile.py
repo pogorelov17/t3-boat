@@ -132,7 +132,6 @@ class ProfileTests(unittest.TestCase):
                 self.assertIn(f"| {role} | {count} | {playbook_skills.skill_path(base, package, role)} |", skill)
             self.assertIn("### Model assignment: `both-providers`", skill)
             self.assertIn("| rigger | 3 | claudeAgent | haiku | medium |", skill)
-            self.assertIn('"reason": "test"', skill)
             note = (base / FILES[provider]).read_text()
             self.assertIn("load and follow its harbor-master guide at "
                           + str(playbook_skills.skill_path(base, package, "harbor-master")), note)

@@ -165,7 +165,7 @@ docker exec t3-boat t3-boat roles reset ROLE
 docker exec t3-boat t3-boat roles reset --all
 ```
 
-`set` validates the enabled subscription, the live model catalog and the playbook's model constraints, then atomically updates the profile, generated lead skill and applied worker record. It affects future delegations; already-running workers keep their launch model. No image rebuild or container restart is needed. The lead model itself remains a setup choice.
+`set` validates the enabled subscription and the live model catalog, then atomically updates the profile, generated lead skill and applied worker record. It affects future delegations; already-running workers keep their launch model. No image rebuild or container restart is needed. The lead model itself remains a setup choice.
 
 ### 4. Connect your devices and open your first chat
 

@@ -168,7 +168,7 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
         lines += ["", "No model set of the package is selected for this profile, so the package assigns no models "
                       "here. Choose each worker's model yourself and name it in the parent update."]
     else:
-        data = package.model_set(model_set) if model_set else {"exceptions": [], "path": None}
+        data = package.model_set(model_set) if model_set else {"path": None}
         title = f"### Model assignment: `{model_set}`" if model_set else "### Model assignment overrides"
         origin = f"Selected in setup from {data['path']}. " if model_set else ""
         lines += ["", title, "",
@@ -187,12 +187,6 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
                 lines.append(f"| {_cell(role)} | {number} | {entry['provider']} | "
                              f"{shown} | {_cell(entry['effort'])} | "
                              f"{assignment['source']} |")
-        if data["exceptions"]:
-            lines += ["", "Exceptions declared by this model set, as written in it:", "", "```json",
-                      json.dumps(data["exceptions"], indent=2), "```"]
-    if package.model_rules:
-        lines += ["", "Model rules declared by the package's `team.json`, as written in it:", "", "```json",
-                  json.dumps(package.model_rules, indent=2), "```"]
     lines += ["", "An explicit owner request may choose another listed model for one delegation without saving it. "
               "For a persistent change to future tasks, first show `t3-boat roles`, show the proposed diff, and "
               "only on explicit owner approval run `t3-boat roles set ROLE ...`. Never persist a model change on "

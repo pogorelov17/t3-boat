@@ -57,7 +57,6 @@ crew_package() {  # Roles harbor-master x1, rigger x3, qa_bot x2; model sets duo
    "harbor-master": {"instances": 1, "bundle": ["people/harbor-master/ROLE.md", "house-rules.md"]},
    "rigger": {"instances": 3, "bundle": ["people/rigger/ROLE.md", "house-rules.md"]},
    "qa_bot": {"instances": 2, "bundle": ["people/qa_bot/ROLE.md", "house-rules.md"]}},
- "model_rules": [{"roles": ["qa_bot"], "must_differ_from": "rigger"}],
  "model_sets": {"duo": "sets/duo.json", "claude-solo": "sets/claude-solo.json"}}
 JSON
   cat > "$team/sets/duo.json" <<'JSON'

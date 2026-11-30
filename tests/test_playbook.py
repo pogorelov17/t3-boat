@@ -101,10 +101,9 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(package.entry("both-providers", "harbor-master")["family"], "opus")
         self.assertIsNone(package.entry("both-providers", "qa_bot"))
 
-    def test_a_package_without_model_sets_or_rules_is_valid(self):
+    def test_a_package_without_model_sets_is_valid(self):
         package = playbook.load(write_package(self.root, roles={"solo": 1}, sets={}))
         self.assertEqual(package.model_set_paths, {})
-        self.assertEqual(package.model_rules, [])
         self.assertEqual(package.fitting_sets(("codex",)), [])
 
     def test_malformed_packages_name_the_file(self):
@@ -130,7 +129,6 @@ class PackageTests(unittest.TestCase):
             "outside": dict(manifest, roles={"a": {"instances": 1, "bundle": ["../secret.md"]}}),
             "absolute": dict(manifest, roles={"a": {"instances": 1, "bundle": ["/etc/passwd"]}}),
             "absent file": dict(manifest, roles={"a": {"instances": 1, "bundle": ["nope.md"]}}),
-            "rules": dict(manifest, model_rules={"x": 1}),
         }
         for label, data in broken.items():
             with self.subTest(label):
@@ -155,7 +153,6 @@ class PackageTests(unittest.TestCase):
             "provider list": {"roles": {"rigger": dict(entry, provider=["codex"])}},
             "provider object": {"roles": {"rigger": [dict(entry, provider={"codex": 1})]}},
             "family number": {"roles": {"rigger": dict(entry, family=6)}},
-            "exceptions": {"roles": {"rigger": entry}, "exceptions": {"rigger": 1}},
             "no roles": {"roles": []},
         }
         for label, data in broken.items():
