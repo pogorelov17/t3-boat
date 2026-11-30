@@ -402,13 +402,6 @@ def reported_expiry(vm, stdout):
         return None
 
 
-def extend(vm, seconds, children=None):
-    """Ask Boat to let `vm` live `seconds` more from now (extend_command). Returns the new expiry Boat reports
-    (reported_expiry). Raises CalledProcessError or TimeoutExpired when Boat does not extend it."""
-    children = children or Children()
-    return reported_expiry(vm, children.run(extend_command(vm, seconds), EXTEND_TIMEOUT))
-
-
 def peer(connection):
     """The process at the other end of a Unix socket, from the kernel: its identity, or None."""
     try:

@@ -748,6 +748,13 @@ class RelayTests(NativeBase):
 class RenewalHelperTests(NativeBase):
     """What the relay's renewal check asks: whether a turn of the run is running, and Boat to extend the VM."""
 
+    def extend(self, vm, seconds):
+        """`boat extend` as the relay's renewal check runs it (Relay.check_renewal): started with Children.start,
+        waited for with Children.finish, and Boat's answer read with reported_expiry."""
+        children = boat_relay.Children()
+        process = children.start(boat_relay.extend_command(vm, seconds))
+        return boat_relay.reported_expiry(vm, children.finish(process, boat_relay.EXTEND_TIMEOUT))
+
     def test_a_turn_is_running_when_one_bound_thread_of_the_instance_is_running(self):
         self.threads(**{"child-1": "completed", "child-2": "running"})
         self.threads(instance="boat-bx_other", **{"other-1": "running"})
@@ -786,7 +793,7 @@ class RenewalHelperTests(NativeBase):
     def test_extend_runs_exactly_boats_extend_and_returns_its_expiry(self):
         (self.boat / "extend-output").write_text(json.dumps({"sandbox": {
             "id": "bx_one", "archiveAfter": "2026-11-30T14:42:41.115Z", "ttlSeconds": 3600}}))
-        expiry = boat_relay.extend("bx_one", 3600)
+        expiry = self.extend("bx_one", 3600)
         self.assertEqual(self.extends(), [["extend", "bx_one", "--ttl", "3600", "--json"]])
         self.assertAlmostEqual(expiry, datetime(2026, 11, 30, 14, 42, 41, 115000, tzinfo=timezone.utc).timestamp())
 
@@ -796,14 +803,14 @@ class RenewalHelperTests(NativeBase):
                        {"sandbox": {"id": "bx_two", "archiveAfter": "2026-11-30T14:42:41.115Z"}}, {"ok": True}, []):
             with self.subTest(output=output):
                 (self.boat / "extend-output").write_text(json.dumps(output))
-                self.assertIsNone(boat_relay.extend("bx_one", 600))
+                self.assertIsNone(self.extend("bx_one", 600))
         (self.boat / "extend-output").write_text("not json")
-        self.assertIsNone(boat_relay.extend("bx_one", 600))
+        self.assertIsNone(self.extend("bx_one", 600))
 
     def test_extend_raises_when_boat_fails(self):
         (self.boat / "extend-status").write_text("1")
         with self.assertRaises(subprocess.CalledProcessError):
-            boat_relay.extend("bx_one", 3600)
+            self.extend("bx_one", 3600)
         self.assertEqual(len(self.extends()), 1)
 
     def test_a_missing_t3_projection_makes_the_turn_status_unknown(self):
@@ -825,7 +832,7 @@ class RenewalHelperTests(NativeBase):
         (self.boat / "extend-status").write_text("1")
         (self.boat / "extend-stderr").write_bytes(b"\xff\n")
         with self.assertRaises(subprocess.CalledProcessError) as raised:
-            boat_relay.extend("bx_one", 3600)
+            self.extend("bx_one", 3600)
         self.assertEqual(raised.exception.returncode, 1)
 
     def test_the_whole_turn_lookup_is_bounded_not_only_each_thread(self):
