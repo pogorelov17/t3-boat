@@ -1180,6 +1180,72 @@ class StartStopTests(NativeBase):
 
         return patch.object(worker, "delete_check_vm", side_effect=delete), calls
 
+    def test_the_vm_lifetime_settings_and_the_initial_expiry_are_saved_with_the_run(self):
+        self.apply("codex")
+        self.driver = "codex"
+        subprocess.run(["git", "config", "--local", "boat.vm.extend-by", "2h"], cwd=self.stub, check=True)
+        self.start()
+        record = boat_run.load("bx_run")
+        self.assertEqual(record["vm_lifetime"], {"renew_before_expiry": 900, "extend_by": 7200, "max_lifetime": 43200})
+        created = boat_run.timestamp(record["created"])
+        self.assertEqual(record["archive_after"], created + boat_run.INITIAL_TTL)
+        self.assertEqual(boat_run.INITIAL_TTL, 3600)
+        self.assertIsNone(boat_run.record_problem(record))
+        # A run saved before these fields existed is still a valid record; malformed ones are not.
+        old = {k: v for k, v in record.items() if k not in ("vm_lifetime", "archive_after")}
+        self.assertIsNone(boat_run.record_problem(old))
+        for change in ({"vm_lifetime": {"extend_by": 7200}}, {"vm_lifetime": dict(record["vm_lifetime"], extend_by=0)},
+                       {"vm_lifetime": dict(record["vm_lifetime"], extend_by="2h")}, {"archive_after": "soon"},
+                       {"archive_after": True}):
+            with self.subTest(change=change):
+                self.assertIsNotNone(boat_run.record_problem(dict(record, **change)))
+        self.assertIsNotNone(boat_run.record_problem({k: v for k, v in record.items() if k != "archive_after"}))
+
+    def test_the_profiles_vm_lifetime_section_reaches_the_run_and_git_overrides_it_per_key(self):
+        self.apply("codex")
+        path = boat_profile.profile_path("codex+claude")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                        vm_lifetime={"renew_before_expiry": "10m", "max_lifetime": "8h"})))
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        subprocess.run(["git", "config", "--local", "boat.vm.max-lifetime", "6h"], cwd=self.stub, check=True)
+        self.driver = "codex"
+        self.start()
+        self.assertEqual(boat_run.load("bx_run")["vm_lifetime"],
+                         {"renew_before_expiry": 600, "extend_by": 3600, "max_lifetime": 21600})
+
+    def test_an_invalid_vm_lifetime_setting_fails_the_start_before_any_vm_and_names_its_key(self):
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_never"}) + "\n"
+        for key, value, named in (("extend-by", "0", "boat.vm.extend-by"),
+                                  ("max-lifetime", "-5m", "boat.vm.max-lifetime"),
+                                  ("renew-before-expiry", "abc", "boat.vm.renew-before-expiry"),
+                                  ("extend-by", "1d", "boat.vm.extend-by"),
+                                  ("renew-before-expiry", "2h", "renew_before_expiry")):
+            with self.subTest(key=key, value=value):
+                subprocess.run(["git", "config", "--local", "boat.vm." + key, value], cwd=self.stub, check=True)
+                result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                        env=dict(os.environ), capture_output=True, text=True, timeout=60)
+                subprocess.run(["git", "config", "--local", "--unset", "boat.vm." + key], cwd=self.stub, check=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr.startswith("Boat worker: "), result.stderr)
+                self.assertIn(named, result.stderr)
+                self.assertEqual(self.boat_calls("new"), [])
+                self.assertFalse(boat_run.run_dir("bx_never").exists())
+
+    def test_an_invalid_profile_vm_lifetime_value_fails_the_start_before_any_vm_and_names_its_key(self):
+        self.apply("codex")
+        path = boat_profile.profile_path("codex+claude")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), vm_lifetime={"extend_by": "0"})))
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                env=dict(os.environ), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("Boat worker: "), result.stderr)
+        self.assertIn("vm_lifetime.extend_by", result.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+
     def boat_calls(self, command):
         path = self.boat / "calls"
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -2646,7 +2712,8 @@ class StartStopTests(NativeBase):
 
         wrong = {"version": "1", "vm": None, "instance": "boat-bx_other", "provider": "pi", "model": 5, "effort": None,
                  "role": 5, "label": None, "workspace": 7, "t3_port": "3773", "remote_port": True,
-                 "secrets_dir": None, "state": "paused", "created": 0, "ended": 5}
+                 "secrets_dir": None, "state": "paused", "created": 0, "ended": 5,
+                 "vm_lifetime": {"extend_by": "1h"}, "archive_after": "soon"}
         for key in record:
             if key not in ("retirement", "deletion"):
                 if key != "ended":  # A time no release step reads, and absent from some test records.

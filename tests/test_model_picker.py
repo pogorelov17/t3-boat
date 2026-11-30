@@ -94,6 +94,14 @@ class PickerTests(unittest.TestCase):
         self.choose("refresh", "", profile="codex-only", attachment=attachment)
         self.assertEqual(self.saved("codex-only")["lead"]["model"], "gpt-6.10-sol")
 
+    def test_setup_keeps_the_owners_vm_lifetime_section(self):
+        self.choose("gpt-6.2-astra", "medium", "", profile="codex-only")
+        path = self.home / "profiles/codex-only.json"
+        path.write_text(json.dumps(dict(self.saved("codex-only"), vm_lifetime={"extend_by": "2h"})))
+        self.choose("edit", "gpt-6.2-astra", "xhigh", "", profile="codex-only")
+        self.assertEqual(self.saved("codex-only")["lead"]["effort"], "xhigh")
+        self.assertEqual(self.saved("codex-only")["vm_lifetime"], {"extend_by": "2h"})
+
     def test_edit_changes_the_row_and_unavailable_choices_are_asked_again(self):
         self.choose("gpt-6.2-astra", "medium", "", profile="codex-only")
         self.choose("edit", "gpt-6.2-astra", "xhigh", "", profile="codex-only")

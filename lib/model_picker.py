@@ -121,7 +121,10 @@ def configure(profile, attachment, package=None):
         hint = ", or 'refresh' for the playbook's suggestion" if suggested and suggested != row else ""
         action = input(f"Enter to accept, 'edit' to change it{hint}: ").strip().lower()
         if not action:
-            prepare(profile, {PARENT: row, "playbook": attachment}, loaded=loaded)
+            chosen = {PARENT: row, "playbook": attachment}
+            if state and "vm_lifetime" in state:  # The owner's own setting; setup does not ask for it.
+                chosen["vm_lifetime"] = state["vm_lifetime"]
+            prepare(profile, chosen, loaded=loaded)
             return row
         if action == "refresh" and hint:
             row = dict(suggested)

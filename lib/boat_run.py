@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import boat_profile
+import vm_lifetime
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = ROOT / "bin/boat-provider"
@@ -64,6 +65,12 @@ FIELDS = {"version": int, "vm": str, "instance": str, "provider": str, "model": 
           "role": (str, type(None)), "label": str, "workspace": str, "t3_port": int, "remote_port": int,
           "secrets_dir": str, "state": str, "created": str}
 PROVISIONAL = ("vm", "instance", "provider", "state")
+# Fields a full record has when its start resolved the VM lifetime settings (lib/vm_lifetime.py); records saved
+# before they existed have neither: `vm_lifetime` ({setting: seconds}) and `archive_after` (when Boat ends the VM,
+# as this server last knows it, in epoch seconds).
+LIFETIME = ("vm_lifetime", "archive_after")
+# The lifetime in seconds Boat gives a new worker VM (`boat new --ttl`); the run's relay renews it (boat_relay.py).
+INITIAL_TTL = 3600
 PARTS = ("ended", "retirement", "deletion")
 OPERATION_ID = re.compile(r"bdop_[a-zA-Z0-9]+")
 DELETION_STATUS = re.compile(r"[A-Za-z0-9 _.:-]{1,40}")
@@ -152,11 +159,19 @@ def record_problem(record):
     when it is one of them. A release decides from the record what is left to do, so a part that is missing, of
     another type or contradicts the rest is never read as a step not taken (such as a deletion never requested)."""
     fields = FIELDS if "version" in record else PROVISIONAL
-    if set(record) - set(PARTS) != set(fields):
+    lifetime = set(LIFETIME) if "version" in record and set(LIFETIME) & set(record) else set()
+    if set(record) - set(PARTS) - lifetime != set(fields) or (lifetime and not lifetime <= set(record)):
         return f"its fields are {sorted(record)}"
     for key in fields:
         if not _typed(record[key], FIELDS[key]):
             return f"its {key} is not a {getattr(FIELDS[key], '__name__', 'text or null')}"
+    if lifetime:
+        settings = record["vm_lifetime"]
+        if not isinstance(settings, dict) or set(settings) != set(vm_lifetime.DEFAULTS) or not all(
+                _typed(value, int) and value > 0 for value in settings.values()):
+            return "its vm_lifetime is not one this server records"
+        if not _typed(record["archive_after"], (int, float)):
+            return "its archive_after is not a number"
     if "version" in record and (record["version"] != 1 or not all(
             0 < record[port] < 65536 for port in ("t3_port", "remote_port"))):
         return "its version or ports are not ones this server writes"
@@ -456,10 +471,17 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def new_record(vm, provider, model, effort, label, workspace, role=None, base=None):
+def timestamp(text):
+    """Epoch seconds of a time this server recorded with now()."""
+    return datetime.fromisoformat(text).timestamp()
+
+
+def new_record(vm, provider, model, effort, label, workspace, role=None, base=None, lifetime=None):
+    """A starting run's record. With `lifetime` (vm_lifetime.resolve's settings), it also holds them and the VM's
+    initial expiry, INITIAL_TTL seconds after `created`, which the run's relay renews."""
     if provider not in CLI:
         raise RunError(f"provider must be one of {', '.join(CLI)}")
-    return {
+    record = {
         "version": 1, "vm": check_vm(vm), "instance": instance_id(vm), "provider": provider, "model": model,
         "effort": effort, "role": role, "label": label, "workspace": str(workspace), "t3_port": t3_port(),
         # The VM port the run's provider processes reach the relay on. One VM serves one run, so a fixed port is
@@ -467,6 +489,10 @@ def new_record(vm, provider, model, effort, label, workspace, role=None, base=No
         "remote_port": 47000 + int.from_bytes(os.urandom(2), "big") % 10000,
         "secrets_dir": str(secrets_dir(base)), "state": "starting", "created": now(),
     }
+    if lifetime is not None:
+        record["vm_lifetime"] = dict(lifetime)
+        record["archive_after"] = timestamp(record["created"]) + INITIAL_TTL
+    return record
 
 
 def target(record):
