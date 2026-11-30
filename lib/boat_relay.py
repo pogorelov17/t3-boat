@@ -329,12 +329,17 @@ class Children:
 
     @staticmethod
     def kill(process):
-        """End `process` and its process group, unless it has already been reaped."""
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        """End `process` and its process group, only while its leader is known not to be reaped: once reaped, its
+        ID may belong to another process group, and nothing is signalled. The check and the signal hold Popen's own
+        wait lock, which CPython's Popen holds whenever it reaps (wait, poll and communicate, which finish runs
+        without the children lock), so the leader cannot be reaped between them. Popen holds that lock while it
+        blocks only in a wait without a timeout, which nothing here does, so taking it never waits long."""
+        with process._waitpid_lock:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def cancel(self):
         """End every running child now; no child starts after this. Its caller's finish raises Cancelled."""

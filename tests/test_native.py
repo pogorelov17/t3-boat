@@ -884,6 +884,100 @@ class RenewalHelperTests(NativeBase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+class ReapRacing(subprocess.Popen):
+    """A Popen whose next read of `returncode`, once `race` is set, first lets another thread reap it, as the
+    renewal thread's Children.finish (communicate) can between Children.cancel's check and its signal."""
+    race = False
+
+    @property
+    def returncode(self):
+        value = self.__dict__.get("_returncode")  # What the reader sees: the reap below comes just after.
+        if self.race:
+            self.race = False
+            reaper = threading.Thread(target=self.poll)  # Reaps the exited leader unless its reaping is held off.
+            reaper.start()
+            reaper.join(5)
+        return value
+
+    @returncode.setter
+    def returncode(self, value):
+        self.__dict__["_returncode"] = value
+
+
+class RenewalChildrenTests(unittest.TestCase):
+    """A stopping relay ends its renewal children, but never signals a process group whose leader may be reaped:
+    its ID may then belong to another process group."""
+
+    def exited(self, cls=subprocess.Popen):
+        """A child process that has exited and is not reaped yet, in its own process group."""
+        process = cls(["true"], stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(process.wait)
+        deadline = time.monotonic() + 10
+        while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return process
+
+    def signals(self):
+        """os.killpg and os.kill, recording for each call whether its target's leader was already reaped."""
+        sent = []
+
+        def record(real):
+            def call(pid, sig):
+                try:
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    reaped = False
+                except ChildProcessError:
+                    reaped = True
+                sent.append((real.__name__, pid, reaped))
+                return real(pid, sig)
+            return call
+
+        return sent, (patch("os.killpg", side_effect=record(os.killpg)),
+                      patch("os.kill", side_effect=record(os.kill)))
+
+    def test_a_leader_reaped_between_cancels_check_and_its_signal_is_never_signalled(self):
+        process = self.exited(ReapRacing)
+        children = boat_relay.Children()
+        children.running.add(process)  # Started, and its finish has not removed it yet.
+        sent, patches = self.signals()
+        process.race = True
+        with patches[0], patches[1]:
+            children.cancel()
+        self.assertEqual([call for call in sent if call[2]], [])  # No signal to a reaped leader's ID.
+        self.assertTrue(children.cancelled)
+
+    def test_a_leader_reaped_before_cancel_is_not_signalled(self):
+        process = self.exited()
+        process.poll()  # finish's communicate reaped it; finish has not removed it from `running` yet.
+        self.assertIsNotNone(process.returncode)
+        children = boat_relay.Children()
+        children.running.add(process)
+        sent, patches = self.signals()
+        with patches[0], patches[1]:
+            children.cancel()
+        self.assertEqual(sent, [])
+
+    def test_cancel_ends_a_running_childs_whole_process_group(self):
+        children = boat_relay.Children()
+        process = children.start(["sh", "-c", "sleep 60 & echo $!; wait"])
+        grandchild = int(process.stdout.readline())
+        children.cancel()
+        with self.assertRaises(boat_relay.Cancelled):
+            children.finish(process, 10)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while True:  # The group's other process ends too (it is reparented, so another process reaps it).
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            if Path(f"/proc/{grandchild}/stat").read_text().split()[2] == "Z":
+                break
+            self.assertLess(time.monotonic(), deadline, "the child's process group was not ended")
+            time.sleep(0.05)
+
+
 class WrapperTests(NativeBase):
     def fake_cli(self, name):
         """A provider CLI on the fake VM that records its arguments and standard input, then echoes one line."""
