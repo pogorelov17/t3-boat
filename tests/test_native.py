@@ -653,6 +653,20 @@ class RelayTests(NativeBase):
         self.assertEqual(len(self.extends()), 1)
         self.assertIn("turn status unknown", self.relay_log())
 
+    def test_a_finished_turn_reported_after_the_lookups_deadline_is_unknown_and_renews(self):
+        self.renewal_run(600, **{"child-1": "completed"})
+        real_run = boat_relay.Children.run
+
+        def late_run(children, command, timeout):
+            output = real_run(children, command, timeout)
+            self.elapsed += boat_relay.LOOKUP_TIMEOUT + 1  # The answer came after the whole lookup's deadline.
+            return output
+
+        with patch.object(boat_relay.Children, "run", late_run):
+            boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertIn("turn status unknown", self.relay_log())
+
     def test_without_boats_expiry_the_renewal_records_now_plus_extend_by(self):
         self.renewal_run(600, **{"child-1": "running"})
         (self.boat / "extend-output").write_text(json.dumps({"sandbox": {"id": "bx_one"}}))
@@ -889,6 +903,26 @@ class RenewalHelperTests(NativeBase):
         with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.2), \
                 patch.object(boat_relay.t3_sessions, "bindings", side_effect=slow):
             self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+
+    def answered(self, status, after):
+        """turn_running for the one bound thread, whose `t3 thread show` answers `status` `after` seconds into a
+        lookup of 0.2 s, on a controlled monotonic clock."""
+        clock = [100.0]
+
+        class Answering:
+            @staticmethod
+            def run(command, timeout):
+                clock[0] += after
+                return json.dumps({"thread": {"id": command[3], "status": status}})
+
+        with patch.object(boat_relay, "monotonic", lambda: clock[0]), patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.2):
+            return boat_relay.turn_running("boat-bx_one", children=Answering())
+
+    def test_a_status_read_after_the_lookups_deadline_is_unknown_unless_it_is_running(self):
+        self.threads(**{"child-1": "running"})
+        self.assertIsNone(self.answered("completed", 0.4))
+        self.assertIs(self.answered("completed", 0.1), False)
+        self.assertIs(self.answered("running", 0.4), True)
 
     def test_a_readable_projection_without_bindings_read_within_the_deadline_is_no_running_turn(self):
         self.threads(**{"child-1": "running"})

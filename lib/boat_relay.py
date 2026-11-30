@@ -379,7 +379,9 @@ def turn_running(instance, home=None, children=None):
             unknown = True
             continue
         if status == "running":
-            return True
+            return True  # Even when it came late: a running thread wins over the unknown ones.
+        if budget.left() <= 0:
+            return None  # Read after the lookup's deadline: too late to count as a finished turn.
         if not isinstance(status, str) or not status:
             unknown = True  # A null or missing status says nothing about the turn.
     return None if unknown else False
