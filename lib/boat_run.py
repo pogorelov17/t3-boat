@@ -170,6 +170,8 @@ def record_problem(record):
         if not isinstance(settings, dict) or set(settings) != set(vm_lifetime.DEFAULTS) or not all(
                 _typed(value, int) and value > 0 for value in settings.values()):
             return "its vm_lifetime is not one this server records"
+        if settings["renew_before_expiry"] >= settings["extend_by"]:  # A start refuses these (vm_lifetime.resolve).
+            return "its vm_lifetime renews no earlier than extend_by, which a start refuses"
         if not _typed(record["archive_after"], (int, float)):
             return "its archive_after is not a number"
     if "version" in record and (record["version"] != 1 or not all(

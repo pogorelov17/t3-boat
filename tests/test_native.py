@@ -1700,7 +1700,8 @@ class StartStopTests(NativeBase):
         self.assertIsNone(boat_run.record_problem(old))
         for change in ({"vm_lifetime": {"extend_by": 7200}}, {"vm_lifetime": dict(record["vm_lifetime"], extend_by=0)},
                        {"vm_lifetime": dict(record["vm_lifetime"], extend_by="2h")}, {"archive_after": "soon"},
-                       {"archive_after": True}):
+                       {"archive_after": True}, {"vm_lifetime": dict(record["vm_lifetime"], renew_before_expiry=7200)},
+                       {"vm_lifetime": dict(record["vm_lifetime"], renew_before_expiry=7201)}):
             with self.subTest(change=change):
                 self.assertIsNotNone(boat_run.record_problem(dict(record, **change)))
         self.assertIsNotNone(boat_run.record_problem({k: v for k, v in record.items() if k != "archive_after"}))
@@ -3356,6 +3357,10 @@ class StartStopTests(NativeBase):
                     yield f"no {key}", variant(drop(key))
                 yield f"{key} of a wrong type", variant(put(key, wrong[key]))
         yield "an unknown field", variant(put("extra", 1))
+        if "vm_lifetime" in record:  # Settings a start refuses: each renewal would leave the VM no more time.
+            limit = record["vm_lifetime"]["extend_by"]
+            yield "a renewal threshold of extend_by", variant(put("vm_lifetime", "renew_before_expiry", limit))
+            yield "a renewal threshold over extend_by", variant(put("vm_lifetime", "renew_before_expiry", limit + 1))
         if "version" in record:
             yield "version 2", variant(put("version", 2))
         state = record["state"]
@@ -3426,6 +3431,7 @@ class StartStopTests(NativeBase):
 
     def test_a_corrupted_record_is_refused_before_any_retirement_or_deletion_and_its_bytes_are_kept(self):
         records = {self.shape(record): record for record in self.genuine_records()}
+        self.assertTrue(any("vm_lifetime" in record for record in records.values()))  # Its corruptions are covered.
         path = boat_run.run_dir("bx_run") / "run.json"
         for record in records.values():
             for name, corrupted in self.corruptions(record):
