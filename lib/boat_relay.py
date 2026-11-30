@@ -348,18 +348,23 @@ def turn_running(instance, home=None, children=None):
     """Whether a turn of the run is running in T3: True when a thread bound to a session of provider instance
     `instance` has status `running` (`t3 thread show THREAD --json`), False when T3's projection can be read and
     every bound thread reports another status or none is bound, and None when that cannot be told: the projection
-    is missing or cannot be read, a thread's status cannot be read or is null, or the lookup took LOOKUP_TIMEOUT
-    seconds in all. A running thread wins over unknown ones. The thread IDs come from T3's projection
-    (t3_sessions.bindings), since `t3 thread list` omits child threads. Raises Cancelled when the relay stops."""
+    is missing, locked or cannot be read, a thread's status cannot be read or is null, or the lookup took
+    LOOKUP_TIMEOUT seconds in all, the read of the projection included. A running thread wins over unknown ones. The
+    thread IDs come from T3's projection (t3_sessions.bindings), since `t3 thread list` omits child threads. Raises
+    Cancelled when the relay stops."""
     children = children or Children()
-    deadline = monotonic() + LOOKUP_TIMEOUT
+    budget = t3_sessions.Budget(LOOKUP_TIMEOUT, clock=monotonic)  # The whole lookup's one deadline.
     try:
-        threads = sorted({thread for thread, _, _ in t3_sessions.bindings(instance, home, required=True)})
-    except Exception:  # T3's database is missing or cannot be read now; the caller treats the turn as running.
-        return None
+        # Bounded by the budget: its wait for a lock, and a statement still running when it is spent, end then.
+        threads = sorted({thread for thread, _, _ in t3_sessions.bindings(instance, home, required=True,
+                                                                         budget=budget)})
+    except Exception:  # T3's database is missing, locked or cannot be read in time; the caller treats the turn
+        return None  # as running.
+    if budget.left() <= 0:
+        return None  # Read too late to tell: even "no thread is bound" may no longer hold.
     unknown = False
     for thread in threads:
-        left = deadline - monotonic()
+        left = budget.left()
         if left <= 0:
             return None  # The lookup's time is spent; the threads not asked are unknown.
         try:

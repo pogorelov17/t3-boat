@@ -4,6 +4,7 @@ These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a doubl
 T3 0.1.11 and real provider flows are exercised separately (see tests/native_e2e/run.sh).
 """
 import contextlib
+import gc
 import http.client
 import io
 import json
@@ -835,6 +836,52 @@ class RenewalHelperTests(NativeBase):
             self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
         self.assertLess(time.monotonic() - started, 2.8)
         self.assertLess(len((root / "calls").read_text().splitlines()), 3)  # Not every thread was asked.
+
+    def test_a_projection_read_slower_than_the_lookups_deadline_is_unknown_within_it(self):
+        # T3's bindings table, replaced by a view that binds nothing and takes many seconds to read.
+        self.threads()
+        self.sessions_db.session("session-x", "boat-bx_one")
+        with self.sessions_db.db() as db:
+            db.execute(f"DROP TABLE {boat_relay.t3_sessions.BINDINGS}")
+            db.execute(f"CREATE VIEW {boat_relay.t3_sessions.BINDINGS} (provider_session_id, thread_id) AS "
+                       "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 60000000) "
+                       "SELECT 'session-x', 'never' FROM c WHERE x < 0")
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.5):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_locked_projection_is_unknown_within_the_lookups_deadline(self):
+        self.threads(**{"child-1": "running"})
+        gc.collect()  # Closes the fake's finished connections, which would keep the lock below from being taken.
+        holder = sqlite3.connect(boat_relay.t3_sessions.database(self.home), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")  # Held for the whole lookup: no reader gets in.
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.5):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_no_bindings_read_after_the_lookups_deadline_are_unknown_not_a_finished_turn(self):
+        self.threads()
+
+        def slow(*args, **kwargs):
+            time.sleep(0.4)
+            return []
+
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.2), \
+                patch.object(boat_relay.t3_sessions, "bindings", side_effect=slow):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+
+    def test_a_readable_projection_without_bindings_read_within_the_deadline_is_no_running_turn(self):
+        self.threads(**{"child-1": "running"})
+        self.sessions_db.session("session-unbound", "boat-bx_unbound")  # A session of the instance, no thread.
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 5):
+            self.assertIs(boat_relay.turn_running("boat-bx_unbound"), False)
+            self.assertIs(boat_relay.turn_running("boat-bx_none"), False)
+        self.assertLess(time.monotonic() - started, 5)
 
 
 class WrapperTests(NativeBase):
