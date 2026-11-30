@@ -78,18 +78,17 @@ class AuditTests(unittest.TestCase):
         self.assertIn("(ai-install.md#connect-your-accounts-and-verify-a-worker)",
                       section(guide, "## Connect your accounts and verify a worker"))
         playbook = section(ai, "## Choose a playbook")
-        setup = section(guide, "## Connect your accounts and verify a worker") + section(
-            ai, "## Connect your accounts and verify a worker")
+        # The owner's steps and the AI installer's rules are checked where each must stand, never in a merged text.
+        setup = section(guide, "## Connect your accounts and verify a worker")
+        rules = section(ai, "## Connect your accounts and verify a worker")
         self.assertIn("wait for the owner", playbook)
         for choice in ("enter `agent-playbook`", "unresolved role", "unresolved role or model-set prompt"):
             self.assertIn(choice, playbook)
-        self.assertIn("complete both sides", setup)
-        self.assertIn("**T3:**", setup)
-        self.assertIn("**Boat:**", setup)
-        self.assertIn("must not silently defer", setup)
-        self.assertIn("read the repository's refs", setup)
-        self.assertIn("must pause at each undecided choice", setup)
-        self.assertIn("status says access is deferred", setup)
+        for step in ("complete both sides", "**T3:**", "**Boat:**", "read the repository's refs"):
+            self.assertIn(step, setup)
+        for rule in ("must not silently defer", "must pause at each undecided choice",
+                     "status says access is deferred"):
+            self.assertIn(rule, rules)
 
     def test_remote_server_uses_connect_before_an_explicit_verified_ssh_fallback(self):
         remote = (ROOT / "docs/remote-access.md").read_text()
