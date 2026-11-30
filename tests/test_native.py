@@ -2979,7 +2979,9 @@ class StartStopTests(NativeBase):
     def test_the_native_vm_script_prepares_the_folders_t3_names_and_the_instructions(self):
         vm_home = self.home / "vm"
         vm_home.mkdir()
-        (self.home / ".t3").mkdir()  # The fixed T3 base exists on production workers before native bootstrap.
+        fixed_home = self.home / "fresh-data"  # A new VM has neither /data nor /data/.t3.
+        self.addCleanup(subprocess.run, ["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}",
+                                         str(fixed_home)], check=False)
         tools = self.boat / "vmtools"
         for name, body in (("codex", "echo 'Logged in using ChatGPT'"),
                            ("claude", 'case "$1" in --version) echo 2.1.330 ;; *) echo \'{"loggedIn":true,'
@@ -2989,13 +2991,14 @@ class StartStopTests(NativeBase):
         workspace, secrets = vm_home / "data/projects/o/r", vm_home / "data/.t3/userdata/secrets/files"
         for provider, file in (("codex", ".codex/AGENTS.md"), ("claudeAgent", ".claude/CLAUDE.md")):
             with self.subTest(provider=provider):
-                script = worker.native_bootstrap(provider, "THE GUIDE", str(workspace), str(secrets),
+                with patch.object(worker.boat_run, "home", return_value=fixed_home):
+                    script = worker.native_bootstrap(provider, "THE GUIDE", str(workspace), str(secrets),
                                                  "https://github.com/o/r.git")
                 subprocess.run(["sh", "-c", script], check=True, capture_output=True,
                                env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
                 self.assertIn("THE GUIDE", (vm_home / file).read_text())
                 self.assertEqual(secrets.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((self.home / ".t3/scratch").stat().st_mode & 0o777, 0o700)
+                self.assertEqual((fixed_home / ".t3/scratch").stat().st_mode & 0o777, 0o700)
                 origin = subprocess.run(["git", "-C", str(workspace), "config", "remote.origin.url"],
                                         capture_output=True, text=True).stdout.strip()
                 self.assertEqual(origin, "https://github.com/o/r.git")

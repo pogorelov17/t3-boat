@@ -819,10 +819,18 @@ if not root.startswith("/") or not name or not parts[1:] or any(p in ("", ".", "
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 if hasattr(os, "O_CLOEXEC"):
     flags |= os.O_CLOEXEC
+os.umask(0o022)  # Fixed ancestors created here must be traversable by the worker.
 fd = os.open("/", flags)
 try:
     for part in parts[1:]:
-        next_fd = os.open(part, flags, dir_fd=fd)
+        try:
+            next_fd = os.open(part, flags, dir_fd=fd)
+        except FileNotFoundError:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, flags, dir_fd=fd)
         os.close(fd)
         fd = next_fd
     try:
@@ -843,9 +851,8 @@ finally:
 def scratch_bootstrap_command():
     """The one privileged bootstrap operation for scratch: prepare the fixed root, never a frame-selected path.
 
-    The elevated helper opens every already-existing ancestor as a no-follow directory handle before it mutates
-    anything, creates only the final fixed `scratch` directory, and gives that directory (not `/data` or `.t3`)
-    to the worker user. Existing children and other contents are untouched.
+    The helper traverses the fixed path through no-follow directory handles, creating missing ancestors as
+    root-owned directories. Only the final scratch directory is assigned to the worker. Existing children and other contents are untouched.
     """
     root = os.path.abspath(os.path.join(home(), ".t3", "scratch"))
     return f"sudo -n python3 -c {shlex.quote(_BOOTSTRAP_SCRATCH_ROOT)} {shlex.quote(root)}"
