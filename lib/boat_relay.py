@@ -37,12 +37,18 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import boat_run
+import t3_sessions
+import vm_lifetime
 
 SECRET_TOOL = "request_secret"
+RENEW_INTERVAL = 60  # Seconds at least between two renewal checks of the run's VM (vm_lifetime.py).
+T3_TIMEOUT = 20  # Seconds one `t3 thread show` may take.
+EXTEND_TIMEOUT = 60  # Seconds one `boat extend` may take.
 # The tools a worker may call, each with the arguments T3 0.1.11 documents for it. Both act on the calling thread.
 ALLOWED_TOOLS = {
     SECRET_TOOL: {"label", "reason", "url", "placeholder", "delivery", "value", "timeoutMs", "clientRequestId"},
@@ -265,6 +271,44 @@ def filter_tools(message):
         result["tools"] = [tool for tool in result["tools"]
                            if isinstance(tool, dict) and tool.get("name") in ALLOWED_TOOLS]
     return message
+
+
+def turn_running(instance, home=None):
+    """Whether a turn of the run is running in T3: True when a thread bound to a session of provider instance
+    `instance` has status `running` (`t3 thread show THREAD --json`), False when every bound thread reports another
+    status or none is bound, and None when that cannot be told (T3's bindings or a thread's status cannot be read).
+    The thread IDs come from T3's projection (t3_sessions.bindings), since `t3 thread list` omits child threads."""
+    try:
+        threads = sorted({thread for thread, _, _ in t3_sessions.bindings(instance, home)})
+    except Exception:  # T3's database cannot be read now; the caller treats the turn as running.
+        return None
+    unknown = False
+    for thread in threads:
+        try:
+            result = subprocess.run(["t3", "thread", "show", thread, "--json"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, check=True, timeout=T3_TIMEOUT)
+            status = json.loads(result.stdout)["thread"]["status"]
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            unknown = True
+            continue
+        if status == "running":
+            return True
+    return None if unknown else False
+
+
+def extend(vm, seconds):
+    """Ask Boat to let `vm` live `seconds` more from now (`boat extend VM --ttl SECONDS --json`, which sets the time
+    left, Boat CLI 1.0.112). Returns the new expiry Boat reports for `vm` (its `archiveAfter`) in epoch seconds, or
+    None when its answer holds none. Raises CalledProcessError or TimeoutExpired when Boat does not extend it."""
+    result = subprocess.run(["boat", "extend", vm, "--ttl", str(seconds), "--json"], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, check=True, timeout=EXTEND_TIMEOUT)
+    try:
+        sandbox = json.loads(result.stdout)["sandbox"]
+        if sandbox["id"] != vm:
+            return None
+        return datetime.fromisoformat(sandbox["archiveAfter"].replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def peer(connection):

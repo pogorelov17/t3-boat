@@ -21,6 +21,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest.mock import patch
@@ -30,9 +31,10 @@ sys.path.insert(0, str(ROOT / "lib"))
 import boat_profile
 import boat_relay
 import boat_run
-from native_fakes import FakeT3, install_boat, vm_path
+from native_fakes import FakeT3, install_boat, install_t3, vm_path
 from packages import write_package
 from test_profile import save as save_profile
+from test_t3_sessions import FakeT3Sessions
 
 worker = SourceFileLoader("boat_worker_native_tests", str(ROOT / "bin/boat-worker")).load_module()
 
@@ -120,6 +122,25 @@ class NativeBase(unittest.TestCase):
         reply = boat_relay.call(vm, {"op": "register", "credentials": {opaque: token}})
         self.assertTrue(reply and reply["ok"], reply)
         return opaque, token
+
+    def threads(self, instance="boat-bx_one", **statuses):
+        """T3 as the relay's renewal check sees it: each thread in `statuses` bound to a session of `instance` in
+        T3's database, with that status in `t3 thread show` (FAKE_T3_ROOT). Returns the fake T3 CLI's folder."""
+        root = self.home / "faket3"
+        install_t3(self.home / "tools", root)
+        os.environ["FAKE_T3_ROOT"] = str(root)
+        os.environ["FAKE_T3_INSTANCE"] = instance
+        if not hasattr(self, "sessions_db"):
+            self.sessions_db = FakeT3Sessions(self.home)
+        if statuses:
+            self.sessions_db.session("session-" + "-".join(statuses), instance, threads=tuple(statuses))
+        known = json.loads((root / "threads.json").read_text()) if (root / "threads.json").exists() else {}
+        (root / "threads.json").write_text(json.dumps(dict(known, **statuses)))
+        return root
+
+    def extends(self):
+        path = self.boat / "extends"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     @staticmethod
     def forward_ready(port):
@@ -482,6 +503,68 @@ class RelayTests(NativeBase):
         self.assertIsNone(boat_relay.call("bx_one", {"op": "ping"}, timeout=1))
         self.assertFalse(self.forward_ready(record["remote_port"]))
         self.assertIsNotNone(relay.forward.poll())
+
+
+class RenewalHelperTests(NativeBase):
+    """What the relay's renewal check asks: whether a turn of the run is running, and Boat to extend the VM."""
+
+    def test_a_turn_is_running_when_one_bound_thread_of_the_instance_is_running(self):
+        self.threads(**{"child-1": "completed", "child-2": "running"})
+        self.threads(instance="boat-bx_other", **{"other-1": "running"})
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), True)
+
+    def test_no_turn_is_running_when_every_bound_thread_reports_another_status_or_none_is_bound(self):
+        root = self.threads(**{"child-1": "completed", "child-2": "interrupted"})
+        self.threads(instance="boat-bx_other", **{"other-1": "running"})
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), False)
+        self.assertIs(boat_relay.turn_running("boat-bx_none"), False)
+        shown = {json.loads(line)[2] for line in (root / "calls").read_text().splitlines()}
+        self.assertEqual(shown, {"child-1", "child-2"})  # Only threads bound to the asked instance.
+
+    def test_the_turn_status_is_unknown_when_t3_or_its_bindings_cannot_be_read(self):
+        root = self.threads(**{"child-1": "completed"})
+        (root / "fail").touch()
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (root / "fail").unlink()
+        with patch.object(boat_relay.t3_sessions, "bindings", side_effect=sqlite3.OperationalError("locked")):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        with patch.object(boat_relay.t3_sessions, "bindings", side_effect=boat_relay.t3_sessions.DetachError("x")):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (root / "threads.json").write_text(json.dumps({"child-1": "running"}))
+        (self.home / "tools/t3").write_text("#!/bin/sh\necho not-json\n")
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (self.home / "tools/t3").unlink()
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))  # No t3 CLI at all.
+
+    def test_a_running_thread_wins_over_one_whose_status_is_unknown(self):
+        self.threads(**{"child-1": "running"})
+        self.sessions_db.session("session-lost", "boat-bx_one", threads=("child-lost",))  # Unknown to the CLI.
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), True)
+        (self.home / "faket3/threads.json").write_text(json.dumps({"child-1": "completed"}))
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+
+    def test_extend_runs_exactly_boats_extend_and_returns_its_expiry(self):
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {
+            "id": "bx_one", "archiveAfter": "2026-11-30T14:42:41.115Z", "ttlSeconds": 3600}}))
+        expiry = boat_relay.extend("bx_one", 3600)
+        self.assertEqual(self.extends(), [["extend", "bx_one", "--ttl", "3600", "--json"]])
+        self.assertAlmostEqual(expiry, datetime(2026, 11, 30, 14, 42, 41, 115000, tzinfo=timezone.utc).timestamp())
+
+    def test_extend_returns_none_when_boat_reports_no_expiry_of_this_vm(self):
+        for output in ({"sandbox": {"id": "bx_one"}}, {"sandbox": {"id": "bx_one", "archiveAfter": None}},
+                       {"sandbox": {"id": "bx_one", "archiveAfter": "tomorrow"}},
+                       {"sandbox": {"id": "bx_two", "archiveAfter": "2026-11-30T14:42:41.115Z"}}, {"ok": True}, []):
+            with self.subTest(output=output):
+                (self.boat / "extend-output").write_text(json.dumps(output))
+                self.assertIsNone(boat_relay.extend("bx_one", 600))
+        (self.boat / "extend-output").write_text("not json")
+        self.assertIsNone(boat_relay.extend("bx_one", 600))
+
+    def test_extend_raises_when_boat_fails(self):
+        (self.boat / "extend-status").write_text("1")
+        with self.assertRaises(subprocess.CalledProcessError):
+            boat_relay.extend("bx_one", 3600)
+        self.assertEqual(len(self.extends()), 1)
 
 
 class WrapperTests(NativeBase):
