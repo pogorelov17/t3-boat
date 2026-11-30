@@ -545,6 +545,7 @@ class WrapperTests(NativeBase):
         scratch = self.home / ".t3/scratch"
         first, second = scratch / "2026-11-29-first-1234abcd", scratch / "2026-11-29-second-5678efab"
         first_on_vm, second_on_vm = vm_path(self.boat, vm, first), vm_path(self.boat, vm, second)
+        vm_path(self.boat, vm, scratch).mkdir(parents=True)  # Native bootstrap prepares the fixed root.
         cli = self.boat / "vmtools/codex"
         cli.write_text(
             "#!/bin/sh\n"
@@ -574,8 +575,43 @@ class WrapperTests(NativeBase):
         self.assertTrue(second_on_vm.is_dir())
         self.assertNotEqual(first_on_vm, second_on_vm)
         calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
-        preparations = [call[2] for call in calls if call[:2] == ["ssh", vm] and "target=" in call[2]]
+        preparations = [call[2] for call in calls
+                        if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
         self.assertEqual(len(preparations), 2)  # start/resume and fork/turn each share their one prepared cwd.
+
+    def test_an_unrelated_non_string_method_does_not_starve_the_next_scratch_request(self):
+        vm = "bx_nonstringmethod"
+        self.run_record(vm)
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch/2026-11-30-after-list-1234abcd"
+        vm_path(self.boat, vm, scratch.parent).mkdir(parents=True)  # Native bootstrap prepares the fixed root.
+        frames = [
+            {"id": 1, "method": ["not", "a", "method"], "params": {"cwd": str(scratch)}},
+            {"id": 2, "method": "thread/start", "params": {"cwd": str(scratch)}},
+        ]
+        result = self.wrapper(vm, ["app-server"],
+                              b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+        self.assertEqual([json.loads(line) for line in stdin_file.read_text().splitlines()], frames)
+        self.assertTrue(vm_path(self.boat, vm, scratch).is_dir())
+
+    def test_a_provider_started_in_a_managed_scratch_workspace_keeps_that_default_cwd(self):
+        vm = "bx_initialscratch"
+        self.run_record(vm)
+        self.fake_cli("codex")
+        root = self.home / ".t3/scratch"
+        scratch = root / "2026-11-30-initial-1234abcd"
+        scratch.mkdir(parents=True)  # T3 made the coordinator workspace before starting its provider.
+        vm_path(self.boat, vm, root).mkdir(parents=True)  # Native bootstrap prepared only the fixed VM root.
+        result = self.wrapper(vm, ["app-server"], b'{"method":"config/read"}\n', cwd=scratch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (args_file,) = (self.boat / vm / "home").glob("args-*")
+        self.assertEqual(args_file.read_text().splitlines()[0], str(vm_path(self.boat, vm, scratch)))
+        calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+        preparations = [call for call in calls
+                        if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
+        self.assertEqual(len(preparations), 1)
 
     def test_existing_scratch_folder_is_kept_and_ordinary_or_unrelated_cwds_are_not_created(self):
         vm = "bx_existingscratch"
@@ -2940,6 +2976,7 @@ class StartStopTests(NativeBase):
     def test_the_native_vm_script_prepares_the_folders_t3_names_and_the_instructions(self):
         vm_home = self.home / "vm"
         vm_home.mkdir()
+        (self.home / ".t3").mkdir()  # The fixed T3 base exists on production workers before native bootstrap.
         tools = self.boat / "vmtools"
         for name, body in (("codex", "echo 'Logged in using ChatGPT'"),
                            ("claude", 'case "$1" in --version) echo 2.1.330 ;; *) echo \'{"loggedIn":true,'
@@ -2955,11 +2992,47 @@ class StartStopTests(NativeBase):
                                env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
                 self.assertIn("THE GUIDE", (vm_home / file).read_text())
                 self.assertEqual(secrets.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((self.home / ".t3/scratch").stat().st_mode & 0o777, 0o700)
                 origin = subprocess.run(["git", "-C", str(workspace), "config", "remote.origin.url"],
                                         capture_output=True, text=True).stdout.strip()
                 self.assertEqual(origin, "https://github.com/o/r.git")
         with self.assertRaisesRegex(ValueError, "NUL byte"):
             worker.native_bootstrap("codex", "a\0b", "/w", "/s", "https://github.com/o/r.git")
+
+    def test_native_bootstrap_prepares_only_the_fixed_scratch_root_under_a_nonwritable_parent(self):
+        if subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("passwordless sudo is unavailable")
+        vm_home = self.home / "bootstrap-vm"
+        vm_home.mkdir()
+        fixed_home = self.home / "root-layout/data"
+        scratch = fixed_home / ".t3/scratch"
+        uid, gid = os.getuid(), os.getgid()
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root",
+                        str(fixed_home / ".t3")], check=True)
+        self.addCleanup(subprocess.run, ["sudo", "-n", "chown", "-R", f"{uid}:{gid}",
+                                         str(self.home / "root-layout")], check=False)
+        before = [(path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777)
+                  for path in (fixed_home, fixed_home / ".t3")]
+        tools = self.boat / "vmtools"
+        (tools / "codex").write_text("#!/bin/sh\necho 'Logged in using ChatGPT'\n")
+        (tools / "codex").chmod(0o755)
+        workspace, secrets = vm_home / "project", vm_home / "secrets"
+        with patch.object(worker.boat_run, "home", return_value=fixed_home):
+            script = worker.native_bootstrap("codex", "THE GUIDE", str(workspace), str(secrets),
+                                             "https://github.com/o/r.git")
+        subprocess.run(["sh", "-c", script], check=True, capture_output=True,
+                       env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
+        self.assertEqual([(path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777)
+                          for path in (fixed_home, fixed_home / ".t3")], before)
+        self.assertEqual((scratch.stat().st_uid, scratch.stat().st_gid, scratch.stat().st_mode & 0o777),
+                         (uid, gid, 0o700))
+        child = scratch / "2026-11-30-bootstrapped-1234abcd"
+        with patch.dict(os.environ, {"HOME": str(fixed_home)}):
+            command = boat_run.scratch_prepare_command(str(child))
+        subprocess.run(["sh", "-c", command], check=True)
+        self.assertEqual((child.stat().st_uid, child.stat().st_gid, child.stat().st_mode & 0o777),
+                         (uid, gid, 0o700))
 
 
 class TranslationTests(unittest.TestCase):
@@ -3150,6 +3223,48 @@ class TranslationTests(unittest.TestCase):
                                         self.known(), lambda: None)
             self.assertEqual(written, [])
 
+    def test_a_frame_is_sanitized_and_checked_before_its_preparation_side_effect(self):
+        credentials = self.known()
+        opaque = credentials[self.SENTINEL]
+        scratch = "/tmp/.t3/scratch/2026-11-30-allowed-1234abcd"
+        collision = json.dumps({"method": "thread/start", "params": {"cwd": scratch},
+                                self.SENTINEL: 1, opaque: 2}).encode() + b"\n"
+        prepared, written = [], []
+        with self.assertRaises(boat_run.RunError):
+            boat_run.forward_frames(iter([collision]), written.append, self.record, credentials,
+                                    before_frame=prepared.append)
+        self.assertEqual(prepared, [])
+        self.assertEqual(written, [])
+
+        allowed = json.dumps({"method": "thread/start", "params": {"cwd": scratch},
+                              "token": self.SENTINEL}).encode() + b"\n"
+        boat_run.forward_frames(iter([allowed]), written.append, self.record, credentials,
+                                before_frame=prepared.append)
+        self.assertEqual(prepared, written)
+        self.assertEqual(json.loads(prepared[0])["params"]["cwd"], scratch)
+        self.assertEqual(json.loads(prepared[0])["token"], opaque)
+
+    def test_scratch_preparation_refuses_a_known_marker_before_launching_ssh(self):
+        credentials = {"allowed": "opaque"}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}), \
+                patch.object(boat_run, "scratch_prepare_command", return_value="mkdir allowed"), \
+                patch.object(boat_run, "remote", side_effect=AssertionError("boat ssh was launched")) as remote:
+            with self.assertRaisesRegex(boat_run.RunError, "could not prepare"):
+                boat_run.prepare_scratch({"vm": "bx_one"},
+                                         str(Path(folder) / ".t3/scratch/2026-11-30-one-1234abcd"), credentials)
+        remote.assert_not_called()
+
+    def test_scratch_creation_validates_every_ancestor_before_any_mutation(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            (Path(folder) / ".t3").symlink_to(outside, target_is_directory=True)
+            target = Path(folder) / ".t3/scratch/2026-11-30-one-1234abcd"
+            result = subprocess.run(["sh", "-c", boat_run.scratch_prepare_command(str(target))],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(outside.iterdir()), [])
+
     def test_only_codex_workspace_requests_name_a_direct_managed_scratch_child(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
             root = Path(folder) / ".t3/scratch"
@@ -3167,6 +3282,8 @@ class TranslationTests(unittest.TestCase):
                 ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root / "a/../b")}}),
                 ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": None}}),
                 ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": 7}}),
+                ({"provider": "codex"}, {"method": [], "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": {}, "params": {"cwd": str(scratch)}}),
             ]
             for record, frame in refused:
                 with self.subTest(frame=frame):

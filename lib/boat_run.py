@@ -772,35 +772,106 @@ def codex_scratch_cwd(record, line):
     if record.get("provider") != "codex":
         return None
     value = decode(line)
-    if not isinstance(value, dict) or value.get("method") not in CODEX_CWD_METHODS:
+    if not isinstance(value, dict):
+        return None
+    method = value.get("method")
+    if not isinstance(method, str) or method not in CODEX_CWD_METHODS:
         return None
     params = value.get("params")
     return managed_scratch_cwd(params.get("cwd")) if isinstance(params, dict) else None
 
 
+_OPEN_SCRATCH_PARENT = r'''import os, sys
+root = sys.argv[1]
+parts = root.split("/")
+if not root.startswith("/") or not parts[1:] or any(p in ("", ".", "..") for p in parts[1:]):
+    raise SystemExit(2)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+fd = os.open("/", flags)
+try:
+    for part in parts[1:]:
+        next_fd = os.open(part, flags, dir_fd=fd)
+        os.close(fd)
+        fd = next_fd
+'''
+
+_CREATE_SCRATCH_CHILD = _OPEN_SCRATCH_PARENT + r'''    name = sys.argv[2]
+    if "/" in name or name in ("", ".", ".."):
+        raise SystemExit(2)
+    try:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    except FileExistsError:
+        pass
+    child = os.open(name, flags, dir_fd=fd)
+    os.close(child)
+finally:
+    os.close(fd)
+'''
+
+_BOOTSTRAP_SCRATCH_ROOT = r'''import os, sys
+root = sys.argv[1]
+parent, name = os.path.split(root)
+parts = parent.split("/")
+if not root.startswith("/") or not name or not parts[1:] or any(p in ("", ".", "..") for p in parts[1:]):
+    raise SystemExit(2)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+fd = os.open("/", flags)
+try:
+    for part in parts[1:]:
+        next_fd = os.open(part, flags, dir_fd=fd)
+        os.close(fd)
+        fd = next_fd
+    try:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    except FileExistsError:
+        pass
+    child = os.open(name, flags, dir_fd=fd)
+    try:
+        os.fchown(child, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+        os.fchmod(child, 0o700)
+    finally:
+        os.close(child)
+finally:
+    os.close(fd)
+'''
+
+
+def scratch_bootstrap_command():
+    """The one privileged bootstrap operation for scratch: prepare the fixed root, never a frame-selected path.
+
+    The elevated helper opens every already-existing ancestor as a no-follow directory handle before it mutates
+    anything, creates only the final fixed `scratch` directory, and gives that directory (not `/data` or `.t3`)
+    to the worker user. Existing children and other contents are untouched.
+    """
+    root = os.path.abspath(os.path.join(home(), ".t3", "scratch"))
+    return f"sudo -n python3 -c {shlex.quote(_BOOTSTRAP_SCRATCH_ROOT)} {shlex.quote(root)}"
+
+
 def scratch_prepare_command(cwd):
-    """A VM command that creates one already-validated scratch child without following a symlink.
+    """An unprivileged VM command that creates one already-validated direct scratch child.
 
     The absolute path is kept: Codex sees the same T3-selected workspace identity on the coordinator and VM. The
-    command uses no sudo and copies nothing. `realpath -e` checks every existing component after creation; an
-    existing symlink at either the fixed root or child is refused.
+    helper opens every existing component with no-follow directory handles before any mutation, then uses mkdirat
+    for only the selected direct child. An existing directory and all of its contents are kept; a symlink or any
+    non-directory component is refused. It uses no sudo and copies nothing.
     """
     if managed_scratch_cwd(cwd) is None:
         raise RunError("a provider frame did not name one managed T3 scratch workspace")
     root = os.path.dirname(cwd)
-    return (f"umask 077; root={shlex.quote(root)}; target={shlex.quote(cwd)}; "
-            'mkdir -p -- "$root" || exit 1; '
-            '[ ! -L "$root" ] && [ "$(realpath -e -- "$root")" = "$root" ] || exit 1; '
-            'if [ -e "$target" ] || [ -L "$target" ]; then '
-            '  [ -d "$target" ] && [ ! -L "$target" ] || exit 1; '
-            'else mkdir -- "$target" || exit 1; fi; '
-            '[ "$(realpath -e -- "$target")" = "$target" ] || exit 1; chmod 700 -- "$target"')
+    return (f"umask 077; python3 -c {shlex.quote(_CREATE_SCRATCH_CHILD)} {shlex.quote(root)} "
+            f"{shlex.quote(os.path.basename(cwd))}")
 
 
-def prepare_scratch(record, cwd):
+def prepare_scratch(record, cwd, credentials=None):
     """Synchronously prove `cwd` ready on this run's VM, before its Codex request may be forwarded."""
     try:
         command = scratch_prepare_command(cwd)
+        check_clean(command.encode("utf-8", "surrogateescape"), credentials or {},
+                    "the scratch preparation command")
         remote(record["vm"], command, timeout=20)
     except (KeyError, OSError, subprocess.SubprocessError, RunError):
         # Do not repeat a provider-supplied path or a Boat answer: either could contain terminal control text or a
@@ -893,13 +964,14 @@ def rewrite_arg(arg, record, credentials):
 
 def forward_frames(lines, write, record, credentials, before_write=None, before_frame=None):
     """Pass T3's frames (`lines`, bytes each) to the VM process through `write`. Each frame is rewritten and passes
-    the final check first; `before_write()` (registering new credentials with the relay) runs before it is
-    written. A frame that cannot be made credential-free raises RunError before any byte of it is written, and
-    nothing after it is read or written."""
+    the final check before either callback; `before_frame()` may prepare exactly the cwd in those checked bytes,
+    and `before_write()` registers new credentials with the relay before the same bytes are written. A frame that
+    cannot be made credential-free raises RunError before either side effect or any write, and nothing after it is
+    read or written."""
     for line in lines:
-        if before_frame is not None:
-            before_frame(line)
         out = rewrite_line(line, record, credentials)
+        if before_frame is not None:
+            before_frame(out)
         if before_write is not None:
             before_write()
         write(out)
@@ -910,6 +982,10 @@ def provider_command(record, args, cwd, environ):
     passed = " ".join(f"{name}={shlex.quote(environ[name])}" for name in PASSED_ENV
                       if SAFE_VALUE.fullmatch(environ.get(name, "")))
     folder = shlex.quote(cwd)
-    return (f'export PATH="$HOME/.local/bin:$PATH"; umask 077; mkdir -p {folder} 2>/dev/null; '
-            f'cd {folder} 2>/dev/null || cd "$HOME"; exec {"env " + passed + " " if passed else ""}'
+    if managed_scratch_cwd(cwd) is not None:
+        location = f"cd {folder} 2>/dev/null || exit 1; "
+    else:
+        location = f'mkdir -p {folder} 2>/dev/null; cd {folder} 2>/dev/null || cd "$HOME"; '
+    return (f'export PATH="$HOME/.local/bin:$PATH"; umask 077; {location}'
+            f'exec {"env " + passed + " " if passed else ""}'
             f"{CLI[record['provider']]} {shlex.join(args)}")
