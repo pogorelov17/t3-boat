@@ -48,8 +48,8 @@ import vm_lifetime
 SECRET_TOOL = "request_secret"
 RENEW_INTERVAL = 60  # Seconds at least between two renewal checks of the run's VM (vm_lifetime.py).
 T3_TIMEOUT = 20  # Seconds one `t3 thread show` may take.
-clock = time.time  # The wall clock renewal decisions read (tests control it).
 EXTEND_TIMEOUT = 60  # Seconds one `boat extend` may take.
+clock = time.time  # The wall clock renewal decisions read (tests control it).
 # The tools a worker may call, each with the arguments T3 0.1.11 documents for it. Both act on the calling thread.
 ALLOWED_TOOLS = {
     SECRET_TOOL: {"label", "reason", "url", "placeholder", "delivery", "value", "timeoutMs", "clientRequestId"},
