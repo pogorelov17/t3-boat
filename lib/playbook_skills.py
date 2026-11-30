@@ -199,10 +199,17 @@ REPORTING = ("Your result for the lead states only what you observed: what you d
              "or fail, the identifiers of anything you produced or published, open questions and what is "
              "unverified. Keep credentials, tokens and account details out of it.")
 
+# Every worker VM is deleted after its task, and Codex asks the owner before any force-style rm, even with full
+# access; no setting turns that off. Cleaning up would only interrupt the owner.
+CLEANUP = ("This VM is deleted after the task, so do not clean up throwaway copies or temporary folders. Never run "
+           "`rm` with `-f`, `-rf`, `-fr` or `--force` in any form, including inside `bash -c` or other scripts, "
+           "because Codex then stops the task for the owner's approval; to remove a tracked file of the "
+           "repository, use `git rm`.")
+
 
 def worker_guide(package, role):
     """The instruction text a worker VM receives for one of the package's roles."""
     return (f"You are a worker on a disposable Boat VM. The T3 team lead started you for the `{role}` role of the "
             f"playbook {package.label(where=False)}. Your role guide follows; follow it and the lead's brief for "
             "this whole task. The brief and the guide decide what you deliver and how. Do all project work here, "
-            f"on this VM. {REPORTING}\n\n{package.bundle(role)}")
+            f"on this VM. {CLEANUP} {REPORTING}\n\n{package.bundle(role)}")

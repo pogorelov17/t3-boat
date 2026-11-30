@@ -99,6 +99,25 @@ class WorkerTests(unittest.TestCase):
                 self.assertTrue(text.endswith("<!-- BEGIN t3-boat -->\nTHE GUIDE\n<!-- END t3-boat -->\n"))
                 self.assertIn("THE GUIDE", Path(vm, ".claude/CLAUDE.md").read_text())
 
+    def test_every_worker_leaves_cleanup_to_the_vm_deletion_and_never_forces_rm(self):
+        # Codex asks the owner before any force-style rm, so a worker that cleans up interrupts the owner.
+        save(self.home, "codex+claude", self.attachment)
+        files = {"codex": ".codex/AGENTS.md", "claudeAgent": ".claude/CLAUDE.md"}
+        with patch.dict(os.environ, T3_BOAT_PROFILE="codex+claude"):
+            guides = {role: worker.worker_plan(role)[3] for role in (None, "rigger")}
+        for role, guide in guides.items():
+            for provider, target in files.items():
+                with self.subTest(role=role, provider=provider), tempfile.TemporaryDirectory() as vm:
+                    subprocess.run(["sh", "-ec", worker.worker_instructions(provider, guide)],
+                                   env={"HOME": vm, "PATH": os.environ["PATH"]}, check=True, capture_output=True)
+                    text = Path(vm, target).read_text()
+                    for phrase in ("This VM is deleted after the task",
+                                   "do not clean up throwaway copies or temporary folders",
+                                   "Never run `rm` with `-f`, `-rf`, `-fr` or `--force`",
+                                   "Codex then stops the task for the owner's approval",
+                                   "use `git rm`"):
+                        self.assertIn(phrase, text)
+
     def test_verify_probes_the_lead_model_and_the_cli_default_of_other_providers(self):
         rows = worker.probe_rows(LEADS["codex+claude"], "codex+claude")
         self.assertEqual(rows, {"codex": LEADS["codex+claude"], "claudeAgent": None})
