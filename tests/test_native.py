@@ -597,21 +597,24 @@ class WrapperTests(NativeBase):
         self.assertTrue(vm_path(self.boat, vm, scratch).is_dir())
 
     def test_a_provider_started_in_a_managed_scratch_workspace_keeps_that_default_cwd(self):
-        vm = "bx_initialscratch"
-        self.run_record(vm)
-        self.fake_cli("codex")
         root = self.home / ".t3/scratch"
         scratch = root / "2026-11-30-initial-1234abcd"
         scratch.mkdir(parents=True)  # T3 made the coordinator workspace before starting its provider.
-        vm_path(self.boat, vm, root).mkdir(parents=True)  # Native bootstrap prepared only the fixed VM root.
-        result = self.wrapper(vm, ["app-server"], b'{"method":"config/read"}\n', cwd=scratch)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        (args_file,) = (self.boat / vm / "home").glob("args-*")
-        self.assertEqual(args_file.read_text().splitlines()[0], str(vm_path(self.boat, vm, scratch)))
-        calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
-        preparations = [call for call in calls
-                        if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
-        self.assertEqual(len(preparations), 1)
+        for provider, name, args in (("codex", "codex", ["app-server"]),
+                                     ("claudeAgent", "claude", ["--output-format", "stream-json"])):
+            with self.subTest(provider=provider):
+                vm = "bx_" + name
+                self.run_record(vm, provider)
+                self.fake_cli(name)
+                vm_path(self.boat, vm, root).mkdir(parents=True)  # Native bootstrap prepared only the fixed VM root.
+                result = self.wrapper(vm, args, b'{"method":"config/read"}\n', cwd=scratch)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (args_file,) = (self.boat / vm / "home").glob("args-*")
+                self.assertEqual(args_file.read_text().splitlines()[0], str(vm_path(self.boat, vm, scratch)))
+                calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+                preparations = [call for call in calls
+                                if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
+                self.assertEqual(len(preparations), 1)
 
     def test_existing_scratch_folder_is_kept_and_ordinary_or_unrelated_cwds_are_not_created(self):
         vm = "bx_existingscratch"

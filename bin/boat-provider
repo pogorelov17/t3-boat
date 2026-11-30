@@ -127,7 +127,7 @@ def main():
         # A provider T3 starts in a managed scratch workspace needs that same absolute cwd on the VM before the
         # CLI starts. Bootstrap prepared only the fixed root; this creates only the validated direct child, as the
         # worker user, and the managed provider command fails closed instead of falling back to a different cwd.
-        initial_scratch = boat_run.managed_scratch_cwd(cwd) if record.get("provider") == "codex" else None
+        initial_scratch = boat_run.managed_scratch_cwd(cwd)
         if initial_scratch is not None:
             boat_run.prepare_scratch(record, initial_scratch, credentials)
         # Launched under the run lock, only while the run is still active and no stop was requested: a retirement
