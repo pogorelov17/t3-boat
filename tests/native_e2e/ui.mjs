@@ -5,6 +5,9 @@
 //   node ui.mjs verify <expectation.json> <png>                      fail-closed row check (see evidence.mjs)
 //     The expectation names parentUrl and rowText (click that row) or only childUrl (open it), and the child's
 //     childUrl, vm, bytes, sha256_16 and status. Exit 0: verified; 1: the evidence does not match; 2: an error.
+//   node ui.mjs banner <threadUrl> <png>      one JSON line: the thread's visible error banners (T3 0.1.11's
+//     ThreadErrorBanner: an error Alert in the chat banner lane without a title) and, apart, the provider status
+//     banners there (ProviderStatusBanner: an Alert with a title, about the composer's provider instance)
 //   node ui.mjs shot <url> <png> [waitText]
 //   node ui.mjs text <url>
 import { createRequire } from "node:module";
@@ -23,6 +26,20 @@ const dismiss = async () => { for (const b of await page.getByRole("button", { n
 try {
   if (cmd === "pair") { await page.goto(readFileSync(a[0], "utf8").trim()); await settle(5000); console.log("paired:", !/pair/i.test(page.url())); }
   if (cmd === "shot") { await page.goto(a[0]); await settle(4000); if (a[2]) await page.getByText(a[2]).first().waitFor({ timeout: 60000 }).catch(() => console.log("not visible:", a[2])); await page.screenshot({ path: a[1] }); console.log("saved", a[1]); }
+  if (cmd === "banner") {
+    await page.goto(a[0]); await settle(5000);
+    await page.locator('[data-message-role="assistant"]').first().waitFor({ timeout: 60000 }).catch(() => {});
+    await settle(3000);
+    const banners = [], providerStatus = [];
+    for (const alert of await page.locator('.chat-banner-lane [data-slot="alert"]').all()) {
+      if (!(await alert.isVisible())) continue;
+      const text = (await alert.innerText()).replace(/\s+/g, " ").slice(0, 300);
+      if (await alert.locator('[data-slot="alert-title"]').count()) providerStatus.push(text);
+      else if ((await alert.getAttribute("data-variant")) === "error") banners.push(text);
+    }
+    await page.screenshot({ path: a[1] });
+    console.log("BANNERS " + JSON.stringify({ url: page.url(), banners, providerStatus }));
+  }
   if (cmd === "text") { await page.goto(a[0]); await settle(4000); console.log((await page.innerText("body")).slice(0, 8000)); }
   if (cmd === "answer") {
     await page.goto(a[0]); await settle(4000); await dismiss();

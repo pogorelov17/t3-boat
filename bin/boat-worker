@@ -13,6 +13,7 @@ import re
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -27,6 +28,7 @@ import boat_run
 import model_catalog
 import model_picker
 import playbook_skills
+import t3_sessions
 from boat_profile import MISSING, PARENT, PROVIDERS, OPTION, ProfileError, read_applied, read_state, runtime_profile, state_lock
 
 # The remote command that runs a setup script read from standard input. The script itself never travels in an
@@ -494,6 +496,7 @@ def native_bootstrap(provider, guide, workspace, secrets, origin):
         raise ValueError("The worker instructions contain a NUL byte or are not text, so no worker can start. "
                          "Repair the playbook file, then restart the container or rerun t3-boat setup")
     origin = boat_run.canonical_origin(origin)  # Never a credential-bearing URL on the VM.
+    scratch = boat_run.scratch_bootstrap_command()
     folders = "".join(f"""
 if ! mkdir -p {shlex.quote(folder)} 2>/dev/null; then
   sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" {shlex.quote(folder)} || {{
@@ -509,6 +512,7 @@ mkdir -p "$HOME/t3-worker"
 cd "$HOME/t3-worker"
 {subscription_check("claude" if provider == "claudeAgent" else provider)}
 {worker_instructions(provider, guide)}
+{scratch}
 {folders}
 chmod 700 {shlex.quote(secrets)}
 cd {shlex.quote(workspace)}
@@ -621,8 +625,9 @@ def save_quietly(record, problems=None):
 
 
 # Seconds a release (`boat-worker stop`, or a failed start's rollback) waits for another release of the same run to
-# finish before it gives up, having changed nothing. It covers the longest release: the run lock, the providers'
-# grace periods, the relay's stop, Boat's deletion wait and the retried writes.
+# finish before it gives up, having changed nothing. It covers the longest release: the run lock, the wait for T3 to
+# detach the run's sessions, the providers' grace periods, the relay's stop, Boat's deletion wait and the retried
+# writes.
 RELEASE_WAIT = 240
 
 
@@ -641,10 +646,37 @@ def refresh(record, missing_ok=False):
     return record
 
 
+def detach_sessions(record):
+    """Detach the run's live T3 sessions from their threads before its instance is disabled and its provider
+    processes end (t3_sessions), so a normal stop records no provider error on a thread whose turn completed. Only
+    the run's own instance is touched, and only once its T3 settings show that boat-worker created it for this run.
+    Returns warnings: a problem here never holds up or fails the release, whose steps follow either way; T3 may then
+    show a provider error on the thread, as it did before. When ownership cannot be verified (the state lock or the
+    settings cannot be read), nothing is detached; the release's own steps then meet the same problem and report it."""
+    instance = record["instance"]
+    try:
+        if not boat_run.instance_owned(record):
+            return []
+    except boat_run.RunError as error:
+        return [f"no T3 session was detached for {instance}: {error}"]
+    except Exception as error:  # Ownership is unknown, so nothing of the instance is touched.
+        return [f"no T3 session was detached for {instance}: whether boat-worker created it for this run could not "
+                f"be verified ({type(error).__name__}: {error}); T3 may show a provider error on its threads"]
+    try:
+        problems = t3_sessions.detach_run_sessions(instance)
+    except (t3_sessions.DetachError, sqlite3.Error, OSError) as error:
+        problems = [str(error) or type(error).__name__]
+    except Exception as error:  # Never ends the release, whose steps follow; named so it can be found.
+        problems = [f"{type(error).__name__}: {error}"]
+    return [f"T3 sessions of {instance} were not all detached before its provider processes end ({problem}); T3 "
+            "may show a provider error on that thread; its transcript is unaffected" for problem in problems]
+
+
 def end_run(record, remove=False, missing_ok=False):
-    """Local retirement of a run on this server: it starts nothing more, its instance is retired (or removed, for
-    a run that never ran a thread), its provider processes end and its relay stops, each verified. Every step is
-    attempted even when an earlier one fails; the outcome is recorded as `retirement` ("done" or "failed" with its
+    """Local retirement of a run on this server: it starts nothing more, its T3 sessions are detached from their
+    threads (detach_sessions), its instance is retired (or removed, for a run that never ran a thread, which has no
+    session to detach), its provider processes end and its relay stops, each verified. Every step is attempted even
+    when an earlier one fails; the outcome is recorded as `retirement` ("done" or "failed" with its
     problems), so a later `boat-worker stop` can finish it. A retirement that cannot be recorded counts as failed.
     Deleting the VM is a separate step (confirm_deletion).
 
@@ -670,6 +702,9 @@ def end_run(record, remove=False, missing_ok=False):
         problems.append(str(error))
         mark_ended()  # Raises, writing nothing, when the saved record cannot be trusted.
         save_quietly(record)  # Still mark it ended, so a provider admitted later sees that; the retry relocks.
+    if not remove:  # The run is ended: no new provider process is admitted to it while its sessions are detached.
+        for warning in detach_sessions(record):
+            print(f"Warning: {warning}", file=sys.stderr, flush=True)
     steps = [lambda: boat_run.remove_instance(record) if remove else boat_run.set_instance(record, False),
              lambda: stop_providers(record["vm"]), lambda: boat_relay.stop(record["vm"])]
     for step in steps:

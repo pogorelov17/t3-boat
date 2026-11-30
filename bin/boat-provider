@@ -119,10 +119,17 @@ def main():
         args = [boat_run.rewrite_arg(arg, record, credentials) for arg in sys.argv[1:]]
         boat_relay.ensure(vm, cancelled=stopping)
         register()
-        command = boat_run.provider_command(record, args, os.getcwd(), os.environ)
+        cwd = os.getcwd()
+        command = boat_run.provider_command(record, args, cwd, os.environ)
         # The whole VM command passes the final check too, so nothing assembled around the checked arguments (the
         # folder, the passed variables) can carry a known T3 token to the VM.
         boat_run.check_clean(command.encode("utf-8", "surrogateescape"), credentials, "the provider command")
+        # A provider T3 starts in a managed scratch workspace needs that same absolute cwd on the VM before the
+        # CLI starts. Bootstrap prepared only the fixed root; this creates only the validated direct child, as the
+        # worker user, and the managed provider command fails closed instead of falling back to a different cwd.
+        initial_scratch = boat_run.managed_scratch_cwd(cwd)
+        if initial_scratch is not None:
+            boat_run.prepare_scratch(record, initial_scratch, credentials)
         # Launched under the run lock, only while the run is still active and no stop was requested: a retirement
         # that began meanwhile has ended the run, so nothing reaches the VM after it.
         with boat_run.run_lock(vm, f"launch of provider process {owner} of run {vm}"):
@@ -148,9 +155,18 @@ def main():
 
     def pump():
         source = sys.stdin.buffer
+        prepared = {initial_scratch} if initial_scratch is not None else set()
+
+        def prepare(frame):
+            cwd = boat_run.codex_scratch_cwd(record, frame)
+            if cwd is None or cwd in prepared:
+                return
+            boat_run.prepare_scratch(record, cwd, credentials)
+            prepared.add(cwd)
+
         try:
             # Every frame passes the final credential check before any byte of it is written.
-            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register)
+            boat_run.forward_frames(iter(source.readline, b""), write, record, credentials, register, prepare)
         except boat_run.RunError as error:
             # Fail closed: the frame is not sent, and the provider's input ends, as when T3 closes the session.
             sys.stderr.write(f"T3 Boat worker: {error}\n")

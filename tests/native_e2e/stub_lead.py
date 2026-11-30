@@ -2,10 +2,14 @@
 """A deterministic team lead for the end-to-end test (test harness only; NOT an AI).
 
 It is the coordinator's `claudeAgent` binary and speaks just enough Claude Code stream-json for T3. A user turn
-holding `SCRIPT:` followed by JSON drives it: for each worker it runs `boat-worker start ARGS` from the thread's
-project folder, exactly as a lead runs it with its shell tool, reads the printed `Delegation target:`, and calls
-T3's native `delegate_task` with that target over the t3-code MCP endpoint T3 gave it. `{"stop": [VM, ...]}`
-runs `boat-worker stop VM`. Other turns (such as T3 waking the lead with a child's result) are acknowledged.
+holding `SCRIPT:` followed by JSON drives it. `{"launch_scratch": {title, message}}` calls T3's native
+`t3_thread_launch` once, so the main E2E scenario can run from a real generated scratch parent. For each worker it
+runs `boat-worker start ARGS` from the bound project stub the script names, exactly as a lead does when its own
+thread is in a no-project scratch folder, reads the
+printed `Delegation target:`, and calls T3's native `delegate_task` with that target over the t3-code MCP endpoint
+T3 gave it. `{"delegate": [{title,
+target, task}, ...]}` delegates once more to a target a worker printed earlier (a second child of the same
+provider instance). `{"stop": [VM, ...]}` runs `boat-worker stop VM`. Other turns (such as T3 waking the lead with a child's result) are acknowledged.
 """
 import json
 import os
@@ -82,7 +86,7 @@ class Mcp:
 
 def start_worker(spec):
     result = subprocess.run(["boat-worker", "start", *spec.get("start", [])], capture_output=True, text=True,
-                            timeout=900)
+                            timeout=900, cwd=spec.get("cwd"))
     lines = result.stdout.splitlines()
     target = next((json.loads(line[19:]) for line in lines if line.startswith("Delegation target: ")), None)
     vm = next((line.split(": ", 1)[1] for line in lines if line.startswith("Boat ID: ")), None)
@@ -93,7 +97,10 @@ def start_worker(spec):
 
 def stop_worker(vm):
     result = subprocess.run(["boat-worker", "stop", vm], capture_output=True, text=True, timeout=300)
-    log("boat-worker stop", vm, "exit", result.returncode)
+    warnings = [line for line in result.stderr.splitlines() if line.startswith("Warning:")]
+    for line in warnings:
+        log("stop-warning", vm, line[:600])
+    log("boat-worker stop", vm, "exit", result.returncode, "warnings", len(warnings))
     return {"exit": result.returncode, "stdout": result.stdout[-1500:], "stderr": result.stderr[-1500:]}
 
 
@@ -160,13 +167,28 @@ def main():
         text = content if isinstance(content, str) else "\n".join(
             c.get("text", "") for c in (content or []) if isinstance(c, dict) and c.get("type") == "text")
         out({"type": "system", "subtype": "init", "cwd": os.getcwd(), "session_id": session,
-             "tools": ["Bash", "mcp__t3-code__delegate_task"], "mcp_servers": [{"name": "t3-code", "status": "connected"}],
+             "tools": ["Bash", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_launch"],
+             "mcp_servers": [{"name": "t3-code", "status": "connected"}],
              "model": model, "permissionMode": "default", "slash_commands": [], "apiKeySource": "none",
              "claude_code_version": "2.1.332", "output_style": "default", "agents": [], "skills": [], "plugins": [],
              "uuid": str(uuid.uuid4())})
         summary = []
         if "SCRIPT:" in text and mcp is not None:
             script = json.loads(text.split("SCRIPT:", 1)[1].strip())
+            launch = script.get("launch_scratch")
+            if launch is not None:
+                arguments = {"scratch": True, "title": launch["title"], "message": launch["message"],
+                             "clientRequestId": launch.get("clientRequestId", "stub-scratch-parent")}
+                response = {}
+
+                def launch_thread(a=arguments):
+                    response["message"] = mcp.call("t3_thread_launch", a)
+                    return response["message"].get("result")
+
+                payload = tool("mcp__t3-code__t3_thread_launch", arguments, launch_thread)
+                logged = response.get("message", {"stubException": (payload or {}).get("error")})
+                log("t3_thread_launch", json.dumps(logged, separators=(",", ":"), sort_keys=True))
+                summary.append("scratch parent launched")
             for vm in script.get("stop", []):
                 result = tool("Bash", {"command": f"boat-worker stop {vm}"}, lambda vm=vm: stop_worker(vm))
                 summary.append(f"boat-worker stop {vm}: exit {result.get('exit')}")
@@ -202,6 +224,19 @@ def main():
                 logged = response.get("message", {"stubException": (payload or {}).get("error")})
                 log("delegate_task", spec["title"], json.dumps(logged, separators=(",", ":"), sort_keys=True))
                 summary.append(f"{spec['title']}: VM {run['vm']} target {json.dumps(run['target'])}")
+            for spec in script.get("delegate", []):
+                arguments = {"task": spec["task"], "title": spec["title"], "mode": "async", "target": spec["target"],
+                             "clientRequestId": "stub-" + spec["title"]}
+                response = {}
+
+                def delegate(a=arguments):
+                    response["message"] = mcp.call("delegate_task", a)
+                    return response["message"].get("result")
+
+                payload = tool("mcp__t3-code__delegate_task", arguments, delegate)
+                logged = response.get("message", {"stubException": (payload or {}).get("error")})
+                log("delegate_task", spec["title"], json.dumps(logged, separators=(",", ":"), sort_keys=True))
+                summary.append(f"{spec['title']}: delegated to {spec['target'].get('providerInstanceId')}")
         else:
             # Never echo the turn: the row check must see only what an assistant itself wrote.
             summary.append("received turn %d" % turns)

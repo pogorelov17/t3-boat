@@ -9,8 +9,10 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -536,6 +538,139 @@ class WrapperTests(NativeBase):
                 # The process has exited, so its credential was released again.
                 ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
                 self.assertEqual(post(record["remote_port"], credential, ping)[0], 403)
+
+    def test_codex_scratch_workspaces_exist_before_start_resume_fork_and_turn_reach_the_vm(self):
+        vm = "bx_scratch"
+        self.run_record(vm)
+        scratch = self.home / ".t3/scratch"
+        first, second = scratch / "2026-11-29-first-1234abcd", scratch / "2026-11-29-second-5678efab"
+        first_on_vm, second_on_vm = vm_path(self.boat, vm, first), vm_path(self.boat, vm, second)
+        vm_path(self.boat, vm, scratch).mkdir(parents=True)  # Native bootstrap prepares the fixed root.
+        cli = self.boat / "vmtools/codex"
+        cli.write_text(
+            "#!/bin/sh\n"
+            'out="$HOME/received"\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 31\n'
+            'test -d ' + shlex.quote(str(first_on_vm)) + ' || exit 41\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 32\n'
+            'test -d ' + shlex.quote(str(first_on_vm)) + ' || exit 42\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 33\n'
+            'test -d ' + shlex.quote(str(second_on_vm)) + ' || exit 43\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 34\n'
+            'test -d ' + shlex.quote(str(second_on_vm)) + ' || exit 44\n'
+            'IFS= read -r line && printf "%s\\n" "$line" >> "$out" || exit 35\n')
+        cli.chmod(0o755)
+        frames = [
+            {"id": 1, "method": "thread/start", "params": {"cwd": str(first)}},
+            {"id": 2, "method": "thread/resume", "params": {"threadId": "one", "cwd": str(first)}},
+            {"id": 3, "method": "thread/fork", "params": {"threadId": "one", "cwd": str(second)}},
+            {"id": 4, "method": "turn/start", "params": {"threadId": "two", "cwd": str(second), "input": []}},
+            {"id": 5, "method": "turn/start", "params": {"threadId": "two", "cwd": None, "input": []}},
+        ]
+        result = self.wrapper(vm, ["app-server"], b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line) for line in (self.boat / vm / "home/received").read_text().splitlines()],
+                         frames)
+        self.assertTrue(first_on_vm.is_dir())
+        self.assertTrue(second_on_vm.is_dir())
+        self.assertNotEqual(first_on_vm, second_on_vm)
+        calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+        preparations = [call[2] for call in calls
+                        if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
+        self.assertEqual(len(preparations), 2)  # start/resume and fork/turn each share their one prepared cwd.
+
+    def test_an_unrelated_non_string_method_does_not_starve_the_next_scratch_request(self):
+        vm = "bx_nonstringmethod"
+        self.run_record(vm)
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch/2026-11-30-after-list-1234abcd"
+        vm_path(self.boat, vm, scratch.parent).mkdir(parents=True)  # Native bootstrap prepares the fixed root.
+        frames = [
+            {"id": 1, "method": ["not", "a", "method"], "params": {"cwd": str(scratch)}},
+            {"id": 2, "method": "thread/start", "params": {"cwd": str(scratch)}},
+        ]
+        result = self.wrapper(vm, ["app-server"],
+                              b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+        self.assertEqual([json.loads(line) for line in stdin_file.read_text().splitlines()], frames)
+        self.assertTrue(vm_path(self.boat, vm, scratch).is_dir())
+
+    def test_a_provider_started_in_a_managed_scratch_workspace_keeps_that_default_cwd(self):
+        root = self.home / ".t3/scratch"
+        scratch = root / "2026-11-30-initial-1234abcd"
+        scratch.mkdir(parents=True)  # T3 made the coordinator workspace before starting its provider.
+        for provider, name, args in (("codex", "codex", ["app-server"]),
+                                     ("claudeAgent", "claude", ["--output-format", "stream-json"])):
+            with self.subTest(provider=provider):
+                vm = "bx_" + name
+                self.run_record(vm, provider)
+                self.fake_cli(name)
+                vm_path(self.boat, vm, root).mkdir(parents=True)  # Native bootstrap prepared only the fixed VM root.
+                result = self.wrapper(vm, args, b'{"method":"config/read"}\n', cwd=scratch)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (args_file,) = (self.boat / vm / "home").glob("args-*")
+                self.assertEqual(args_file.read_text().splitlines()[0], str(vm_path(self.boat, vm, scratch)))
+                calls = [json.loads(line) for line in (self.boat / "calls").read_text().splitlines()]
+                preparations = [call for call in calls
+                                if call[:2] == ["ssh", vm] and call[2].startswith("umask 077; python3 -c")]
+                self.assertEqual(len(preparations), 1)
+
+    def test_existing_scratch_folder_is_kept_and_ordinary_or_unrelated_cwds_are_not_created(self):
+        vm = "bx_existingscratch"
+        self.run_record(vm)
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch"
+        existing = scratch / "2026-11-29-existing-1234abcd"
+        existing_on_vm = vm_path(self.boat, vm, existing)
+        existing_on_vm.mkdir(parents=True)
+        marker = existing_on_vm / "kept"
+        marker.write_text("yes")
+        project = self.home / "projects/o/r"
+        nested = scratch / "nested/not-a-t3-thread-folder"
+        frames = [
+            {"id": 1, "method": "thread/resume", "params": {"threadId": "one", "cwd": str(existing)}},
+            {"id": 2, "method": "thread/start", "params": {"cwd": str(project)}},
+            {"id": 3, "method": "thread/start", "params": {"cwd": str(nested)}},
+            {"id": 4, "method": "config/read", "params": {"cwd": str(scratch / "unrelated")}},
+        ]
+        result = self.wrapper(vm, ["app-server"], b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(marker.read_text(), "yes")
+        self.assertFalse(vm_path(self.boat, vm, nested).exists())
+        self.assertFalse(vm_path(self.boat, vm, scratch / "unrelated").exists())
+        (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+        self.assertEqual([json.loads(line) for line in stdin_file.read_text().splitlines()], frames)
+
+    def test_a_scratch_symlink_or_prepare_failure_refuses_the_frame_and_every_frame_after_it(self):
+        self.fake_cli("codex")
+        scratch = self.home / ".t3/scratch"
+        target = scratch / "2026-11-29-linked-1234abcd"
+        frames = [
+            {"id": 1, "method": "thread/start", "params": {"cwd": str(target)}},
+            {"id": 2, "method": "turn/start", "params": {"threadId": "one", "cwd": str(target), "input": []}},
+        ]
+        for kind, vm in (("root", "bx_scratchrootlink"), ("child", "bx_scratchchildlink")):
+            with self.subTest(kind=kind):
+                self.run_record(vm)
+                root_on_vm = vm_path(self.boat, vm, scratch)
+                target_on_vm = vm_path(self.boat, vm, target)
+                outside = self.boat / vm / "outside"
+                outside.mkdir(parents=True)
+                if kind == "root":
+                    root_on_vm.parent.mkdir(parents=True)
+                    root_on_vm.symlink_to(outside, target_is_directory=True)
+                else:
+                    target_on_vm.parent.mkdir(parents=True)
+                    target_on_vm.symlink_to(outside, target_is_directory=True)
+                result = self.wrapper(vm, ["app-server"],
+                                      b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(b"could not prepare its T3 scratch workspace", result.stderr)
+                self.assertNotIn(str(target).encode(), result.stderr)
+                (stdin_file,) = (self.boat / vm / "home").glob("stdin-*")
+                self.assertEqual(stdin_file.read_bytes(), b"")
+                self.assertEqual(list(outside.iterdir()), [])
 
     def test_a_frame_that_cannot_be_made_credential_free_ends_the_input_and_never_reaches_the_vm(self):
         record = self.run_record("bx_closed")
@@ -1429,6 +1564,150 @@ class StartStopTests(NativeBase):
         with patch("sys.stderr"):
             boat_profile.prepare("codex+claude")
         self.assertEqual(self.settings()["providerInstances"]["boat-bx_run"], after)
+
+    def test_stop_detaches_the_runs_t3_sessions_once_admission_is_closed_and_before_its_instance_and_providers_go(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        steps = []
+
+        def detach(instance):
+            # Admission is closed (the run is ended) and the instance is still enabled with its providers running.
+            steps.append(("detach", instance, boat_run.load("bx_run")["state"],
+                          self.settings()["providerInstances"]["boat-bx_run"]["enabled"]))
+            return []
+
+        real_set_instance = boat_run.set_instance
+        deleting, _ = self.deletions(("completed", "bdop_9"))
+        with deleting, patch.object(worker.boat_relay, "stop", side_effect=lambda vm: steps.append("relay")), \
+                patch.object(worker.t3_sessions, "detach_run_sessions", side_effect=detach) as detached, \
+                patch.object(worker.boat_run, "set_instance",
+                             side_effect=lambda *a: (steps.append("disable"), real_set_instance(*a))), \
+                patch.object(worker, "stop_providers", side_effect=lambda vm: steps.append("providers")), \
+                patch("builtins.print"):
+            worker.stop("bx_run")
+            worker.stop("bx_run")  # Already released: nothing is detached again.
+        detached.assert_called_once_with("boat-bx_run")
+        self.assertEqual(steps, [("detach", "boat-bx_run", "ended", True), "disable", "providers", "relay"])
+        self.assertEqual(boat_run.load("bx_run")["state"], "deleted")
+
+    def test_a_detach_problem_is_a_warning_and_the_release_still_completes(self):
+        for outcome in (["T3's detach of session s1 from thread t1 is failed"],
+                        worker.t3_sessions.DetachError("T3's RPC endpoint could not be asked"),
+                        sqlite3.DatabaseError("malformed")):
+            with self.subTest(outcome=outcome):
+                boat_run.run_dir("bx_run").joinpath("run.json").unlink(missing_ok=True)
+                self.apply("codex")
+                self.driver = "codex"
+                self.start("maker")
+                deleting, calls = self.deletions(("completed", "bdop_9"))
+                effect = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+                with deleting, patch.object(worker.boat_relay, "stop"), patch("sys.stdout", new_callable=io.StringIO), \
+                        patch.object(worker.t3_sessions, "detach_run_sessions", **effect), \
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    worker.stop("bx_run")
+                record = boat_run.load("bx_run")
+                self.assertEqual((record["state"], record["retirement"]["status"]), ("deleted", "done"))
+                self.assertEqual(calls, [("bx_run", None)])
+                self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+                self.assertIn("Warning: ", stderr.getvalue())
+                self.assertIn("boat-bx_run", stderr.getvalue())
+                self.assertIn("provider error", stderr.getvalue())
+
+    def test_no_session_is_detached_for_an_instance_boat_worker_did_not_create_for_the_run(self):
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        settings = self.settings()
+        settings["providerInstances"]["boat-bx_run"]["environment"] = [{"name": "T3_BOAT_RUN", "value": "bx_else"}]
+        boat_profile.settings_path(self.home).write_text(json.dumps(settings))
+        record = boat_run.load("bx_run")
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            problems = worker.end_run(record)
+        detached.assert_not_called()
+        self.assertTrue(any("not created by boat-worker" in p for p in problems), problems)  # As before.
+        self.assertIn("no T3 session was detached", stderr.getvalue())
+        # Without an instance in T3's settings there is no session of it to detach either.
+        del settings["providerInstances"]["boat-bx_run"]
+        boat_profile.settings_path(self.home).write_text(json.dumps(settings))
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, patch("sys.stderr"):
+            worker.end_run(record)
+        detached.assert_not_called()
+
+    def test_a_state_lock_that_cannot_be_taken_detaches_nothing_and_the_rest_of_the_release_goes_on_as_before(self):
+        # Ownership of the instance cannot be verified (its settings are read under the state lock): no session is
+        # detached and the settings are not changed, while the run-scoped steps go on as on the base, the problem is
+        # reported and a later stop finishes the retirement.
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        lock = self.home / ".t3-boat-state.lock"
+        lock.chmod(0o400)
+        self.addCleanup(lock.chmod, 0o600)
+        settings = boat_profile.settings_path(self.home).read_bytes()
+        deleting, calls = self.deletions(("completed", "bdop_9"))
+        with deleting, patch.object(worker.boat_relay, "stop") as relay, \
+                patch.object(worker, "stop_providers") as providers, \
+                patch.object(worker.t3_sessions, "detach_run_sessions", return_value=[]) as detached, \
+                patch("sys.stdout", new_callable=io.StringIO), \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr, self.assertRaises(RuntimeError):
+            worker.stop("bx_run")
+        detached.assert_not_called()
+        providers.assert_called_once_with("bx_run")
+        relay.assert_called_once_with("bx_run")
+        self.assertEqual(calls, [("bx_run", None)])
+        self.assertEqual(boat_profile.settings_path(self.home).read_bytes(), settings)
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["retirement"]["status"], record["deletion"]["status"]),
+                         ("ended", "failed", "confirmed"))  # As on the base: the retirement is left to a retry.
+        self.assertTrue(any("Permission denied" in p for p in record["retirement"]["problems"]), record)
+        self.assertIn("no T3 session was detached for boat-bx_run", stderr.getvalue())
+        self.assertIn("could not be verified", stderr.getvalue())
+        self.assertIn("Permission denied", stderr.getvalue())
+
+        lock.chmod(0o600)
+        with patch.object(worker.boat_relay, "stop"), patch.object(worker, "stop_providers"), \
+                patch.object(worker.t3_sessions, "detach_run_sessions", return_value=[]) as detached, \
+                patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            worker.stop("bx_run")
+        detached.assert_called_once_with("boat-bx_run")
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["retirement"]["status"]), ("deleted", "done"))
+        self.assertFalse(self.settings()["providerInstances"]["boat-bx_run"]["enabled"])
+        self.assertEqual(calls, [("bx_run", None)])  # The confirmed deletion is not requested again.
+
+    def test_any_failure_to_verify_ownership_or_to_detach_is_a_warning_and_never_ends_the_release(self):
+        for target, error in (("boat_run.instance_owned", OSError(5, "Input/output error")),
+                              ("boat_run.instance_owned", ValueError("bad settings")),
+                              ("t3_sessions.detach_run_sessions", TypeError("unexpected row"))):
+            with self.subTest(target=target, error=error):
+                record = {"instance": "boat-bx_run", "vm": "bx_run"}
+                module, name = target.split(".")
+                with patch.object(getattr(worker, module), name, side_effect=error), \
+                        patch.object(worker.boat_run, "instance_owned", return_value=True) \
+                        if module == "t3_sessions" else contextlib.nullcontext():
+                    warnings = worker.detach_sessions(record)
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertIn("boat-bx_run", warnings[0])
+                self.assertIn(str(error.args[-1]), warnings[0])
+
+    def test_a_failed_starts_rollback_detaches_nothing(self):
+        self.apply("codex")
+        self.driver = "codex"
+        deleting, calls = self.deletions(("completed", "bdop_3"))
+        with deleting, patch.object(worker, "create_vm", return_value=("bx_run", None)), \
+                patch.object(worker, "output", return_value=""), patch.object(worker.boat_relay, "ensure"), \
+                patch.object(worker.boat_relay, "stop"), patch.object(worker, "wait_for_tunnel"), \
+                patch.object(worker, "discover", side_effect=RuntimeError("no models")), \
+                patch.object(worker.t3_sessions, "detach_run_sessions") as detached, \
+                patch("builtins.print"), patch("sys.stderr"), self.assertRaisesRegex(RuntimeError, "no models"):
+            worker.start_native("maker")
+        detached.assert_not_called()  # The start never handed out its delegation target: no thread ran.
+        self.assertEqual(calls, [("bx_run", None)])
+        self.assertNotIn("boat-bx_run", self.settings()["providerInstances"])
 
     def test_stop_deletes_the_vm_when_local_retirement_fails_and_a_retry_finishes_only_what_is_left(self):
         self.apply("codex")
@@ -2700,6 +2979,9 @@ class StartStopTests(NativeBase):
     def test_the_native_vm_script_prepares_the_folders_t3_names_and_the_instructions(self):
         vm_home = self.home / "vm"
         vm_home.mkdir()
+        fixed_home = self.home / "fresh-data"  # A new VM has neither /data nor /data/.t3.
+        self.addCleanup(subprocess.run, ["sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}",
+                                         str(fixed_home)], check=False)
         tools = self.boat / "vmtools"
         for name, body in (("codex", "echo 'Logged in using ChatGPT'"),
                            ("claude", 'case "$1" in --version) echo 2.1.330 ;; *) echo \'{"loggedIn":true,'
@@ -2709,17 +2991,54 @@ class StartStopTests(NativeBase):
         workspace, secrets = vm_home / "data/projects/o/r", vm_home / "data/.t3/userdata/secrets/files"
         for provider, file in (("codex", ".codex/AGENTS.md"), ("claudeAgent", ".claude/CLAUDE.md")):
             with self.subTest(provider=provider):
-                script = worker.native_bootstrap(provider, "THE GUIDE", str(workspace), str(secrets),
+                with patch.object(worker.boat_run, "home", return_value=fixed_home):
+                    script = worker.native_bootstrap(provider, "THE GUIDE", str(workspace), str(secrets),
                                                  "https://github.com/o/r.git")
                 subprocess.run(["sh", "-c", script], check=True, capture_output=True,
                                env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
                 self.assertIn("THE GUIDE", (vm_home / file).read_text())
                 self.assertEqual(secrets.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((fixed_home / ".t3/scratch").stat().st_mode & 0o777, 0o700)
                 origin = subprocess.run(["git", "-C", str(workspace), "config", "remote.origin.url"],
                                         capture_output=True, text=True).stdout.strip()
                 self.assertEqual(origin, "https://github.com/o/r.git")
         with self.assertRaisesRegex(ValueError, "NUL byte"):
             worker.native_bootstrap("codex", "a\0b", "/w", "/s", "https://github.com/o/r.git")
+
+    def test_native_bootstrap_prepares_only_the_fixed_scratch_root_under_a_nonwritable_parent(self):
+        if subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            self.skipTest("passwordless sudo is unavailable")
+        vm_home = self.home / "bootstrap-vm"
+        vm_home.mkdir()
+        fixed_home = self.home / "root-layout/data"
+        scratch = fixed_home / ".t3/scratch"
+        uid, gid = os.getuid(), os.getgid()
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "755", "-o", "root", "-g", "root",
+                        str(fixed_home / ".t3")], check=True)
+        self.addCleanup(subprocess.run, ["sudo", "-n", "chown", "-R", f"{uid}:{gid}",
+                                         str(self.home / "root-layout")], check=False)
+        before = [(path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777)
+                  for path in (fixed_home, fixed_home / ".t3")]
+        tools = self.boat / "vmtools"
+        (tools / "codex").write_text("#!/bin/sh\necho 'Logged in using ChatGPT'\n")
+        (tools / "codex").chmod(0o755)
+        workspace, secrets = vm_home / "project", vm_home / "secrets"
+        with patch.object(worker.boat_run, "home", return_value=fixed_home):
+            script = worker.native_bootstrap("codex", "THE GUIDE", str(workspace), str(secrets),
+                                             "https://github.com/o/r.git")
+        subprocess.run(["sh", "-c", script], check=True, capture_output=True,
+                       env={"HOME": str(vm_home), "PATH": f"{tools}:{os.environ['PATH']}"})
+        self.assertEqual([(path.stat().st_uid, path.stat().st_gid, path.stat().st_mode & 0o777)
+                          for path in (fixed_home, fixed_home / ".t3")], before)
+        self.assertEqual((scratch.stat().st_uid, scratch.stat().st_gid, scratch.stat().st_mode & 0o777),
+                         (uid, gid, 0o700))
+        child = scratch / "2026-11-30-bootstrapped-1234abcd"
+        with patch.dict(os.environ, {"HOME": str(fixed_home)}):
+            command = boat_run.scratch_prepare_command(str(child))
+        subprocess.run(["sh", "-c", command], check=True)
+        self.assertEqual((child.stat().st_uid, child.stat().st_gid, child.stat().st_mode & 0o777),
+                         (uid, gid, 0o700))
 
 
 class TranslationTests(unittest.TestCase):
@@ -2909,6 +3228,74 @@ class TranslationTests(unittest.TestCase):
                 boat_run.forward_frames(iter([json.dumps([self.SENTINEL]).encode()]), written.append, self.record,
                                         self.known(), lambda: None)
             self.assertEqual(written, [])
+
+    def test_a_frame_is_sanitized_and_checked_before_its_preparation_side_effect(self):
+        credentials = self.known()
+        opaque = credentials[self.SENTINEL]
+        scratch = "/tmp/.t3/scratch/2026-11-30-allowed-1234abcd"
+        collision = json.dumps({"method": "thread/start", "params": {"cwd": scratch},
+                                self.SENTINEL: 1, opaque: 2}).encode() + b"\n"
+        prepared, written = [], []
+        with self.assertRaises(boat_run.RunError):
+            boat_run.forward_frames(iter([collision]), written.append, self.record, credentials,
+                                    before_frame=prepared.append)
+        self.assertEqual(prepared, [])
+        self.assertEqual(written, [])
+
+        allowed = json.dumps({"method": "thread/start", "params": {"cwd": scratch},
+                              "token": self.SENTINEL}).encode() + b"\n"
+        boat_run.forward_frames(iter([allowed]), written.append, self.record, credentials,
+                                before_frame=prepared.append)
+        self.assertEqual(prepared, written)
+        self.assertEqual(json.loads(prepared[0])["params"]["cwd"], scratch)
+        self.assertEqual(json.loads(prepared[0])["token"], opaque)
+
+    def test_scratch_preparation_refuses_a_known_marker_before_launching_ssh(self):
+        credentials = {"allowed": "opaque"}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}), \
+                patch.object(boat_run, "scratch_prepare_command", return_value="mkdir allowed"), \
+                patch.object(boat_run, "remote", side_effect=AssertionError("boat ssh was launched")) as remote:
+            with self.assertRaisesRegex(boat_run.RunError, "could not prepare"):
+                boat_run.prepare_scratch({"vm": "bx_one"},
+                                         str(Path(folder) / ".t3/scratch/2026-11-30-one-1234abcd"), credentials)
+        remote.assert_not_called()
+
+    def test_scratch_creation_validates_every_ancestor_before_any_mutation(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
+            outside = Path(folder) / "outside"
+            outside.mkdir()
+            (Path(folder) / ".t3").symlink_to(outside, target_is_directory=True)
+            target = Path(folder) / ".t3/scratch/2026-11-30-one-1234abcd"
+            result = subprocess.run(["sh", "-c", boat_run.scratch_prepare_command(str(target))],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_only_codex_workspace_requests_name_a_direct_managed_scratch_child(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
+            root = Path(folder) / ".t3/scratch"
+            scratch = root / "2026-11-29-thread-1234abcd"
+            methods = ("thread/start", "thread/resume", "thread/fork", "turn/start")
+            for method in methods:
+                frame = json.dumps({"id": 1, "method": method, "params": {"cwd": str(scratch)}}).encode()
+                with self.subTest(method=method):
+                    self.assertEqual(boat_run.codex_scratch_cwd({"provider": "codex"}, frame), str(scratch))
+            refused = [
+                ({"provider": "claudeAgent"}, {"method": "thread/start", "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": "config/read", "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root)}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root / "a/b")}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": str(root / "a/../b")}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": None}}),
+                ({"provider": "codex"}, {"method": "thread/start", "params": {"cwd": 7}}),
+                ({"provider": "codex"}, {"method": [], "params": {"cwd": str(scratch)}}),
+                ({"provider": "codex"}, {"method": {}, "params": {"cwd": str(scratch)}}),
+            ]
+            for record, frame in refused:
+                with self.subTest(frame=frame):
+                    self.assertIsNone(boat_run.codex_scratch_cwd(record, json.dumps(frame).encode()))
+            for not_json in (b"not json", b"[]", b"null"):
+                self.assertIsNone(boat_run.codex_scratch_cwd({"provider": "codex"}, not_json))
 
     def test_the_vm_command_keeps_arguments_and_passes_only_listed_safe_variables(self):
         record = {"provider": "claudeAgent"}
