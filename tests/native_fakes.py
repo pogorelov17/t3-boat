@@ -107,6 +107,33 @@ if args[0] == "deletion" and args[1] == "status":
         gone(data["vm"])
     operation(data.get("id", args[2]), data["vm"], data["status"], data.get("kind", "sandbox"))
     sys.exit(0)
+if args[0] == "extend":
+    # `boat extend VM --ttl SECONDS --json` (Boat CLI 1.0.112): every call is recorded in FAKE_BOAT_ROOT/extends.
+    # Its exit status is FAKE_BOAT_ROOT/extend-status (default 0) and its output FAKE_BOAT_ROOT/extend-output, by
+    # default the sandbox with archiveAfter SECONDS from now, as Boat prints it.
+    # FAKE_BOAT_ROOT/extend-sleep makes it wait that many seconds first, and each call appends its PID to
+    # FAKE_BOAT_ROOT/extend-pids; FAKE_BOAT_ROOT/extend-stderr holds raw bytes it writes to its stderr.
+    with open(root / "extends", "a") as log:
+        log.write(json.dumps(args) + "\n")
+    with open(root / "extend-pids", "a") as log:
+        log.write(f"{os.getpid()}\n")
+    if (root / "extend-sleep").exists():
+        time.sleep(float((root / "extend-sleep").read_text()))
+    if (root / "extend-stderr").exists():
+        sys.stderr.buffer.write((root / "extend-stderr").read_bytes())
+        sys.stderr.flush()
+    status = int((root / "extend-status").read_text()) if (root / "extend-status").exists() else 0
+    if status:
+        refuse(500, "internal", "extend failed")
+    if (root / "extend-output").exists():
+        sys.stdout.write((root / "extend-output").read_text())
+    else:
+        from datetime import datetime, timedelta, timezone
+        ttl = int(args[args.index("--ttl") + 1])
+        expiry = (datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat(timespec="milliseconds")
+        print(json.dumps({"sandbox": {"id": args[1], "archiveAfter": expiry.replace("+00:00", "Z"),
+                                      "ttlSeconds": ttl}}))
+    sys.exit(0)
 if args[0] == "info":
     # Boat's answer for one sandbox: 404 once it is deleted; 403 when FAKE_BOAT_ROOT/info-forbidden exists.
     if (root / "info-forbidden").exists():
@@ -117,6 +144,41 @@ if args[0] == "info":
     sys.exit(0)
 sys.exit(3)
 '''
+
+
+FAKE_T3_CLI = r'''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ["FAKE_T3_ROOT"])
+args = sys.argv[1:]
+with open(root / "calls", "a") as log:
+    log.write(json.dumps(args) + "\n")
+if args[:2] == ["thread", "show"] and len(args) == 4 and args[3] == "--json":
+    # Each thread's status is in FAKE_T3_ROOT/threads.json ({thread: status}); an unknown thread, or any thread
+    # while FAKE_T3_ROOT/fail exists, is an error, as the real CLI's. Each call appends its PID to FAKE_T3_ROOT/pids
+    # and first waits the seconds in FAKE_T3_ROOT/sleep, if any.
+    with open(root / "pids", "a") as log:
+        log.write(f"{os.getpid()}\n")
+    if (root / "sleep").exists():
+        time.sleep(float((root / "sleep").read_text()))
+    threads = json.loads((root / "threads.json").read_text()) if (root / "threads.json").exists() else {}
+    if (root / "fail").exists() or args[2] not in threads:
+        print("Thread not found", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"thread": {"id": args[2], "status": threads[args[2]], "activeRunId": None,
+                                 "providerInstanceId": os.environ.get("FAKE_T3_INSTANCE"), "parentThreadId": "lead",
+                                 "relationshipToParent": "subagent"}, "messages": []}))
+    sys.exit(0)
+sys.exit(3)
+'''
+
+
+def install_t3(tools, root):
+    """A `t3` CLI that answers `t3 thread show THREAD --json` from FAKE_T3_ROOT/threads.json (set FAKE_T3_ROOT)."""
+    tools.mkdir(parents=True, exist_ok=True)
+    Path(root).mkdir(parents=True, exist_ok=True)
+    (tools / "t3").write_text(FAKE_T3_CLI)
+    (tools / "t3").chmod(0o755)
 
 
 # Some of the tools T3 0.1.11 advertises on its MCP endpoint, as names only.

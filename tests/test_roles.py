@@ -39,7 +39,6 @@ class RoleModelTests(unittest.TestCase):
                 "builder": {"provider": "codex", "family": "sol", "effort": "medium"},
                 "reviewer": {"provider": "codex", "family": "astra", "effort": "high"},
             }},
-            rules=[{"roles": ["builder"], "must_differ_from": "reviewer"}],
         )
         self.attachment = {"path": str(self.package_path), "model_set": "codex-team", "lead_role": "lead"}
         save(self.home, "codex-only", self.attachment)
@@ -109,7 +108,6 @@ class RoleModelTests(unittest.TestCase):
             (("lead", "codex", "luna", None, "low"), "team lead"),
             (("builder", "claude", "opus", None, "high"), "provider must be one of codex"),
             (("builder", "codex", "missing", None, "high"), "does not resolve"),
-            (("builder", "codex", None, "gpt-6.2-astra", "high"), "must differ from reviewer"),
         ]
         for arguments, message in cases:
             with self.subTest(arguments=arguments), patch.object(cli, "catalog", return_value=self.available), \
@@ -127,6 +125,61 @@ class RoleModelTests(unittest.TestCase):
         self.assertIn("another listed model for one delegation without saving it", skill)
         self.assertIn("only on explicit owner approval run `t3-boat roles set ROLE ...`", skill)
         self.assertIn("Never persist a model change on your own initiative", skill)
+
+
+class RemovedModelRuleTests(unittest.TestCase):
+    """Packages written for earlier versions may still declare `model_rules` in team.json and `exceptions` in a
+    model set. T3 Boat no longer reads either: such a package loads and works, and nothing of them is enforced or
+    shown to the lead."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        environment = {"HOME": str(self.home), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+        patcher = patch.dict(os.environ, environment, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        root = write_package(self.home / "teams/legacy", roles={"lead": 1, "executor": 1, "reviewer": 2, "arbiter": 1},
+                             sets={"codex-team": {
+                                 "lead": {"provider": "codex", "family": "astra", "effort": "high"},
+                                 "executor": {"provider": "codex", "family": "sol", "effort": "medium"},
+                                 "reviewer": {"provider": "codex", "family": "astra", "effort": "high"},
+                                 "arbiter": {"provider": "codex", "family": "astra", "effort": "high"}}})
+        manifest = json.loads((root / "team.json").read_text())
+        manifest["model_rules"] = [{"roles": ["reviewer", "arbiter"], "must_differ_from": "executor"}]
+        (root / "team.json").write_text(json.dumps(manifest))
+        model_set = root / "assignments/codex-team.json"
+        model_set.write_text(json.dumps(dict(json.loads(model_set.read_text()), exceptions=[
+            {"role": "reviewer", "instance": 2, "reason": "may share the executor's model"}])))
+        self.attachment = {"path": str(root), "model_set": "codex-team", "lead_role": "lead"}
+        save(self.home, "codex-only", self.attachment)
+        boat_profile.select_profile("codex-only")
+        boat_profile.prepare("codex-only")
+        self.available = {"codex": MODELS["codex"]}
+
+    def test_a_package_with_model_rules_and_exceptions_loads_and_the_lead_skill_shows_neither(self):
+        package = playbook.load(self.attachment["path"])
+        self.assertEqual(set(package.roles), {"lead", "executor", "reviewer", "arbiter"})
+        self.assertEqual(package.model_set("codex-team")["roles"]["executor"],
+                         [{"provider": "codex", "family": "sol", "effort": "medium"}])
+        skill = (self.home / ".codex/skills/t3-boat/SKILL.md").read_text()
+        self.assertIn("| executor | 1 | codex | sol | medium | model set codex-team |", skill)
+        for text in ("model_rules", "must_differ_from", "Model rules", "must differ", "exceptions", "Exceptions"):
+            self.assertNotIn(text, skill)
+
+    def test_a_reviewer_may_use_the_executors_model(self):
+        output = io.StringIO()
+        with patch.object(cli, "catalog", return_value=self.available), redirect_stdout(output):
+            self.assertEqual(cli.set_role("codex-only", "reviewer", "codex", "sol", None, "medium"), 0)
+        override = {"provider": "codex", "family": "sol", "effort": "medium"}
+        state = json.loads((self.home / "profiles/codex-only.json").read_text())
+        self.assertEqual(state["playbook"]["role_overrides"], {"reviewer": override})
+        applied = json.loads((self.home / "profiles/codex-only.applied.json").read_text())
+        self.assertEqual(applied["playbook"]["assignments"]["reviewer"]["entries"],
+                         applied["playbook"]["assignments"]["executor"]["entries"])
+        with patch.object(cli, "catalog", return_value=self.available), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.set_role("codex-only", "arbiter", "codex", None, "gpt-6.2-sol", "medium"), 0)
 
 
 if __name__ == "__main__":

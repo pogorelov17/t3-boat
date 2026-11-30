@@ -5,12 +5,14 @@ A profile file, `profiles/PROFILE.json`, holds everything setup chose for that p
 
     {"lead": {"provider": ..., "model": ..., "effort": ...},
      "playbook": null | {"path": "/absolute/package/dir", "model_set": null | "NAME", "lead_role": null | "ROLE",
-                          "role_overrides": {"ROLE": {"provider": ..., "family" | "model": ..., "effort": ...}}}}
+                          "role_overrides": {"ROLE": {"provider": ..., "family" | "model": ..., "effort": ...}}},
+     "vm_lifetime": {"renew_before_expiry": ..., "extend_by": ..., "max_lifetime": ...}}  (optional, each key too)
 
 `lead` is the model of the T3 chats (the team lead) and the model every Boat worker opens with. `playbook` is
 the optional external package attached in setup: its directory, the model set chosen for this profile, and the
 package role whose guide the T3 team lead follows, plus optional owner-approved model overrides for future role
-workers. Setup writes the file in one atomic step, and every generated file (T3 settings, instructions, skills) is
+workers. `vm_lifetime` optionally overrides how long native worker VMs are renewed (lib/vm_lifetime.py); its values
+are checked when a worker starts. Setup writes the file in one atomic step, and every generated file (T3 settings, instructions, skills) is
 derived from it, so a container start can always regenerate them.
 
 The package is read once per run, in full, and everything is generated from that one read. The last file written,
@@ -32,6 +34,7 @@ from tempfile import NamedTemporaryFile
 import playbook
 import playbook_skills
 import role_models
+import vm_lifetime
 
 ROOT = Path(__file__).resolve().parents[1]
 # The provider subscriptions of each profile, as T3 provider instances. These are T3 Boat's own choices; an
@@ -195,10 +198,20 @@ def check_state(name, state):
     check_profile_name(name)
     if not isinstance(state, dict):
         raise ProfileError(f"expected a JSON object, found {json_kind(state)}")
-    unknown = sorted(set(state) - {PARENT, "playbook"})
+    unknown = sorted(set(state) - {PARENT, "playbook", "vm_lifetime"})
     if unknown or PARENT not in state:
-        raise ProfileError("expected the keys lead and playbook" + (f"; unknown {', '.join(unknown)}" if unknown else ""))
+        raise ProfileError("expected the keys lead and playbook, and optionally vm_lifetime"
+                           + (f"; unknown {', '.join(unknown)}" if unknown else ""))
     check_row(name, state[PARENT])
+    if "vm_lifetime" in state:
+        # Its values are checked when a worker starts (vm_lifetime.resolve), which names an invalid one.
+        section = state["vm_lifetime"]
+        if not isinstance(section, dict):
+            raise ProfileError(f"vm_lifetime must be an object, found {json_kind(section)}")
+        extra = sorted(set(section) - set(vm_lifetime.DEFAULTS))
+        if extra:
+            raise ProfileError(f"unknown vm_lifetime key {', '.join(extra)}; the keys are "
+                               + ", ".join(vm_lifetime.DEFAULTS))
     attachment = state.get("playbook")
     required = {"path", "model_set", "lead_role"}
     if attachment is not None and (not isinstance(attachment, dict)

@@ -132,7 +132,6 @@ class ProfileTests(unittest.TestCase):
                 self.assertIn(f"| {role} | {count} | {playbook_skills.skill_path(base, package, role)} |", skill)
             self.assertIn("### Model assignment: `both-providers`", skill)
             self.assertIn("| rigger | 3 | claudeAgent | haiku | medium |", skill)
-            self.assertIn('"reason": "test"', skill)
             note = (base / FILES[provider]).read_text()
             self.assertIn("load and follow its harbor-master guide at "
                           + str(playbook_skills.skill_path(base, package, "harbor-master")), note)
@@ -344,6 +343,33 @@ class ProfileTests(unittest.TestCase):
                 expected = dict(before)
                 expected.pop(path)
                 self.assertEqual(after, expected)
+
+    def test_a_vm_lifetime_section_is_accepted_and_kept_in_the_applied_record(self):
+        path = save(self.home, "claude-only")
+        state = json.loads(path.read_text())
+        for section in ({}, {"renew_before_expiry": "10m"},
+                        {"renew_before_expiry": 600, "extend_by": "2h", "max_lifetime": "8h"}):
+            with self.subTest(section=section):
+                path.write_text(json.dumps(dict(state, vm_lifetime=section)))
+                self.assertEqual(boat_profile.read_state("claude-only")["vm_lifetime"], section)
+                self.serve("claude-only")
+                with boat_profile.state_lock():
+                    applied, _ = boat_profile.read_applied("claude-only")
+                self.assertEqual(applied["vm_lifetime"], section)
+
+    def test_a_vm_lifetime_section_that_is_not_an_object_of_known_settings_is_refused(self):
+        path = save(self.home, "claude-only")
+        state = json.loads(path.read_text())
+        for section, message in (([], "vm_lifetime must be an object"), ("1h", "vm_lifetime must be an object"),
+                                 (None, "vm_lifetime must be an object"),
+                                 ({"renew_every": "1h"}, "unknown vm_lifetime key renew_every")):
+            with self.subTest(section=section):
+                path.write_text(json.dumps(dict(state, vm_lifetime=section)))
+                with self.assertRaisesRegex(boat_profile.ProfileError, message):
+                    boat_profile.read_state("claude-only")
+                result = self.serve("claude-only", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(path), result.stderr)
 
     def test_setup_choices_are_checked_against_the_package_before_saving(self):
         cases = [

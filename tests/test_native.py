@@ -4,6 +4,7 @@ These tests are simulated: Boat VMs are folders and T3's MCP endpoint is a doubl
 T3 0.1.11 and real provider flows are exercised separately (see tests/native_e2e/run.sh).
 """
 import contextlib
+import gc
 import http.client
 import io
 import json
@@ -21,6 +22,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest.mock import patch
@@ -30,9 +32,10 @@ sys.path.insert(0, str(ROOT / "lib"))
 import boat_profile
 import boat_relay
 import boat_run
-from native_fakes import FakeT3, install_boat, vm_path
+from native_fakes import FakeT3, install_boat, install_t3, vm_path
 from packages import write_package
 from test_profile import save as save_profile
+from test_t3_sessions import FakeT3Sessions
 
 worker = SourceFileLoader("boat_worker_native_tests", str(ROOT / "bin/boat-worker")).load_module()
 
@@ -68,6 +71,15 @@ def message(text, content_type):
     if content_type.startswith("text/event-stream"):
         return json.loads(next(line[5:] for line in text.splitlines() if line.startswith("data:")))
     return json.loads(text)
+
+
+def gone(pid):
+    """Whether process `pid` has exited (a zombie counts as exited). One read of /proc, so a process reaped at any
+    moment counts as exited instead of raising."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
 
 
 def secret_call(request_id, label="Deploy key", client="secret-1"):
@@ -120,6 +132,25 @@ class NativeBase(unittest.TestCase):
         reply = boat_relay.call(vm, {"op": "register", "credentials": {opaque: token}})
         self.assertTrue(reply and reply["ok"], reply)
         return opaque, token
+
+    def threads(self, instance="boat-bx_one", **statuses):
+        """T3 as the relay's renewal check sees it: each thread in `statuses` bound to a session of `instance` in
+        T3's database, with that status in `t3 thread show` (FAKE_T3_ROOT). Returns the fake T3 CLI's folder."""
+        root = self.home / "faket3"
+        install_t3(self.home / "tools", root)
+        os.environ["FAKE_T3_ROOT"] = str(root)
+        os.environ["FAKE_T3_INSTANCE"] = instance
+        if not hasattr(self, "sessions_db"):
+            self.sessions_db = FakeT3Sessions(self.home)
+        if statuses:
+            self.sessions_db.session("session-" + "-".join(statuses), instance, threads=tuple(statuses))
+        known = json.loads((root / "threads.json").read_text()) if (root / "threads.json").exists() else {}
+        (root / "threads.json").write_text(json.dumps(dict(known, **statuses)))
+        return root
+
+    def extends(self):
+        path = self.boat / "extends"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     @staticmethod
     def forward_ready(port):
@@ -482,6 +513,513 @@ class RelayTests(NativeBase):
         self.assertIsNone(boat_relay.call("bx_one", {"op": "ping"}, timeout=1))
         self.assertFalse(self.forward_ready(record["remote_port"]))
         self.assertIsNotNone(relay.forward.poll())
+
+    # VM renewal (vm_lifetime.py) -------------------------------------------------------------------------------------
+    # The relay's clocks are controlled: self.now is the wall time it sees, self.elapsed its monotonic clock, which
+    # spaces its checks. advance() moves both, as time passes; a test moves self.now alone to step the wall clock.
+    # Boat's expiry in its answer is fixed here.
+    EXPIRY = "2026-11-30T16:00:00.000Z"
+
+    def renewal_run(self, left, age=3000, state="active", lifetime=True, **statuses):
+        """A run whose VM was created `age` seconds before self.now and has `left` seconds left, with the default
+        lifetime settings, and T3 threads bound to its instance with `statuses`."""
+        self.now = time.time()
+        self.elapsed = 1000.0
+        self.clock = patch.object(boat_relay, "clock", side_effect=lambda: self.now)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        monotonic = patch.object(boat_relay, "monotonic", side_effect=lambda: self.elapsed, create=True)
+        monotonic.start()
+        self.addCleanup(monotonic.stop)
+        record = self.run_record(state=state)
+        record["created"] = datetime.fromtimestamp(self.now - age, timezone.utc).isoformat(timespec="seconds")
+        if lifetime:
+            record["vm_lifetime"] = dict(boat_relay.vm_lifetime.DEFAULTS)
+            record["archive_after"] = self.now + left
+        boat_run.save(record)
+        self.assertIsNone(boat_run.record_problem(record))
+        self.t3_root = self.threads(**statuses)
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {"id": "bx_one", "archiveAfter": self.EXPIRY,
+                                                                         "ttlSeconds": 3600}}))
+        return record
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.elapsed += seconds
+
+    def relay_log(self):
+        path = boat_run.run_dir("bx_one") / "relay.log"
+        return path.read_text() if path.exists() else ""
+
+    def wait_for(self, condition, what, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail(f"{what} did not happen within {seconds} s")
+            time.sleep(0.1)
+
+    def test_a_running_child_renews_a_vm_with_little_time_left_exactly_once_and_records_its_expiry(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        self.relay("bx_one")
+        self.wait_for(lambda: "renewed" in self.relay_log(), "the renewal")
+        self.assertEqual(self.extends(), [["extend", "bx_one", "--ttl", "3600", "--json"]])
+        expiry = datetime(2026, 11, 30, 16, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], expiry)
+        boat_run.saved("bx_one")  # Still a record this server writes (raises BadRecord otherwise).
+        time.sleep(4.5)  # Two more turns of the relay's loop within the same minute: no second renewal.
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(self.relay_log().count("renewed"), 1)
+
+    def test_a_second_check_within_a_minute_asks_nothing(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        boat_run.save(dict(boat_run.load("bx_one"), archive_after=self.now + 600))  # As if it were not renewed.
+        calls = (self.t3_root / "calls").read_text()
+        for later in (1, 30, 59):
+            self.now = record["archive_after"] - 600 + later
+            self.elapsed = 1000.0 + later
+            relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual((self.t3_root / "calls").read_text(), calls)  # T3 was not asked either.
+        self.advance(1)  # 60 s after the first check.
+        relay.renew()
+        self.assertEqual(len(self.extends()), 2)
+
+    def test_no_renewal_while_no_bound_thread_is_running(self):
+        for statuses in ({"child-1": "completed"}, {}):
+            with self.subTest(statuses=statuses):
+                (self.boat / "extends").unlink(missing_ok=True)
+                self.renewal_run(600, **statuses)
+                boat_relay.Relay("bx_one").renew()
+                self.assertEqual(self.extends(), [])
+                self.assertNotIn("renewed", self.relay_log())
+
+    def test_no_renewal_for_an_ended_run_whose_relay_stops(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        boat_run.save(dict(record, state="ended", ended=boat_run.now()))
+        relay.renew()
+        self.assertEqual(self.extends(), [])
+        thread = threading.Thread(target=relay.serve, kwargs={"forward": False}, daemon=True)
+        thread.start()
+        thread.join(15)
+        self.assertFalse(thread.is_alive())  # The relay stopped without a renewal.
+        self.assertEqual(self.extends(), [])
+
+    def test_no_renewal_once_the_vm_reaches_its_maximum_lifetime_which_is_logged_once(self):
+        self.renewal_run(600, age=43200, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        for _ in range(3):
+            relay.renew()
+            self.advance(61)
+        self.assertEqual(self.extends(), [])
+        self.assertEqual(self.relay_log().count("renewal stopped: max lifetime reached"), 1)
+
+    def test_no_renewal_while_more_than_renew_before_expiry_is_left(self):
+        self.renewal_run(3000, **{"child-1": "running"})
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+        self.assertFalse((self.t3_root / "calls").exists())  # Nothing was due, so T3 was not asked.
+
+    def test_a_failed_renewal_is_logged_and_retried_a_minute_later_while_the_relay_keeps_serving(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        (self.boat / "extend-status").write_text("1")
+        self.relay("bx_one")
+        self.wait_for(lambda: "renew failed" in self.relay_log(), "the failed renewal")
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], record["archive_after"])
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+        self.assertTrue(self.forward_ready(record["remote_port"]))
+        self.advance(61)
+        self.wait_for(lambda: len(self.extends()) == 2, "the retry")
+        self.wait_for(lambda: self.relay_log().count("renew failed") == 2, "the second failure's log line")
+        (self.boat / "extend-status").unlink()
+        self.advance(61)
+        self.wait_for(lambda: "renewed" in self.relay_log(), "the renewal after the failures")
+        self.assertEqual(len(self.extends()), 3)
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+
+    def test_a_run_saved_without_lifetime_settings_is_never_renewed(self):
+        self.renewal_run(600, lifetime=False, **{"child-1": "running"})
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+
+    def test_an_unknown_turn_status_is_logged_and_counts_as_running(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        (self.t3_root / "fail").touch()
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertIn("turn status unknown", self.relay_log())
+
+    def test_a_finished_turn_reported_after_the_lookups_deadline_is_unknown_and_renews(self):
+        self.renewal_run(600, **{"child-1": "completed"})
+        real_run = boat_relay.Children.run
+
+        def late_run(children, command, timeout):
+            output = real_run(children, command, timeout)
+            self.elapsed += boat_relay.LOOKUP_TIMEOUT + 1  # The answer came after the whole lookup's deadline.
+            return output
+
+        with patch.object(boat_relay.Children, "run", late_run):
+            boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertIn("turn status unknown", self.relay_log())
+
+    def test_without_boats_expiry_the_renewal_records_now_plus_extend_by(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {"id": "bx_one"}}))
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], self.now + 3600)
+
+    # Repair round 1 (B1, B3, B4, B5): each case a renewal check met on the PR head that renewed wrongly or stopped.
+    def during_lookup(self, action):
+        """Patch the turn lookup so that `action` happens while T3 is being asked (after the first checks)."""
+        lookup = boat_relay.turn_running
+
+        def slow_lookup(*args, **kwargs):
+            running = lookup(*args, **kwargs)
+            action()
+            return running
+        return patch.object(boat_relay, "turn_running", side_effect=slow_lookup)
+
+    def test_a_retirement_that_finishes_during_the_turn_lookup_admits_no_renewal(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+
+        def retire():
+            with patch("sys.stderr"):
+                worker.end_run(boat_run.load("bx_one"))
+        with self.during_lookup(retire):
+            relay.renew()
+        self.assertEqual(boat_run.load("bx_one")["state"], "ended")
+        self.assertEqual(self.extends(), [])
+        self.assertNotIn("renewed", self.relay_log())
+
+    def test_the_maximum_lifetime_reached_during_the_turn_lookup_admits_no_renewal(self):
+        self.renewal_run(600, age=43198, **{"child-1": "running"})  # 2 s below the 12 h limit when checked.
+        with self.during_lookup(lambda: self.advance(5)):
+            boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+        self.assertNotIn("renewed", self.relay_log())
+
+    def test_an_undecodable_diagnostic_of_a_failed_extend_is_logged_and_the_relay_keeps_serving(self):
+        record = self.renewal_run(600, **{"child-1": "running"})
+        (self.boat / "extend-status").write_text("1")
+        (self.boat / "extend-stderr").write_bytes(b"\xff\xfe not text\n")
+        relay = self.relay("bx_one")
+        self.wait_for(lambda: "renew failed" in self.relay_log(), "the failed renewal's log line")
+        self.assertIn("exited with status 1", self.relay_log())
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+        self.assertFalse(relay.stopping.is_set())
+        self.assertEqual(boat_run.load("bx_one")["archive_after"], record["archive_after"])
+        self.advance(61)
+        self.wait_for(lambda: len(self.extends()) == 2, "the retry")
+        self.wait_for(lambda: self.relay_log().count("renew failed") == 2, "the retry's log line")
+        self.assertTrue(boat_relay.call("bx_one", {"op": "ping"})["ok"])
+        self.assertNotIn("relay stopped", self.relay_log())
+
+    def test_a_missing_t3_projection_is_an_unknown_turn_status_that_renews(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        database = boat_relay.t3_sessions.database(self.home)
+        for path in database.parent.glob(database.name + "*"):  # The file and its WAL, moved away.
+            path.rename(path.with_name("moved-" + path.name))
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(self.relay_log().count("turn status unknown"), 1)
+
+    def test_a_readable_projection_without_bindings_renews_nothing(self):
+        self.renewal_run(600)
+        self.assertTrue(boat_relay.t3_sessions.database(self.home).is_file())
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(self.extends(), [])
+        self.assertNotIn("turn status unknown", self.relay_log())
+
+    def test_a_null_thread_status_is_unknown_and_renews(self):
+        self.renewal_run(600, **{"child-1": None})
+        boat_relay.Relay("bx_one").renew()
+        self.assertEqual(len(self.extends()), 1)
+        self.assertEqual(self.relay_log().count("turn status unknown"), 1)
+
+    def test_a_backwards_wall_clock_step_admits_no_second_check_within_a_minute(self):
+        self.renewal_run(600, **{"child-1": "running"})
+        relay = boat_relay.Relay("bx_one")
+        relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        # Renewed, but Boat's reported expiry is still within renew_before_expiry.
+        boat_run.save(dict(boat_run.load("bx_one"), archive_after=self.now + 600))
+        self.now -= 1  # The wall clock steps back 1 s; no time has passed.
+        relay.renew()
+        self.assertEqual(len(self.extends()), 1)
+        # After a failed extend too.
+        (self.boat / "extend-status").write_text("1")
+        self.advance(60)
+        relay.renew()
+        self.assertEqual(len(self.extends()), 2)
+        self.now -= 1
+        relay.renew()
+        self.assertEqual(len(self.extends()), 2)
+        self.advance(59)
+        relay.renew()
+        self.assertEqual(len(self.extends()), 2)
+        self.advance(1)  # 60 s after the failed check.
+        relay.renew()
+        self.assertEqual(len(self.extends()), 3)
+
+
+class RenewalHelperTests(NativeBase):
+    """What the relay's renewal check asks: whether a turn of the run is running, and Boat to extend the VM."""
+
+    def extend(self, vm, seconds):
+        """`boat extend` as the relay's renewal check runs it (Relay.check_renewal): started with Children.start,
+        waited for with Children.finish, and Boat's answer read with reported_expiry."""
+        children = boat_relay.Children()
+        process = children.start(boat_relay.extend_command(vm, seconds))
+        return boat_relay.reported_expiry(vm, children.finish(process, boat_relay.EXTEND_TIMEOUT))
+
+    def test_a_turn_is_running_when_one_bound_thread_of_the_instance_is_running(self):
+        self.threads(**{"child-1": "completed", "child-2": "running"})
+        self.threads(instance="boat-bx_other", **{"other-1": "running"})
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), True)
+
+    def test_no_turn_is_running_when_every_bound_thread_reports_another_status_or_none_is_bound(self):
+        root = self.threads(**{"child-1": "completed", "child-2": "interrupted"})
+        self.threads(instance="boat-bx_other", **{"other-1": "running"})
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), False)
+        self.assertIs(boat_relay.turn_running("boat-bx_none"), False)
+        shown = {json.loads(line)[2] for line in (root / "calls").read_text().splitlines()}
+        self.assertEqual(shown, {"child-1", "child-2"})  # Only threads bound to the asked instance.
+
+    def test_the_turn_status_is_unknown_when_t3_or_its_bindings_cannot_be_read(self):
+        root = self.threads(**{"child-1": "completed"})
+        (root / "fail").touch()
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (root / "fail").unlink()
+        with patch.object(boat_relay.t3_sessions, "bindings", side_effect=sqlite3.OperationalError("locked")):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        with patch.object(boat_relay.t3_sessions, "bindings", side_effect=boat_relay.t3_sessions.DetachError("x")):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (root / "threads.json").write_text(json.dumps({"child-1": "running"}))
+        (self.home / "tools/t3").write_text("#!/bin/sh\necho not-json\n")
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        (self.home / "tools/t3").unlink()
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))  # No t3 CLI at all.
+
+    def test_a_running_thread_wins_over_one_whose_status_is_unknown(self):
+        self.threads(**{"child-1": "running"})
+        self.sessions_db.session("session-lost", "boat-bx_one", threads=("child-lost",))  # Unknown to the CLI.
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), True)
+        (self.home / "faket3/threads.json").write_text(json.dumps({"child-1": "completed"}))
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+
+    def test_extend_runs_exactly_boats_extend_and_returns_its_expiry(self):
+        (self.boat / "extend-output").write_text(json.dumps({"sandbox": {
+            "id": "bx_one", "archiveAfter": "2026-11-30T14:42:41.115Z", "ttlSeconds": 3600}}))
+        expiry = self.extend("bx_one", 3600)
+        self.assertEqual(self.extends(), [["extend", "bx_one", "--ttl", "3600", "--json"]])
+        self.assertAlmostEqual(expiry, datetime(2026, 11, 30, 14, 42, 41, 115000, tzinfo=timezone.utc).timestamp())
+
+    def test_extend_returns_none_when_boat_reports_no_expiry_of_this_vm(self):
+        for output in ({"sandbox": {"id": "bx_one"}}, {"sandbox": {"id": "bx_one", "archiveAfter": None}},
+                       {"sandbox": {"id": "bx_one", "archiveAfter": "tomorrow"}},
+                       {"sandbox": {"id": "bx_two", "archiveAfter": "2026-11-30T14:42:41.115Z"}}, {"ok": True}, []):
+            with self.subTest(output=output):
+                (self.boat / "extend-output").write_text(json.dumps(output))
+                self.assertIsNone(self.extend("bx_one", 600))
+        (self.boat / "extend-output").write_text("not json")
+        self.assertIsNone(self.extend("bx_one", 600))
+
+    def test_extend_raises_when_boat_fails(self):
+        (self.boat / "extend-status").write_text("1")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.extend("bx_one", 3600)
+        self.assertEqual(len(self.extends()), 1)
+
+    def test_a_missing_t3_projection_makes_the_turn_status_unknown(self):
+        self.threads(**{"child-1": "running"})
+        database = boat_relay.t3_sessions.database(self.home)
+        for path in database.parent.glob(database.name + "*"):
+            path.rename(path.with_name("moved-" + path.name))
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        # The detach path keeps reading a missing projection as one without bindings.
+        self.assertEqual(boat_relay.t3_sessions.bindings("boat-bx_one"), [])
+
+    def test_a_null_thread_status_is_unknown_and_a_running_thread_still_wins(self):
+        self.threads(**{"child-1": None})
+        self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.threads(**{"child-2": "running"})
+        self.assertIs(boat_relay.turn_running("boat-bx_one"), True)
+
+    def test_extend_raises_with_its_status_on_an_undecodable_diagnostic(self):
+        (self.boat / "extend-status").write_text("1")
+        (self.boat / "extend-stderr").write_bytes(b"\xff\n")
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.extend("bx_one", 3600)
+        self.assertEqual(raised.exception.returncode, 1)
+
+    def test_the_whole_turn_lookup_is_bounded_not_only_each_thread(self):
+        root = self.threads(**{"child-1": "completed", "child-2": "completed", "child-3": "completed"})
+        (root / "sleep").write_text("1")
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 1.5, create=True):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.assertLess(time.monotonic() - started, 2.8)
+        self.assertLess(len((root / "calls").read_text().splitlines()), 3)  # Not every thread was asked.
+
+    def test_a_projection_read_slower_than_the_lookups_deadline_is_unknown_within_it(self):
+        # T3's bindings table, replaced by a view that binds nothing and takes many seconds to read.
+        self.threads()
+        self.sessions_db.session("session-x", "boat-bx_one")
+        with self.sessions_db.db() as db:
+            db.execute(f"DROP TABLE {boat_relay.t3_sessions.BINDINGS}")
+            db.execute(f"CREATE VIEW {boat_relay.t3_sessions.BINDINGS} (provider_session_id, thread_id) AS "
+                       "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 60000000) "
+                       "SELECT 'session-x', 'never' FROM c WHERE x < 0")
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.5):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_a_locked_projection_is_unknown_within_the_lookups_deadline(self):
+        self.threads(**{"child-1": "running"})
+        gc.collect()  # Closes the fake's finished connections, which would keep the lock below from being taken.
+        holder = sqlite3.connect(boat_relay.t3_sessions.database(self.home), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")  # Held for the whole lookup: no reader gets in.
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.5):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_no_bindings_read_after_the_lookups_deadline_are_unknown_not_a_finished_turn(self):
+        self.threads()
+
+        def slow(*args, **kwargs):
+            time.sleep(0.4)
+            return []
+
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.2), \
+                patch.object(boat_relay.t3_sessions, "bindings", side_effect=slow):
+            self.assertIsNone(boat_relay.turn_running("boat-bx_one"))
+
+    def answered(self, status, after):
+        """turn_running for the one bound thread, whose `t3 thread show` answers `status` `after` seconds into a
+        lookup of 0.2 s, on a controlled monotonic clock."""
+        clock = [100.0]
+
+        class Answering:
+            @staticmethod
+            def run(command, timeout):
+                clock[0] += after
+                return json.dumps({"thread": {"id": command[3], "status": status}})
+
+        with patch.object(boat_relay, "monotonic", lambda: clock[0]), patch.object(boat_relay, "LOOKUP_TIMEOUT", 0.2):
+            return boat_relay.turn_running("boat-bx_one", children=Answering())
+
+    def test_a_status_read_after_the_lookups_deadline_is_unknown_unless_it_is_running(self):
+        self.threads(**{"child-1": "running"})
+        self.assertIsNone(self.answered("completed", 0.4))
+        self.assertIs(self.answered("completed", 0.1), False)
+        self.assertIs(self.answered("running", 0.4), True)
+
+    def test_a_readable_projection_without_bindings_read_within_the_deadline_is_no_running_turn(self):
+        self.threads(**{"child-1": "running"})
+        self.sessions_db.session("session-unbound", "boat-bx_unbound")  # A session of the instance, no thread.
+        started = time.monotonic()
+        with patch.object(boat_relay, "LOOKUP_TIMEOUT", 5):
+            self.assertIs(boat_relay.turn_running("boat-bx_unbound"), False)
+            self.assertIs(boat_relay.turn_running("boat-bx_none"), False)
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class ReapRacing(subprocess.Popen):
+    """A Popen whose next read of `returncode`, once `race` is set, first lets another thread reap it, as the
+    renewal thread's Children.finish (communicate) can between Children.cancel's check and its signal."""
+    race = False
+
+    @property
+    def returncode(self):
+        value = self.__dict__.get("_returncode")  # What the reader sees: the reap below comes just after.
+        if self.race:
+            self.race = False
+            reaper = threading.Thread(target=self.poll)  # Reaps the exited leader unless its reaping is held off.
+            reaper.start()
+            reaper.join(5)
+        return value
+
+    @returncode.setter
+    def returncode(self, value):
+        self.__dict__["_returncode"] = value
+
+
+class RenewalChildrenTests(unittest.TestCase):
+    """A stopping relay ends its renewal children, but never signals a process group whose leader may be reaped:
+    its ID may then belong to another process group."""
+
+    def exited(self, cls=subprocess.Popen):
+        """A child process that has exited and is not reaped yet, in its own process group."""
+        process = cls(["true"], stdin=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(process.wait)
+        deadline = time.monotonic() + 10
+        while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return process
+
+    def signals(self):
+        """os.killpg and os.kill, recording for each call whether its target's leader was already reaped."""
+        sent = []
+
+        def record(real):
+            def call(pid, sig):
+                try:
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    reaped = False
+                except ChildProcessError:
+                    reaped = True
+                sent.append((real.__name__, pid, reaped))
+                return real(pid, sig)
+            return call
+
+        return sent, (patch("os.killpg", side_effect=record(os.killpg)),
+                      patch("os.kill", side_effect=record(os.kill)))
+
+    def test_a_leader_reaped_between_cancels_check_and_its_signal_is_never_signalled(self):
+        process = self.exited(ReapRacing)
+        children = boat_relay.Children()
+        children.running.add(process)  # Started, and its finish has not removed it yet.
+        sent, patches = self.signals()
+        process.race = True
+        with patches[0], patches[1]:
+            children.cancel()
+        self.assertEqual([call for call in sent if call[2]], [])  # No signal to a reaped leader's ID.
+        self.assertTrue(children.cancelled)
+
+    def test_a_leader_reaped_before_cancel_is_not_signalled(self):
+        process = self.exited()
+        process.poll()  # finish's communicate reaped it; finish has not removed it from `running` yet.
+        self.assertIsNotNone(process.returncode)
+        children = boat_relay.Children()
+        children.running.add(process)
+        sent, patches = self.signals()
+        with patches[0], patches[1]:
+            children.cancel()
+        self.assertEqual(sent, [])
+
+    def test_cancel_ends_a_running_childs_whole_process_group(self):
+        children = boat_relay.Children()
+        process = children.start(["sh", "-c", "sleep 60 & echo $!; wait"])
+        grandchild = int(process.stdout.readline())
+        children.cancel()
+        with self.assertRaises(boat_relay.Cancelled):
+            children.finish(process, 10)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while not gone(grandchild):  # The group's other process ends too (it is reparented; another process reaps it).
+            self.assertLess(time.monotonic(), deadline, "the child's process group was not ended")
+            time.sleep(0.05)
 
 
 class WrapperTests(NativeBase):
@@ -1179,6 +1717,205 @@ class StartStopTests(NativeBase):
             raise RuntimeError(f"Deletion of {vm} is {status}")
 
         return patch.object(worker, "delete_check_vm", side_effect=delete), calls
+
+    def test_the_vm_lifetime_settings_and_the_initial_expiry_are_saved_with_the_run(self):
+        self.apply("codex")
+        self.driver = "codex"
+        subprocess.run(["git", "config", "--local", "boat.vm.extend-by", "2h"], cwd=self.stub, check=True)
+        self.start()
+        record = boat_run.load("bx_run")
+        self.assertEqual(record["vm_lifetime"], {"renew_before_expiry": 900, "extend_by": 7200, "max_lifetime": 43200})
+        created = boat_run.timestamp(record["created"])
+        self.assertEqual(record["archive_after"], created + boat_run.INITIAL_TTL)
+        self.assertEqual(boat_run.INITIAL_TTL, 3600)
+        self.assertIsNone(boat_run.record_problem(record))
+        # A run saved before these fields existed is still a valid record; malformed ones are not.
+        old = {k: v for k, v in record.items() if k not in ("vm_lifetime", "archive_after")}
+        self.assertIsNone(boat_run.record_problem(old))
+        for change in ({"vm_lifetime": {"extend_by": 7200}}, {"vm_lifetime": dict(record["vm_lifetime"], extend_by=0)},
+                       {"vm_lifetime": dict(record["vm_lifetime"], extend_by="2h")}, {"archive_after": "soon"},
+                       {"archive_after": True}, {"vm_lifetime": dict(record["vm_lifetime"], renew_before_expiry=7200)},
+                       {"vm_lifetime": dict(record["vm_lifetime"], renew_before_expiry=7201)}):
+            with self.subTest(change=change):
+                self.assertIsNotNone(boat_run.record_problem(dict(record, **change)))
+        self.assertIsNotNone(boat_run.record_problem({k: v for k, v in record.items() if k != "archive_after"}))
+
+    def test_the_profiles_vm_lifetime_section_reaches_the_run_and_git_overrides_it_per_key(self):
+        self.apply("codex")
+        path = boat_profile.profile_path("codex+claude")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                        vm_lifetime={"renew_before_expiry": "10m", "max_lifetime": "8h"})))
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        subprocess.run(["git", "config", "--local", "boat.vm.max-lifetime", "6h"], cwd=self.stub, check=True)
+        self.driver = "codex"
+        self.start()
+        self.assertEqual(boat_run.load("bx_run")["vm_lifetime"],
+                         {"renew_before_expiry": 600, "extend_by": 3600, "max_lifetime": 21600})
+
+    def test_an_invalid_vm_lifetime_setting_fails_the_start_before_any_vm_and_names_its_key(self):
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_never"}) + "\n"
+        for key, value, named in (("extend-by", "0", "boat.vm.extend-by"),
+                                  ("max-lifetime", "-5m", "boat.vm.max-lifetime"),
+                                  ("renew-before-expiry", "abc", "boat.vm.renew-before-expiry"),
+                                  ("extend-by", "1d", "boat.vm.extend-by"),
+                                  ("renew-before-expiry", "2h", "renew_before_expiry")):
+            with self.subTest(key=key, value=value):
+                subprocess.run(["git", "config", "--local", "boat.vm." + key, value], cwd=self.stub, check=True)
+                result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                        env=dict(os.environ), capture_output=True, text=True, timeout=60)
+                subprocess.run(["git", "config", "--local", "--unset", "boat.vm." + key], cwd=self.stub, check=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr.startswith("Boat worker: "), result.stderr)
+                self.assertIn(named, result.stderr)
+                self.assertEqual(self.boat_calls("new"), [])
+                self.assertFalse(boat_run.run_dir("bx_never").exists())
+
+    def test_an_invalid_profile_vm_lifetime_value_fails_the_start_before_any_vm_and_names_its_key(self):
+        self.apply("codex")
+        path = boat_profile.profile_path("codex+claude")
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), vm_lifetime={"extend_by": "0"})))
+        with patch("sys.stderr"):
+            boat_profile.prepare("codex+claude")
+        result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                env=dict(os.environ), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("Boat worker: "), result.stderr)
+        self.assertIn("vm_lifetime.extend_by", result.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+
+    def test_a_git_value_with_a_carriage_return_or_bytes_that_are_not_utf8_is_invalid_and_names_its_key(self):
+        # Only the newline git ends its answer with is removed; the rest is decoded strictly and checked as it is.
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_never"}) + "\n"
+        for value in (b"2h\r", b"2h\xa0", b"\xff2h", b"2h\n"):
+            with self.subTest(value=value):
+                subprocess.run([b"git", b"config", b"--local", b"boat.vm.extend-by", value], cwd=self.stub,
+                               check=True)
+                created = len(self.boat_calls("new"))
+                self.assertEqual(subprocess.run(["git", "config", "--local", "--get", "boat.vm.extend-by"],
+                                                cwd=self.stub, capture_output=True).stdout, value + b"\n")
+                result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                        env=dict(os.environ), capture_output=True, timeout=60)
+                subprocess.run(["git", "config", "--local", "--unset", "boat.vm.extend-by"], cwd=self.stub,
+                               check=True)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(stderr.startswith("Boat worker: "), stderr)
+                self.assertIn("boat.vm.extend-by", stderr)
+                self.assertEqual(len(self.boat_calls("new")), created)  # No VM was asked for.
+
+    # Repair round 1 (B2, B6, A1) ---------------------------------------------------------------------------------
+    def failed_start(self):
+        result = subprocess.run([sys.executable, str(ROOT / "bin/boat-worker"), "start"], cwd=self.stub,
+                                env=dict(os.environ), capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("Boat worker: "), result.stderr)
+        self.assertEqual(self.boat_calls("new"), [])
+        return result.stderr
+
+    def test_a_git_duration_with_surrounding_spaces_is_invalid_and_names_its_key(self):
+        self.apply("codex")
+        os.environ["FAKE_BOAT_NEW_OUTPUT"] = json.dumps({"event": "ready", "id": "bx_never"}) + "\n"
+        for value in (" 2h ", "2h ", " 2h"):
+            with self.subTest(value=value):
+                subprocess.run(["git", "config", "--local", "boat.vm.extend-by", value], cwd=self.stub, check=True)
+                with self.assertRaisesRegex(ValueError, "boat.vm.extend-by"):
+                    worker.lifetime_settings()
+                self.assertIn("boat.vm.extend-by", self.failed_start())
+                self.assertFalse(boat_run.run_dir("bx_never").exists())
+        subprocess.run(["git", "config", "--local", "boat.vm.extend-by", "2h"], cwd=self.stub, check=True)
+        self.assertEqual(worker.lifetime_settings()["extend_by"], 7200)
+
+    def test_a_profile_duration_with_surrounding_spaces_is_invalid_and_names_its_key(self):
+        self.apply("codex")
+        path = boat_profile.profile_path("codex+claude")
+        for value in (" 2h ", "2h\n"):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(dict(json.loads(path.read_text()), vm_lifetime={"extend_by": value})))
+                with patch("sys.stderr"):
+                    boat_profile.prepare("codex+claude")
+                self.assertIn("vm_lifetime.extend_by", self.failed_start())
+
+    def test_an_expiry_the_relay_saves_during_the_start_survives_activation_and_the_model_choice(self):
+        self.apply("codex")
+        self.driver = "codex"
+        seen = []  # The expiry the run record held when each renewal came, and the one it saved.
+
+        def relay_renews():
+            with boat_run.run_lock("bx_run", "the relay's renewal (test)"):
+                saved = boat_run.load("bx_run")
+                seen.append(saved["archive_after"])
+                saved["archive_after"] += 1800
+                boat_run.save(saved)
+                seen.append(saved["archive_after"])
+
+        real_discover = worker.discover
+        with patch.object(worker, "create_vm", return_value=("bx_run", None)), \
+                patch.object(worker, "output", return_value=""), patch.object(worker.boat_relay, "ensure"), \
+                patch.object(worker, "wait_for_tunnel", side_effect=lambda record: relay_renews()), \
+                patch.object(worker, "discover", side_effect=lambda record: (relay_renews(), real_discover(record))[1]), \
+                patch.object(worker.model_catalog, "provider_snapshot",
+                             side_effect=lambda instance: snapshot(instance, self.driver)), patch("builtins.print"):
+            worker.start_native()
+        record = boat_run.load("bx_run")
+        initial = boat_run.timestamp(record["created"]) + boat_run.INITIAL_TTL
+        # The renewal before activation was still saved when the next one came, and that one after the model save.
+        self.assertEqual(seen, [initial, initial + 1800, initial + 1800, initial + 3600])
+        self.assertEqual(record["archive_after"], initial + 3600)
+        self.assertEqual((record["state"], record["model"]), ("active", "gpt-6.2-astra"))
+        self.assertIsNone(boat_run.record_problem(record))
+
+    def renewing_relay(self):
+        """A started run (its relay not yet started) whose VM is due for renewal while a bound thread runs. Returns
+        the fake T3 CLI's folder and the saved record."""
+        self.apply("codex")
+        self.driver = "codex"
+        self.start("maker")
+        record = boat_run.load("bx_run")
+        record["archive_after"] = time.time() + 600
+        boat_run.save(record)
+        root = self.home / "faket3"
+        install_t3(self.home / "tools", root)
+        os.environ.update(FAKE_T3_ROOT=str(root), FAKE_T3_INSTANCE="boat-bx_run")
+        FakeT3Sessions(self.home).session("session-child", "boat-bx_run", threads=("child-1",))
+        (root / "threads.json").write_text(json.dumps({"child-1": "running"}))
+        return root, record
+
+    def stop_during_slow_renewal(self, started_file):
+        boat_relay.ensure("bx_run")
+        relay = json.loads((boat_run.run_dir("bx_run") / "relay.pid").read_text())
+        deadline = time.monotonic() + 15
+        while not started_file.exists():
+            self.assertLess(time.monotonic(), deadline, "the slow renewal call did not start")
+            time.sleep(0.1)
+        time.sleep(0.3)
+        child = int(started_file.read_text().split()[0])
+        self.assertFalse(gone(child))
+        began = time.monotonic()
+        with patch("builtins.print"), patch("sys.stderr"):
+            worker.stop("bx_run")  # The first stop: it raises unless the whole release is confirmed.
+        self.assertLess(time.monotonic() - began, 10)
+        record = boat_run.load("bx_run")
+        self.assertEqual((record["state"], record["retirement"]["status"], record["deletion"]["status"]),
+                         ("deleted", "done", "confirmed"))
+        self.assertFalse(boat_run.same_process(relay))
+        self.assertTrue(gone(child), "the renewal's subprocess was left running")
+        return record
+
+    def test_the_first_stop_succeeds_while_the_relay_waits_for_a_slow_turn_lookup(self):
+        root, _ = self.renewing_relay()
+        (root / "sleep").write_text("16")
+        self.stop_during_slow_renewal(root / "pids")
+        self.assertEqual(self.boat_calls("extend"), [])
+
+    def test_the_first_stop_succeeds_while_the_relay_waits_for_a_slow_boat_extend(self):
+        _, saved = self.renewing_relay()
+        (self.boat / "extend-sleep").write_text("50")
+        record = self.stop_during_slow_renewal(self.boat / "extend-pids")
+        self.assertEqual(len(self.boat_calls("extend")), 1)
+        self.assertEqual(record["archive_after"], saved["archive_after"])
 
     def boat_calls(self, command):
         path = self.boat / "calls"
@@ -2646,13 +3383,18 @@ class StartStopTests(NativeBase):
 
         wrong = {"version": "1", "vm": None, "instance": "boat-bx_other", "provider": "pi", "model": 5, "effort": None,
                  "role": 5, "label": None, "workspace": 7, "t3_port": "3773", "remote_port": True,
-                 "secrets_dir": None, "state": "paused", "created": 0, "ended": 5}
+                 "secrets_dir": None, "state": "paused", "created": 0, "ended": 5,
+                 "vm_lifetime": {"extend_by": "1h"}, "archive_after": "soon"}
         for key in record:
             if key not in ("retirement", "deletion"):
                 if key != "ended":  # A time no release step reads, and absent from some test records.
                     yield f"no {key}", variant(drop(key))
                 yield f"{key} of a wrong type", variant(put(key, wrong[key]))
         yield "an unknown field", variant(put("extra", 1))
+        if "vm_lifetime" in record:  # Settings a start refuses: each renewal would leave the VM no more time.
+            limit = record["vm_lifetime"]["extend_by"]
+            yield "a renewal threshold of extend_by", variant(put("vm_lifetime", "renew_before_expiry", limit))
+            yield "a renewal threshold over extend_by", variant(put("vm_lifetime", "renew_before_expiry", limit + 1))
         if "version" in record:
             yield "version 2", variant(put("version", 2))
         state = record["state"]
@@ -2723,6 +3465,7 @@ class StartStopTests(NativeBase):
 
     def test_a_corrupted_record_is_refused_before_any_retirement_or_deletion_and_its_bytes_are_kept(self):
         records = {self.shape(record): record for record in self.genuine_records()}
+        self.assertTrue(any("vm_lifetime" in record for record in records.values()))  # Its corruptions are covered.
         path = boat_run.run_dir("bx_run") / "run.json"
         for record in records.values():
             for name, corrupted in self.corruptions(record):

@@ -80,13 +80,18 @@ class Expired(Exception):
 
 
 class Budget:
-    """One total budget, on the monotonic clock, for everything a detach_run_sessions call does."""
+    """One total budget, on the monotonic clock (or `clock`), for everything a detach_run_sessions call does, or
+    for a bindings read that is given one."""
 
-    def __init__(self, seconds):
-        self.deadline = time.monotonic() + seconds
+    def __init__(self, seconds, clock=None):
+        self.clock = clock
+        self.deadline = self.now() + seconds
+
+    def now(self):
+        return (self.clock or time.monotonic)()
 
     def left(self):
-        return self.deadline - time.monotonic()
+        return self.deadline - self.now()
 
     def bound(self, limit):
         """The time an operation that would take at most `limit` seconds may take; raises Expired when none is left,
@@ -155,15 +160,26 @@ def reading(home=None):
         db.close()
 
 
-def bindings(instance, home=None):
-    """Every thread binding of a session of exactly `instance` in T3's projection: [(thread, session, status)]."""
-    with reading(home) as db:
-        if db is None:
-            return []
-        return [tuple(row) for row in db.execute(
-            f"SELECT b.thread_id, s.provider_session_id, s.status FROM {BINDINGS} b JOIN {SESSIONS} s "
-            "ON s.provider_session_id = b.provider_session_id WHERE s.provider_instance_id = ? ORDER BY 1, 2",
-            (instance,))]
+def bindings(instance, home=None, required=False, budget=None):
+    """Every thread binding of a session of exactly `instance` in T3's projection: [(thread, session, status)]. A
+    missing database has none, unless `required`: then it raises DetachError, since the projection cannot be read.
+    Given a `budget` (a Budget), the read is bounded by it as within detach_run_sessions: its wait for a lock takes
+    at most what is left, a statement still running when it is spent is interrupted, and Expired is raised when it
+    is spent."""
+    reset = BUDGET.set(budget) if budget is not None else None
+    try:
+        with reading(home) as db:
+            if db is None:
+                if required:
+                    raise DetachError(f"T3's database {database(home)} does not exist")
+                return []
+            return [tuple(row) for row in db.execute(
+                f"SELECT b.thread_id, s.provider_session_id, s.status FROM {BINDINGS} b JOIN {SESSIONS} s "
+                "ON s.provider_session_id = b.provider_session_id WHERE s.provider_instance_id = ? ORDER BY 1, 2",
+                (instance,))]
+    finally:
+        if reset is not None:
+            BUDGET.reset(reset)
 
 
 def detach_effects(instance, home=None):
