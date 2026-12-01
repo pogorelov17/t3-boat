@@ -6,7 +6,7 @@
 # checks every file against that table, and runs no code from it.
 set -eu
 repository=${PLAYBOOK_REPOSITORY:-https://github.com/pogorelov17/agent-playbook.git}
-commit=88e9880bca499fae99e1a22fb4f004d407a2b41e
+commit=4fec124cb74fe4be2791db9aa04380033dc78ce4
 target=${1:?usage: fetch-playbook DIRECTORY}
 if [ "$(cat "$target/.commit" 2>/dev/null)" = "$commit" ]; then
   exit 0
