@@ -99,9 +99,12 @@ class WorkerTests(unittest.TestCase):
                 self.assertTrue(text.endswith("<!-- BEGIN t3-boat -->\nTHE GUIDE\n<!-- END t3-boat -->\n"))
                 self.assertIn("THE GUIDE", Path(vm, ".claude/CLAUDE.md").read_text())
 
-    def test_every_worker_leaves_cleanup_to_the_vm_deletion_and_never_forces_rm(self):
-        # Codex asks the owner before any force-style rm, so a worker that cleans up interrupts the owner.
-        # The rule must also win over a role guide that says to delete a throwaway copy, as agent-playbook's does.
+    def test_every_worker_may_skip_cleanup_and_deletes_without_forcing_rm(self):
+        # Codex asks the owner before `rm` with -f, --force or a combined flag containing f, so a worker deletes with
+        # `rm -r` or `find PATH -delete`. The rule must also reach a role guide that says to delete a throwaway copy.
+        rule = ("The VM is deleted after the task, so cleanup is optional, even where your role guide or brief asks "
+                "for it. To delete, use `rm -r` or `find PATH -delete`; never `rm -f`, `-rf` or `--force`, which "
+                "makes Codex pause for the owner's approval.")
         steps = self.package / "crew/rigger/how/steps.md"
         steps.write_text(steps.read_text() + "Experiment in a throwaway copy of the tree, then delete the copy.\n")
         save(self.home, "codex+claude", self.attachment)
@@ -114,15 +117,9 @@ class WorkerTests(unittest.TestCase):
                     subprocess.run(["sh", "-ec", worker.worker_instructions(provider, guide)],
                                    env={"HOME": vm, "PATH": os.environ["PATH"]}, check=True, capture_output=True)
                     text = Path(vm, target).read_text()
-                    for phrase in ("This VM is deleted after the task",
-                                   "do not clean up throwaway copies or temporary folders",
-                                   "Never run `rm` with `-f`, `-rf`, `-fr` or `--force`",
-                                   "Codex then stops the task for the owner's approval",
-                                   "use `git rm`",
-                                   "This rule takes precedence over any cleanup or deletion step in your role guide "
-                                   "or the brief: leave throwaway copies and temporary folders in place even where "
-                                   "they say to delete them"):
-                        self.assertIn(phrase, text)
+                    self.assertEqual(text.count(rule), 1)
+                    for phrase in ("Never run `rm`", "do not clean up"):
+                        self.assertNotIn(phrase, text)
                     if role:
                         self.assertIn("then delete the copy", text)
 
