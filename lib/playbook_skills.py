@@ -199,10 +199,17 @@ REPORTING = ("Your result for the lead states only what you observed: what you d
              "or fail, the identifiers of anything you produced or published, open questions and what is "
              "unverified. Keep credentials, tokens and account details out of it.")
 
+# Every worker VM is deleted after its task, so cleanup is optional, even where a role guide asks for it. Codex
+# asks the owner before `rm` with -f, --force or a combined flag containing f (also inside `bash -c`), even with full
+# access; plain `rm`, `rm -r` and `find PATH -delete` run without asking. The rule concerns commands the worker writes.
+CLEANUP = ("The VM is deleted after the task, so cleanup is optional, even where your role guide or brief asks for "
+           "it. To delete, use `rm -r` or `find PATH -delete`; never `rm -f`, `-rf` or `--force`, which makes Codex "
+           "pause for the owner's approval.")
+
 
 def worker_guide(package, role):
     """The instruction text a worker VM receives for one of the package's roles."""
     return (f"You are a worker on a disposable Boat VM. The T3 team lead started you for the `{role}` role of the "
             f"playbook {package.label(where=False)}. Your role guide follows; follow it and the lead's brief for "
             "this whole task. The brief and the guide decide what you deliver and how. Do all project work here, "
-            f"on this VM. {REPORTING}\n\n{package.bundle(role)}")
+            f"on this VM. {CLEANUP} {REPORTING}\n\n{package.bundle(role)}")

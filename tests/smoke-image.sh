@@ -281,7 +281,7 @@ for profile in codex-only claude-only codex+claude; do
         exit 1
       fi
       require 't3-boat status' "$status" 'Playbook: none'
-      require 't3-boat setup' "$setup_output" "Suggested: agent-playbook, https://github.com/pogorelov17/agent-playbook at commit a27b16a7d696."
+      require 't3-boat setup' "$setup_output" "Suggested: agent-playbook, https://github.com/pogorelov17/agent-playbook at commit 88e9880bca49."
       require 't3-boat setup' "$setup_output" "Enter for none, 'agent-playbook' for the suggested playbook"
       require 't3-boat setup' "$setup_output" 'agent-playbook could not be downloaded: git fetch failed'
       require 't3-boat setup' "$setup_output" "Nothing was changed. Check this server's network and enter 'agent-playbook' to retry"
@@ -347,7 +347,7 @@ SH
         docker exec "$container" grep -Fq '## Attached playbook' "$skill"
         docker exec "$container" grep -Eq 'load and follow its lead guide at /data/.claude/skills/playbook-agent-playbook-lead-[0-9a-f]{8}/SKILL.md' "$note"
         require 't3-boat status' "$status" 'Playbook: agent-playbook (version '
-        require 't3-boat status' "$status" 'commit a27b16a7d696) at /opt/t3-boat/playbook, model set claude-only, team lead follows lead'
+        require 't3-boat status' "$status" 'commit 88e9880bca49) at /opt/t3-boat/playbook, model set claude-only, team lead follows lead'
         worker_role=$(docker exec "$container" jq -r '.roles | keys_unsorted | map(select(. != "lead"))[0]' /opt/t3-boat/playbook/team.json)
         worker_text=$(docker exec "$container" jq -r --arg role "$worker_role" '.roles[$role].bundle[0]' /opt/t3-boat/playbook/team.json)
         worker_text="<!-- file: $worker_text -->"
@@ -552,11 +552,11 @@ fi
 run_setup $'agent-playbook\n\n\n\n'
 setup_output=$(docker exec "$container" cat /data/setup-output)
 require 't3-boat setup' "$setup_output" "Checking $release against the pinned commit $pinned_commit (offline)"
-require 't3-boat setup' "$setup_output" "Attaching agent-playbook (version 2.0.0, commit ${pinned_commit:0:12}) at $release"
+require 't3-boat setup' "$setup_output" "Attaching agent-playbook (version 3.0.0, commit ${pinned_commit:0:12}) at $release"
 [[ $setup_output != *Downloading* ]] || { echo "setup downloaded although the release was there" >&2; exit 1; }
 status=$(status_output "$container")
 require 't3-boat status' "$status" '[ok] Global profile codex-only applied'
-require 't3-boat status' "$status" "Playbook: agent-playbook (version 2.0.0, commit ${pinned_commit:0:12}) at $release, model set codex-only, team lead follows lead"
+require 't3-boat status' "$status" "Playbook: agent-playbook (version 3.0.0, commit ${pinned_commit:0:12}) at $release, model set codex-only, team lead follows lead"
 docker exec "$container" sh -c 'printf "TAMPERED\n" >> "$1/roles/lead/ROLE.md"' _ "$release"
 listing='cd "$1" && find . -printf "%y %m %p %l\n" | sort && find . -type f -exec sha256sum {} + | sort'
 before=$(docker exec "$container" sh -c "$listing" _ "$release")
@@ -569,7 +569,7 @@ require 'choose_playbook' "$refused" '(None, None)'
 restart
 status=$(status_output "$container")
 require 't3-boat status' "$status" '[ok] Global profile codex-only applied'
-require 't3-boat status' "$status" "Playbook: agent-playbook (version 2.0.0, unverified commit ${pinned_commit:0:12}) at $release"
+require 't3-boat status' "$status" "Playbook: agent-playbook (version 3.0.0, unverified commit ${pinned_commit:0:12}) at $release"
 docker exec "$container" grep -Fq "unverified commit ${pinned_commit:0:12}" /data/.codex/skills/t3-boat/SKILL.md
 cleanup
 container=

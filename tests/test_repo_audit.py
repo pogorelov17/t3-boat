@@ -8,7 +8,8 @@ SHIPPED = [path for path in (*sorted((ROOT / "bin").iterdir()), *sorted((ROOT / 
                              ROOT / "lib/model_snapshot.mjs", ROOT / "lib/t3_sessions.mjs",
                              *sorted((ROOT / "skills").rglob("*.md")),
                              ROOT / "Dockerfile", ROOT / ".dockerignore", *sorted((ROOT / "scripts").iterdir()),
-                             ROOT / "README.md", ROOT / ".github/workflows/release.yml") if path.is_file()]
+                             ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")),
+                             ROOT / ".github/workflows/release.yml") if path.is_file()]
 
 # Role names and model families of agent-playbook, and the words of its fixed review sequence.
 PACKAGE_WORDS = re.compile(r"\b(executor|reviewers?[12]?|arbiter|scout|researcher|adjudicator|orchestrator|"
@@ -33,12 +34,26 @@ def without_pin_table(path):
     return text[:start] + text[end:]
 
 
+def section(text, heading):
+    """The text under a heading, up to the next heading of the same or a higher level."""
+    level = heading.split(" ")[0]
+    start = text.index(f"\n{heading}\n") + 1
+    ends = [text.find(f"\n{'#' * n} ", start + 1) for n in range(1, len(level) + 1)]
+    ends = [end for end in ends if end != -1]
+    return text[start:min(ends)] if ends else text[start:]
+
+
 class AuditTests(unittest.TestCase):
-    def test_ai_installer_waits_for_owner_choices_before_commands(self):
+    def test_readme_sends_an_ai_installer_to_its_rules_before_any_command(self):
         readme = (ROOT / "README.md").read_text()
-        start = readme.index("### AI agent installation contract")
-        requirements = readme.index("You need a Linux server")
-        rule = readme[start:requirements]
+        quick = section(readme, "## Quick start")
+        notice = quick.index("**Installing with an AI agent? It must follow [docs/ai-install.md](docs/ai-install.md)")
+        self.assertLess(notice, quick.index("```"))
+        self.assertIn("before running anything.**", quick[notice:quick.index("```")])
+
+    def test_ai_installer_waits_for_owner_choices_before_commands(self):
+        ai = (ROOT / "docs/ai-install.md").read_text()
+        rule = section(ai, "## Installation contract")
         self.assertIn("OWNER_INPUT_REQUIRED", rule)
         self.assertIn("stop its turn and wait", rule)
         self.assertIn("must not rerun setup with `--owner-approved` until the owner replies", rule)
@@ -48,35 +63,52 @@ class AuditTests(unittest.TestCase):
         for choice in ("no playbook", "suggested `agent-playbook`", "custom package path",
                        "explicitly defer it", "only the installation source"):
             self.assertIn(choice, rule)
-        start = readme[readme.index("### 1. Start the container"):readme.index("### 2. Choose a playbook")]
-        self.assertNotIn("T3_BOAT_PROFILE", start)
-        self.assertIn("No provider is selected by this command", start)
+        readme = (ROOT / "README.md").read_text()
+        quick = section(readme, "## Quick start")
+        steps = [quick[quick.index("**1. Start the container"):quick.index("**2. Run setup")],
+                 section((ROOT / "docs/setup.md").read_text(), "## Start the container")]
+        for start in steps:
+            self.assertNotIn("T3_BOAT_PROFILE", start)
+            self.assertIn("No provider is selected by this command", start)
 
     def test_ai_installer_cannot_silently_choose_playbook_or_repository(self):
-        readme = (ROOT / "README.md").read_text()
-        playbook = readme[readme.index("### 2. Choose a playbook"):readme.index("### 3. Connect your accounts")]
-        setup = readme[readme.index("### 3. Connect your accounts"):readme.index("### 4. Connect your devices")]
+        guide = (ROOT / "docs/setup.md").read_text()
+        ai = (ROOT / "docs/ai-install.md").read_text()
+        self.assertIn("(ai-install.md#choose-a-playbook)", section(guide, "## Choose a playbook (optional)"))
+        self.assertIn("(ai-install.md#connect-your-accounts-and-verify-a-worker)",
+                      section(guide, "## Connect your accounts and verify a worker"))
+        playbook = section(ai, "## Choose a playbook")
+        # The owner's steps and the AI installer's rules are checked where each must stand, never in a merged text.
+        setup = section(guide, "## Connect your accounts and verify a worker")
+        rules = section(ai, "## Connect your accounts and verify a worker")
         self.assertIn("wait for the owner", playbook)
         for choice in ("enter `agent-playbook`", "unresolved role", "unresolved role or model-set prompt"):
             self.assertIn(choice, playbook)
-        self.assertIn("complete both sides", setup)
-        self.assertIn("**T3:**", setup)
-        self.assertIn("**Boat:**", setup)
-        self.assertIn("must not silently defer", setup)
-        self.assertIn("read the repository's refs", setup)
-        self.assertIn("must pause at each undecided choice", setup)
-        self.assertIn("status says access is deferred", setup)
+        for step in ("complete both sides", "**T3:**", "**Boat:**", "read the repository's refs"):
+            self.assertIn(step, setup)
+        for rule in ("must not silently defer", "must pause at each undecided choice",
+                     "status says access is deferred"):
+            self.assertIn(rule, rules)
 
     def test_remote_server_uses_connect_before_an_explicit_verified_ssh_fallback(self):
-        readme = (ROOT / "README.md").read_text()
-        section = readme[readme.index("### 4. Connect your devices"):]
-        connect = section.index("t3 connect --headless")
-        fallback = section.index("Use a direct SSH route")
+        remote = (ROOT / "docs/remote-access.md").read_text()
+        connect = remote.index("t3 connect --headless")
+        fallback = remote.index("## Use a direct SSH route")
+        self.assertLess(remote.index("(ai-install.md#connect-your-devices)"), connect)
         self.assertLess(connect, fallback)
-        self.assertIn("needs no public port, SSH tunnel or localhost pairing link", section[:fallback])
-        self.assertIn("Creating a pairing link does not open an SSH tunnel", section[:fallback])
-        self.assertIn("ssh -N -L 127.0.0.1:3773:127.0.0.1:3773", section[fallback:])
-        self.assertIn("must never say the tunnel is open unless it started and verified", section[fallback:])
+        self.assertIn("needs no public port, SSH tunnel or localhost pairing link", remote[:fallback])
+        self.assertIn("ssh -N -L 127.0.0.1:3773:127.0.0.1:3773", remote[fallback:])
+        rules = section((ROOT / "docs/ai-install.md").read_text(), "## Connect your devices")
+        offer = rules.index("It must offer T3 Connect first for a remote server")
+        self.assertIn("Creating a pairing link does not open an SSH tunnel", rules[offer:])
+        tunnel = rules.index("must never say the tunnel is open unless it started and verified")
+        self.assertLess(rules.index("Creating a pairing link does not open an SSH tunnel"), tunnel)
+        readme = (ROOT / "README.md").read_text()
+        devices = readme[readme.index("**3. Connect your devices"):readme.index("**4. Open your first chat")]
+        self.assertIn("t3 connect --headless", devices)
+        self.assertIn("(docs/remote-access.md)", devices)
+        for direct in ("ssh -N -L", "t3 auth pairing create"):
+            self.assertNotIn(direct, readme)
 
     def test_shipped_files_name_no_package_role_family_or_review_rule(self):
         for path in SHIPPED:
