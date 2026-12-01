@@ -98,7 +98,7 @@ docker restart t3-boat
 docker exec t3-boat t3 connect status --base-dir /data/.t3
 ```
 
-**4. Open your first chat.** Open a chat in your repository, or in the **Start here** workspace if you deferred the repository, and describe the task, such as “Fix the failing date test, explain why it broke and open a pull request with the fix.” The lead turns it into a brief for a worker on a fresh VM and posts the result in your chat.
+**4. Open your first chat.** Open a chat in your repository and describe the task, such as “Fix the failing date test, explain why it broke and open a pull request with the fix”; the lead turns it into a brief for a worker on a fresh VM and posts the result in your chat. If you deferred the repository, open **Start here** to plan your idea, then rerun setup with the repository URL to enable workers.
 
 ## Learn more
 
