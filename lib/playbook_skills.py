@@ -200,11 +200,13 @@ REPORTING = ("Your result for the lead states only what you observed: what you d
              "unverified. Keep credentials, tokens and account details out of it.")
 
 # Every worker VM is deleted after its task, and Codex asks the owner before any force-style rm, even with full
-# access; no setting turns that off. Cleaning up would only interrupt the owner.
-CLEANUP = ("This VM is deleted after the task, so do not clean up throwaway copies or temporary folders. Never run "
-           "`rm` with `-f`, `-rf`, `-fr` or `--force` in any form, including inside `bash -c` or other scripts, "
-           "because Codex then stops the task for the owner's approval; to remove a tracked file of the "
-           "repository, use `git rm`.")
+# access; no setting turns that off. Cleaning up would only interrupt the owner, so this rule wins over a role
+# guide that says to delete a throwaway copy (agent-playbook's reviewer and verification guides do).
+CLEANUP = ("This VM is deleted after the task, so do not clean up throwaway copies or temporary folders. This rule "
+           "takes precedence over any cleanup or deletion step in your role guide or the brief: leave throwaway "
+           "copies and temporary folders in place even where they say to delete them. Never run `rm` with `-f`, "
+           "`-rf`, `-fr` or `--force` in any form, including inside `bash -c` or other scripts, because Codex then "
+           "stops the task for the owner's approval; to remove a tracked file of the repository, use `git rm`.")
 
 
 def worker_guide(package, role):

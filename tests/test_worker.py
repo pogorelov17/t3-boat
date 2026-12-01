@@ -101,6 +101,9 @@ class WorkerTests(unittest.TestCase):
 
     def test_every_worker_leaves_cleanup_to_the_vm_deletion_and_never_forces_rm(self):
         # Codex asks the owner before any force-style rm, so a worker that cleans up interrupts the owner.
+        # The rule must also win over a role guide that says to delete a throwaway copy, as agent-playbook's does.
+        steps = self.package / "crew/rigger/how/steps.md"
+        steps.write_text(steps.read_text() + "Experiment in a throwaway copy of the tree, then delete the copy.\n")
         save(self.home, "codex+claude", self.attachment)
         files = {"codex": ".codex/AGENTS.md", "claudeAgent": ".claude/CLAUDE.md"}
         with patch.dict(os.environ, T3_BOAT_PROFILE="codex+claude"):
@@ -115,8 +118,13 @@ class WorkerTests(unittest.TestCase):
                                    "do not clean up throwaway copies or temporary folders",
                                    "Never run `rm` with `-f`, `-rf`, `-fr` or `--force`",
                                    "Codex then stops the task for the owner's approval",
-                                   "use `git rm`"):
+                                   "use `git rm`",
+                                   "This rule takes precedence over any cleanup or deletion step in your role guide "
+                                   "or the brief: leave throwaway copies and temporary folders in place even where "
+                                   "they say to delete them"):
                         self.assertIn(phrase, text)
+                    if role:
+                        self.assertIn("then delete the copy", text)
 
     def test_verify_probes_the_lead_model_and_the_cli_default_of_other_providers(self):
         rows = worker.probe_rows(LEADS["codex+claude"], "codex+claude")
