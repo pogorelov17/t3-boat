@@ -690,15 +690,27 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
     provider it lacks is read from the running T3, and only for a family override of the team lead.
     `run` is what last_run returned before T3 was asked for `available`. If it has changed since, nothing is written
     and StaleCatalog is raised.
+
+    Returns (before, after), what a VM check covered just before and just after this run: a lead_check, or None for a
+    profile that is not applied. Both are read under the state lock this run holds, so they describe this run's own
+    change of the lead and no other's.
     """
     if name is not None:
         check_profile_name(name)
     elif state is not None:
         raise ProfileError("an unconfigured installation cannot have profile state")
     home = Path.home()
+
+    def covered():
+        try:
+            return lead_check(name, home) if name is not None else None
+        except ProfileError:
+            return None
+
     with state_lock(home):
         if run is not ANY_RUN and last_run(name, home) != run:
             raise StaleCatalog
+        check_before = covered()
         if state is not None:
             check_state(name, state)
             loaded = loaded or check_attachment(name, state.get("playbook"))
@@ -752,8 +764,10 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
             if updated != ledger:
                 write(ledger_path(name, home), json.dumps(updated) + "\n")
             write(record, last)
+        check_after = covered()
     for notice in notices:
         print(f"T3 Boat: {notice}.", file=sys.stderr)
+    return check_before, check_after
 
 
 START_WAIT = 300  # Seconds a container start waits for the T3 it started to serve its live catalog.

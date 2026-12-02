@@ -728,22 +728,13 @@ def exact_text(lead):
     return " / ".join(lead[key] for key in role_models.EXACT)
 
 
-def applied_check(profile):
-    """The lead and generation a VM check would cover now (boat_profile.lead_check), or None."""
-    try:
-        with boat_profile.state_lock():
-            return boat_profile.lead_check(profile)
-    except boat_profile.ProfileError:
-        return None
-
-
 def apply_roles(profile, state, updated, loaded, available=None, run=boat_profile.ANY_RUN):
     """Prepare `updated`, then show each changed role's assignment before and after, and, when the effective lead
-    changed (a new generation, boat_profile.next_ledger), the new T3 chats' model and the VM check to rerun."""
-    package, model_set, lead_role = loaded
-    before, check_before = assignments(state, *loaded), applied_check(profile)
-    boat_profile.prepare(profile, updated, loaded=loaded, available=available, run=run)
-    after, check_after = assignments(updated, *loaded), applied_check(profile)
+    changed (a new generation, boat_profile.next_ledger), the new T3 chats' model and the VM check to rerun. The lead's
+    change is the one this commit made: a container start may move the lead just before or after it."""
+    before = assignments(state, *loaded)
+    check_before, check_after = boat_profile.prepare(profile, updated, loaded=loaded, available=available, run=run)
+    after = assignments(updated, *loaded)
     for role, row in after.items():
         if before[role] != row:
             print(f"{role}: {before[role]} -> {row}")

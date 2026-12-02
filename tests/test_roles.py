@@ -1449,6 +1449,115 @@ class LateResponseTests(SetupHarness):
         self.assert_probed(self.NEW)
         self.assert_lead(self.NEW, generation + 1, "ok")
 
+    def around_the_commit(self, before=None, after=None):
+        """Run `before` just before, or `after` just after, the first commit of a role command's change. The command
+        runs in this thread and holds no state lock at either moment; the container start runs in its own thread."""
+        commit, pending = boat_profile.prepare, [True]
+
+        def prepare(*args, **options):
+            if threading.current_thread() is self.thread or not pending:
+                return commit(*args, **options)
+            pending.clear()
+            if before:
+                before()
+            result = commit(*args, **options)
+            if after:
+                after()
+            return result
+
+        return patch.object(boat_profile, "prepare", prepare)
+
+    def use_the_old_model_as_the_baseline(self):
+        """The baseline and the family's current release are both 6.2, and a VM check covers it."""
+        boat_profile.prepare(self.profile, dict(self.state(), lead=self.OLD), available=CATALOG)
+        self.check_vm()
+        generation = self.check()["generation"]
+        self.assert_lead(self.OLD, generation, "ok")
+        return generation
+
+    def test_a_reset_after_a_start_moved_the_lead_prints_the_model_that_it_replaced(self):
+        for argv in (("reset", "lead"), ("reset", "--all")):
+            with self.subTest(argv=argv):
+                self.configure()
+                self.assertEqual(self.roles(*ASTRA)[0], 0)
+                self.asked.clear()
+                self.waiting.clear()
+                self.release.clear()
+                self.lines.clear()
+                generation = self.use_the_old_model_as_the_baseline()
+                self.start(NEWER)
+                moved = []
+
+                def start_commits():
+                    self.arrive()
+                    moved.append(self.check())
+
+                with self.around_the_commit(before=start_commits):
+                    code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertEqual(moved, [{"lead": self.NEW, "generation": generation + 1}])
+                self.assertIn("Lead model of new T3 chats: codex / gpt-6.3-astra / high -> codex / gpt-6.2-astra / high. "
+                              "Existing chats keep their model.\n", output)
+                self.assertEqual(output.count("Lead model of new T3 chats:"), 1)
+                self.assertIn("rerun it: docker exec -it t3-boat t3-boat setup\n", output)
+                self.assert_lead(self.OLD, generation + 2, "missing")
+
+    def test_a_reset_before_a_late_response_prints_no_model_change_and_keeps_the_vm_check(self):
+        generation = self.use_the_old_model_as_the_baseline()
+        self.start(NEWER)
+        with self.around_the_commit(after=self.arrive):
+            code, output, error = self.roles("reset", "lead")
+        self.assertEqual((code, error), (0, ""), output)
+        self.assertIn("lead: codex / family:astra / high (owner override) -> "
+                      "codex / model:gpt-6.2-astra / high (profile lead model)\n", output)
+        self.assertNotIn("Lead model of new T3 chats:", output)
+        self.assertNotIn("rerun it", output)
+        self.assertEqual(self.lines, [None])
+        self.assert_lead(self.OLD, generation, "ok")
+
+    def test_a_change_before_a_start_moves_the_lead_does_not_print_the_starts_change(self):
+        changes = {"set": ("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low"),
+                   "reset": ("reset", "builder"),
+                   "set lead": ("set", "lead", "--provider", "codex", "--family", "astra", "--effort", "high")}
+        for case, argv in changes.items():
+            with self.subTest(case=case):
+                self.configure()
+                self.assertEqual(self.roles(*ASTRA)[0], 0)
+                self.asked.clear()
+                self.waiting.clear()
+                self.release.clear()
+                self.lines.clear()
+                self.check_vm()
+                generation = self.check()["generation"]
+                self.start(CATALOG)
+
+                def start_commits():
+                    self.assertEqual(self.check(), {"lead": self.OLD, "generation": generation})
+                    self.listed = NEWER
+                    self.arrive()
+
+                with self.around_the_commit(after=start_commits):
+                    code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertNotIn("Lead model of new T3 chats:", output)
+                self.assertNotIn("rerun it", output)
+                self.assertIn("is now codex / gpt-6.3-astra", self.lines[0])
+                self.assert_lead(self.NEW, generation + 1, "missing")
+
+    def test_a_set_that_asks_t3_again_prints_the_change_of_the_attempt_that_was_saved(self):
+        self.check_vm()
+        generation = self.check()["generation"]
+        self.start(NEWER)
+        with self.around_the_commit(before=self.arrive):
+            code, output, error = self.roles("set", "lead", "--provider", "codex", "--model", "gpt-6.2-astra",
+                                             "--effort", "high")
+        self.assertEqual((code, error), (0, ""), output)
+        self.assertEqual(output.count("Lead model of new T3 chats:"), 1)
+        self.assertIn("Lead model of new T3 chats: codex / gpt-6.3-astra / high -> codex / gpt-6.2-astra / high. ", output)
+        self.assertEqual(output.count("lead: codex / family:astra / high (owner override) -> "), 1)
+        self.assertIn("rerun it: docker exec -it t3-boat t3-boat setup\n", output)
+        self.assert_lead(self.OLD, generation + 2, "missing")
+
 
 class ServePortTests(SetupHarness):
     """`t3-boat status` and setup look for T3 on the port `t3-boat serve` uses. The readiness request and the server
