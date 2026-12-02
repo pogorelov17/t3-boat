@@ -5,9 +5,8 @@ The owner overrides of a profile live in its attachment's `role_overrides`, one 
 `lead` when it follows none (lead_name). Its saved setup choice, the profile's `lead` row, is the baseline: the
 effective lead is the lead's override when there is one, else that baseline (effective_lead).
 
-A team lead that follows no role while the playbook also has a worker role named `lead` has no name of its own: `lead`
-keeps addressing that worker role and its saved override, as it did before the team lead could be named, and the
-team lead keeps its setup baseline (lead_name returns None, and lead_label shows it as TEAM_LEAD).
+When the team lead follows no role and the playbook has a worker role `lead`, `lead` names that worker role and the
+team lead keeps its setup baseline.
 """
 import re
 
@@ -16,7 +15,7 @@ VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_/-]*")
 OVERRIDE = "owner override"
 BASELINE = "profile lead model"
 EXACT = ("provider", "model", "effort")
-TEAM_LEAD = "T3 team lead"  # How a team lead without a name is shown; never a role name (playbook.NAME).
+TEAM_LEAD = "T3 team lead"  # How a team lead that no name addresses is shown.
 
 
 def lead_name(lead_role, roles):
@@ -139,28 +138,23 @@ def lead_override(attachment, roles):
 
 def carry_overrides(overrides, old_lead, new_lead):
     """The owner overrides to keep when setup renames the T3 team lead of the same playbook from `old_lead` to
-    `new_lead` (each a lead_name, None for no name). Returns (overrides, notices).
+    `new_lead` (each a lead_name). Returns (overrides, notices).
 
-    The team lead's override follows the team lead to its new name. A worker role's override saved under the new
-    name is dropped and named in a notice instead of silently becoming the team lead's model, and a team lead
-    override that has no name to move to is dropped the same way.
+    The team lead's override follows the team lead to its new name. A worker role's override saved under that name
+    is removed with a notice instead of silently becoming the team lead's model.
     """
     kept = dict(overrides)
     if old_lead == new_lead:
         return kept, []
     notices = []
-    team = kept.pop(old_lead, None) if old_lead is not None else None
-    if new_lead is not None and new_lead in kept:
+    team = kept.pop(old_lead, None)
+    if new_lead in kept:
         notices.append(f"the owner override {selector(kept.pop(new_lead))} of the worker role {new_lead!r} is "
                        f"removed: {new_lead!r} now names the T3 team lead, whose model it would otherwise change. "
                        f"To use it for the team lead, run t3-boat roles set {new_lead} after setup")
     if team is not None:
-        if new_lead is None:
-            notices.append(f"the team lead's owner override {selector(team)} is removed: the team lead follows no "
-                           "role and the playbook's worker role 'lead' keeps that name")
-        else:
-            kept[new_lead] = team
-            notices.append(f"the team lead's owner override {selector(team)} is kept under its new name {new_lead!r}")
+        kept[new_lead] = team
+        notices.append(f"the team lead's owner override {selector(team)} is kept under its new name {new_lead!r}")
     return kept, notices
 
 

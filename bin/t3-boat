@@ -672,9 +672,6 @@ def show_roles(profile):
         print(f"Lead model of new T3 chats: {exact_text(effective)} ({effective['source']})")
     except boat_profile.ProfileError as error:
         print(f"Lead model of new T3 chats: not resolved: {error}")
-    if role_models.lead_name(lead_role, package.roles) is None:
-        print(f"`lead` names the worker role lead of {package.name}; the {role_models.TEAM_LEAD}, which follows no "
-              "role, keeps the setup lead model. Rerunning setup gives the team lead the role lead.")
     return 0
 
 

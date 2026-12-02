@@ -743,59 +743,36 @@ class ConcurrentChangeTests(LeadHarness):
                          {k: v for k, v in before.items() if not k.startswith("second.")})
 
 
-class LeadNameCollisionTests(LeadHarness):
-    """A team lead that follows no role, in a playbook with a worker role named `lead`: `lead` keeps addressing that
-    worker role and its saved override, and the team lead keeps its setup baseline."""
+class LeadNameTests(LeadHarness):
+    """Which role name addresses the team lead, when the playbook or the owner's choice changes it."""
 
-    WORKER = {"provider": "codex", "family": "luna", "effort": "low"}
-
-    def configure_collision(self, profile="codex+claude"):
-        """A profile an earlier release saved: no lead role, and an owner override of the worker role `lead`."""
-        self.configure(profile, lead_role=None, roles={"lead": 1, "builder": 1})
-        state = self.state()
-        state["playbook"]["role_overrides"] = {"lead": dict(self.WORKER)}
-        save(self.home, profile, state["playbook"], lead=BASELINE)
-        with redirect_stderr(io.StringIO()):
-            boat_profile.prepare(profile)  # The container start of this release.
-
-    def test_the_worker_override_stays_a_worker_override_and_the_lead_its_baseline(self):
-        self.configure_collision()
-        self.assertEqual(self.selection()["model"], BASELINE["model"])
-        self.assertEqual(self.record()["lead"], dict(BASELINE, source="profile lead model", selector=None))
-        self.assertEqual(worker.worker_plan()[0], BASELINE)
-        self.assertEqual(worker.role_entries("lead"), [self.WORKER])
-        self.assertEqual(self.check(), {"lead": BASELINE, "generation": 0})
-        report = self.roles()[1].splitlines()
-        self.assertEqual([row for row in report if row.split("\t")[0] in ("lead", "T3 team lead")], [
-            "T3 team lead\t-\tcodex\tmodel:gpt-6.2-sol\tmedium\tprofile lead model",
-            "lead\t1\tcodex\tfamily:luna\tlow\towner override"])
-        self.assertIn("`lead` names the worker role lead of harbor-crew", self.roles()[1])
-        for base in (".codex", ".claude"):
-            skill = self.skill(base)
-            self.assertIn("| T3 team lead | codex | gpt-6.2-sol | reasoningEffort=medium | profile lead model |", skill)
-            self.assertIn("| lead | 1 | codex | luna | low | owner override |", skill)
-            self.assertIn(playbook_skills.approval_rule(None), skill)
-            self.assertIn("ROLE `lead` changes that worker role only", skill)
-
-    def test_lead_changes_and_resets_only_the_worker_role(self):
-        self.configure_collision()
+    def test_a_worker_role_lead_keeps_its_command_and_a_lead_without_a_role_its_baseline(self):
+        self.configure(lead_role=None, roles={"lead": 1, "builder": 1})
         self.check_vm()
         code, output, error = self.roles(*ASTRA)
         self.assertEqual((code, error), (0, ""), output)
-        self.assertEqual(self.state()["playbook"]["role_overrides"],
-                         {"lead": {"provider": "codex", "family": "astra", "effort": "high"}})
-        self.assertIn("lead: codex / family:luna / low (owner override) -> codex / family:astra / high "
-                      "(owner override)", output)
-        self.assertIn("Applied to future workers. Running workers", output)
-        self.assertNotIn("Lead model of new T3 chats", output)
+        row = {"provider": "codex", "family": "astra", "effort": "high"}
+        self.assertEqual(self.state()["playbook"]["role_overrides"], {"lead": row})
+        self.assertEqual(worker.role_entries("lead"), [row])
         self.assertEqual(self.selection()["model"], BASELINE["model"])
-        self.assertIn("[ok] work: last successful VM check", self.status())
-        code, output, error = self.roles("reset", "lead")
-        self.assertEqual((code, error), (0, ""), output)
-        self.assertIn("Future lead workers inherit the selected model set", output)
-        self.assertIn("New T3 chats use the setup lead model codex / gpt-6.2-sol / medium.", output)
+        self.assertEqual(worker.worker_plan()[0], BASELINE)
+        self.assertIn("T3 team lead\t-\tcodex\tmodel:gpt-6.2-sol\tmedium\tprofile lead model", self.roles()[1])
+        self.assertIn(playbook_skills.approval_rule(None), self.skill())
+        self.assertEqual(self.roles("reset", "lead")[0], 0)
         self.assertNotIn("role_overrides", self.state()["playbook"])
         self.assertIn("[ok] work: last successful VM check", self.status())
+
+    def test_no_other_name_addresses_the_team_lead(self):
+        for lead_role, roles in (("lead", None), ("planner", {"planner": 1, "builder": 1}), (None, {"builder": 1}),
+                                 (None, {"lead": 1, "builder": 1})):
+            with self.subTest(lead_role=lead_role, roles=roles):
+                self.configure("codex-only", lead_role=lead_role, roles=roles)
+                before = self.files()
+                for argv in (("set", "@lead", *ASTRA[2:]), ("reset", "@lead")):
+                    code, output, error = self.roles(*argv)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("'@lead' is not a role of harbor-crew", error)
+                self.assertEqual(self.files(), before)
 
     def choose(self, *replies):
         """Setup's playbook question for the attached package, answered with `replies`."""
@@ -808,18 +785,6 @@ class LeadNameCollisionTests(LeadHarness):
         """Save the choice as setup does once the owner accepts the lead model."""
         loaded = boat_profile.check_attachment(self.profile, attachment, package)
         boat_profile.prepare(self.profile, {"lead": BASELINE, "playbook": attachment}, loaded=loaded)
-
-    def test_setup_giving_the_lead_the_role_lead_does_not_promote_the_worker_override(self):
-        self.configure_collision("codex-only")
-        self.roles("set", "builder", "--provider", "codex", "--model", "gpt-6-luna", "--effort", "low")
-        attachment, package, output = self.choose("")
-        self.assertEqual(attachment["lead_role"], "lead")
-        self.assertEqual(attachment["role_overrides"],
-                         {"builder": {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}})
-        self.assertIn("the owner override codex / family:luna / low of the worker role 'lead' is removed", output)
-        self.accept(attachment, package)
-        self.assertEqual(self.selection()["model"], BASELINE["model"])
-        self.assertIn("lead\t-\tcodex\tmodel:gpt-6.2-sol\tmedium\tprofile lead model", self.roles()[1])
 
     def test_setup_renaming_the_lead_keeps_its_override_and_the_profile_valid(self):
         team = {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}
