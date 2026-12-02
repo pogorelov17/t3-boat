@@ -68,7 +68,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
-      - name: Publish the tested images under one version tag
+      - name: Publish the tested images under the version tag and latest
         run: |
           set -euo pipefail
           version=${RELEASE_TAG#v}
@@ -96,12 +96,15 @@ jobs:
               "dir:staged-$arch" "docker://$REPOSITORY@$digest"
             expected+=("$digest linux/$arch")
           done
-          docker buildx imagetools create --tag "$REPOSITORY:$version" \
+          # The release tag check above admits no prerelease, so every release also moves latest.
+          docker buildx imagetools create --tag "$REPOSITORY:$version" --tag "$REPOSITORY:latest" \
             "$REPOSITORY@${expected[0]%% *}" "$REPOSITORY@${expected[1]%% *}"
-          # The version tag must list exactly the two tested images.
-          published=$(docker buildx imagetools inspect --raw "$REPOSITORY:$version" |
-            jq -r '.manifests[] | "\(.digest) \(.platform.os)/\(.platform.architecture)"')
-          diff <(printf '%s\n' "${expected[@]}") <(printf '%s\n' "$published")
+          # Each tag must list exactly the two tested images.
+          for tag in "$version" latest; do
+            published=$(docker buildx imagetools inspect --raw "$REPOSITORY:$tag" |
+              jq -r '.manifests[] | "\(.digest) \(.platform.os)/\(.platform.architecture)"')
+            diff <(printf '%s\n' "${expected[@]}") <(printf '%s\n' "$published")
+          done
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

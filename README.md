@@ -59,25 +59,18 @@ T3 Boat runs T3 Code on your own Linux server, where you plan work with an AI te
 
 **Installing with an AI agent? It must follow [docs/ai-install.md](docs/ai-install.md) before running anything.**
 
-You need: a Linux server with curl and [Docker Engine](https://docs.docker.com/engine/install/) (AMD64 or ARM64) · a Boat account that can start a small VM · a GitHub account · the subscriptions for your profile (Codex, Claude or both) · a repository, optionally.
+You need: a Linux server with [Docker Engine](https://docs.docker.com/engine/install/) (AMD64 or ARM64) · a Boat account that can start a small VM · a GitHub account · the subscriptions for your profile (Codex, Claude or both) · a repository, optionally.
 
-**1. Start the container.** Run this on your server to pull the latest release and start it on a new volume. No provider is selected by this command; you choose them in setup.
-
-```sh
-VERSION=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/pogorelov17/t3-boat/releases/latest |
-  sed -n 's|.*/releases/tag/v\([0-9][0-9.]*\)$|\1|p')
-echo "T3 Boat ${VERSION:?could not resolve the latest release}" &&
-  docker pull "pogorelov17/t3-boat:$VERSION"
-```
+**1. Start the container.** Run this on your server. It starts the latest release on a new volume. No provider is selected by this command; you choose them in setup.
 
 ```sh
 docker run -d --name t3-boat --hostname "$(hostname -s)" --restart unless-stopped \
   -p 127.0.0.1:3773:3773 \
   -v t3-boat-data:/data \
-  "pogorelov17/t3-boat:${VERSION:?run the commands above first}"
+  pogorelov17/t3-boat:latest
 ```
 
-**2. Run setup.** On a fresh volume, run the first command to see the questions, run the second once you have your answers, then follow its instruction to restart the container and rerun the first command. Setup asks for your provider subscriptions and sign-in, an optional playbook, the lead model, a GitHub repository (or to defer it) and a Boat worker environment, then verifies a worker on a temporary VM; see [docs/setup.md](docs/setup.md).
+**2. Run setup.** The first command shows the setup questions. Prepare your answers, then run the second command: it runs setup with them.
 
 ```sh
 docker exec -it t3-boat t3-boat setup
@@ -87,18 +80,24 @@ docker exec -it t3-boat t3-boat setup
 docker exec -it t3-boat t3-boat setup --owner-approved
 ```
 
-**3. Connect your devices.** Link the container to your T3 Connect account, open the URL it prints and approve the code, then restart the container and check the link. On each Mac, phone or browser, sign in to the same T3 Connect account and select this environment; for a direct SSH route instead, see [docs/remote-access.md](docs/remote-access.md).
+When setup asks you to restart the container, do it and run the first command again. Setup asks about your providers, an optional playbook, the lead model, a repository (you can defer it) and a Boat environment. Then it tests a worker on a temporary VM. Details: [docs/setup.md](docs/setup.md).
+
+**3. Connect your devices.** Link the container to your T3 Connect account:
 
 ```sh
 docker exec -it t3-boat t3 connect --headless
 ```
+
+Open the URL it prints and approve the code. Then restart the container and check the link:
 
 ```sh
 docker restart t3-boat
 docker exec t3-boat t3 connect status --base-dir /data/.t3
 ```
 
-**4. Open your first chat.** Open a chat in your repository and describe the task, such as “Fix the failing date test, explain why it broke and open a pull request with the fix”; the lead turns it into a brief for a worker on a fresh VM and posts the result in your chat. If you deferred the repository, open **Start here** to plan your idea, then rerun setup with the repository URL to enable workers.
+On each Mac, phone or browser, sign in to the same T3 Connect account and select this environment. For a direct SSH route instead, see [docs/remote-access.md](docs/remote-access.md).
+
+**4. Open your first chat.** Open a chat in your repository and describe a task, for example: “Fix the failing date test, explain why it broke and open a pull request with the fix”. The lead briefs a worker on a fresh VM and posts the result in your chat. No repository yet? Open **Start here** to plan your idea, then rerun setup with the repository URL to enable workers.
 
 ## Learn more
 

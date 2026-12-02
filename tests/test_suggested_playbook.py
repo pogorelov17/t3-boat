@@ -291,7 +291,7 @@ class PinTests(unittest.TestCase):
         differences, _ = playbook_pin.check(ROOT, playbook_pin.Pin(playbook_pin.COMMIT, playbook_pin.TREE, broken))
         self.assertEqual(differences, [f"the file table of commit {playbook_pin.COMMIT[:12]} does not hash to its "
                                        f"tree {playbook_pin.TREE[:12]}"])
-        self.assertEqual(playbook_fetch.destination("/data/teams").name, "agent-playbook-88e9880bca49")
+        self.assertEqual(playbook_fetch.destination("/data/teams").name, "agent-playbook-4fec124cb74f")
 
     @unittest.skipUnless((ROOT / "playbook/.commit").is_file(), "no copy from sh scripts/fetch-playbook playbook")
     def test_the_bundled_build_holds_the_pinned_release(self):
@@ -318,7 +318,7 @@ class PinTests(unittest.TestCase):
         self.assertEqual(package.pin, playbook_pin.COMMIT)
         self.assertEqual(sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()),
                          sorted([*playbook_pin.FILES, ".commit"]))
-        self.assertIn("agent-playbook (version 3.0.0, commit 88e9880bca49)", package.label())
+        self.assertIn("agent-playbook (version 1.0.0, commit 4fec124cb74f)", package.label())
         with patch.object(playbook_fetch, "_git", side_effect=AssertionError("git ran")):
             self.assertEqual(playbook_fetch.load(teams).pin, playbook_pin.COMMIT)  # Offline reuse.
             (target / "roles/lead/ROLE.md").write_text("TAMPERED\n")
@@ -328,7 +328,7 @@ class PinTests(unittest.TestCase):
             self.assertEqual(snapshot(target), before)
         tampered = playbook.load(str(target))
         self.assertIsNone(tampered.pin)
-        self.assertIn("unverified commit 88e9880bca49", tampered.label())
+        self.assertIn("unverified commit 4fec124cb74f", tampered.label())
 
 
 class SetupSuggestedTests(Suggested, unittest.TestCase):

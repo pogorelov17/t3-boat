@@ -4,26 +4,17 @@ This page walks through installing T3 Boat in full: the container, the playbook 
 
 An AI agent installing T3 Boat must also follow [Installing T3 Boat with an AI agent](ai-install.md).
 
-You need a Linux server with curl and [Docker Engine](https://docs.docker.com/engine/install/) (AMD64 or ARM64), a Boat account that can start a small VM, a GitHub account and the subscriptions for your profile. A repository is optional.
+You need a Linux server with [Docker Engine](https://docs.docker.com/engine/install/) (AMD64 or ARM64), a Boat account that can start a small VM, a GitHub account and the subscriptions for your profile. A repository is optional.
 
 ## Start the container
 
-Run this on the server. It looks up the [latest release](https://github.com/pogorelov17/t3-boat/releases/latest) and pulls its image from Docker Hub:
-
-```sh
-VERSION=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/pogorelov17/t3-boat/releases/latest |
-  sed -n 's|.*/releases/tag/v\([0-9][0-9.]*\)$|\1|p')
-echo "T3 Boat ${VERSION:?could not resolve the latest release}" &&
-  docker pull "pogorelov17/t3-boat:$VERSION"
-```
-
-Start it on a new volume. No provider is selected by this command; T3 shows the container hostname as its display name.
+Run this on the server. It starts the latest release from Docker Hub on a new volume. No provider is selected by this command; T3 shows the container hostname as its display name.
 
 ```sh
 docker run -d --name t3-boat --hostname "$(hostname -s)" --restart unless-stopped \
   -p 127.0.0.1:3773:3773 \
   -v t3-boat-data:/data \
-  "pogorelov17/t3-boat:${VERSION:?run the commands above first}"
+  pogorelov17/t3-boat:latest
 ```
 
 Use a fresh data volume for a clean install. If another container uses `t3-boat-data`, choose a new volume name to keep your previous chat history. To build the image yourself instead, run `docker build -t t3-boat:custom .` from a checkout of this repository and start that tag.
