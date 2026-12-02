@@ -356,16 +356,16 @@ def check_digest(check):
     return hashlib.sha256(json.dumps(check, sort_keys=True).encode()).hexdigest()[:32]
 
 
-def live_catalog(name):
-    """The live model catalog of the local T3, or None while T3 does not serve it, as at a container start, which
-    prepares the profile before T3 starts."""
+def live_catalog(provider):
+    """The live model catalog of `provider` in the local T3, {provider: models}, or None while T3 does not serve it,
+    as at a container start, which prepares the profile before T3 starts. No other provider is asked."""
     import urllib.request
     from boat_run import t3_port  # These modules read this one's constants.
-    from model_catalog import catalog
+    from model_catalog import provider_catalog
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{t3_port()}/.well-known/t3/environment", timeout=3):
             pass
-        return catalog(name)
+        return {provider: provider_catalog(provider)}
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -489,7 +489,8 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
     check_attachment already returned for `state`, so the package is read only once. A saved package that cannot be
     read is reported through `warn` and leaves the profile unapplied, so T3 still starts and setup can attach it
     again; so does a team lead's family override that cannot be resolved. `catalog` returns the live model catalog
-    (or None) and is called only for a family override of the lead; without it, the last applied resolution is kept.
+    of a provider (or None) and is called only for a family override of the lead, with that override's provider;
+    without it, the last applied resolution is kept.
     """
     if name is not None:
         check_profile_name(name)
@@ -518,7 +519,8 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
     if state is not None:
         roles = package.roles if package else ()
         override = role_models.lead_override(state.get("playbook"), roles)
-        available = catalog() if catalog is not None and override is not None and "family" in override else None
+        available = (catalog(override["provider"])
+                     if catalog is not None and override is not None and "family" in override else None)
         try:
             lead = lead_of(name, state, roles, available, home)
         except ProfileError as error:
@@ -649,8 +651,8 @@ def prepare(name=None, state=None, loaded=None, available=None):
     boat-worker refuses to start a worker and t3-boat status reports the profile as not applied until the next
     container start or setup regenerates every file.
     `loaded` is what check_attachment returned for `state`, when the caller already read the package.
-    `available` is the live model catalog the caller already read; otherwise it is read from the running T3, and
-    only for a family override of the team lead.
+    `available` is the live model catalog the caller already read, of some or all providers; the catalog of a
+    provider it lacks is read from the running T3, and only for a family override of the team lead.
     """
     if name is not None:
         check_profile_name(name)
@@ -663,7 +665,8 @@ def prepare(name=None, state=None, loaded=None, available=None):
             loaded = loaded or check_attachment(name, state.get("playbook"))
         writes, removals, notices = plan(name, state, loaded=loaded, warn=None if state else
                                          lambda message: print(f"T3 Boat: {message}.", file=sys.stderr),
-                                         catalog=lambda: available if available is not None else live_catalog(name))
+                                         catalog=lambda provider: available if provider in (available or {})
+                                         else live_catalog(provider))
         record = applied_path(name, home) if name is not None else None
         if record is not None and record in removals:
             removals.remove(record)
@@ -713,11 +716,12 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
 
     A container start prepares the profile before T3 runs, so a family override then keeps the model the last
     applied run resolved, or leaves the profile unapplied when no run recorded one. `t3-boat serve` therefore starts
-    this once, detached, before it execs T3. It waits up to `wait` seconds for T3 to serve its catalog, then prepares
-    the saved profile with that catalog, under the state lock like set, reset and setup: the T3 settings (which T3
-    reloads when the file changes), the skill, the instructions, the applied record and the VM check ledger then all
-    name the same model, which new T3 chats use. Nothing watches the catalog afterwards. Returns a line for the
-    container log, or None when the profile has no family override of the team lead to resolve.
+    this once, detached, before it execs T3. It waits up to `wait` seconds for T3 to serve the catalog of the
+    override's provider (no other provider matters), then prepares the saved profile with that catalog, under the
+    state lock like set, reset and setup: the T3 settings (which T3 reloads when the file changes), the skill, the
+    instructions, the applied record and the VM check ledger then all name the same model, which new T3 chats use.
+    Nothing watches the catalog afterwards. Returns a line for the container log, or None when the profile has no
+    family override of the team lead to resolve.
     """
     state = read_state(name, missing=None)
     if state is None:
@@ -731,11 +735,12 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
     if override is None or "family" not in override:
         return None
     deadline = time.monotonic() + wait
-    while (available := live_catalog(name)) is None:
+    while (available := live_catalog(override["provider"])) is None:
         if time.monotonic() >= deadline:
-            return (f"T3 served no model catalog within {wait:g} seconds of the container start, so the team lead's "
-                    f"owner override {role_models.selector(override)} was not resolved again; new T3 chats keep the "
-                    "model the last applied run resolved, if any (t3-boat status shows it)")
+            return (f"T3 served no selectable {override['provider']} models within {wait:g} seconds of the container "
+                    f"start, so the team lead's owner override {role_models.selector(override)} was not resolved "
+                    "again; new T3 chats keep the model the last applied run resolved, if any (t3-boat status shows "
+                    "it)")
         time.sleep(poll)
     try:
         resolved = role_models.exact(lead_of(name, state, roles, available))

@@ -56,17 +56,20 @@ def selectable_models(provider, snapshot):
     return models
 
 
+def provider_catalog(provider):
+    """The selectable models of one provider and their efforts, whatever the other providers report."""
+    response = provider_snapshot(provider)
+    try:
+        snapshot = next(row for row in response["providers"] if row["instanceId"] == provider)
+        models = selectable_models(provider, snapshot)
+    except (AttributeError, KeyError, StopIteration, TypeError):
+        models = {}
+    if not models:
+        raise ValueError(f"T3 reports no selectable {provider} models with supported effort levels. "
+                         "Check provider sign-in and the installed CLI version, then retry setup.")
+    return models
+
+
 def catalog(profile):
-    result = {}
-    for provider in PROVIDERS[profile]:
-        response = provider_snapshot(provider)
-        try:
-            snapshot = next(row for row in response["providers"] if row["instanceId"] == provider)
-            models = selectable_models(provider, snapshot)
-        except (AttributeError, KeyError, StopIteration, TypeError):
-            models = {}
-        if not models:
-            raise ValueError(f"T3 reports no selectable {provider} models with supported effort levels. "
-                             "Check provider sign-in and the installed CLI version, then retry setup.")
-        result[provider] = models
-    return result
+    """The catalog of every provider of `profile`; all of them must list models."""
+    return {provider: provider_catalog(provider) for provider in PROVIDERS[profile]}

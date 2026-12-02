@@ -11,15 +11,20 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import boat_profile
+import fake_t3
 import model_picker
 import playbook
 import playbook_skills
@@ -31,6 +36,7 @@ from boat_profile import write
 
 cli = SourceFileLoader("t3_boat_role_tests", str(ROOT / "bin/t3-boat")).load_module()
 worker = SourceFileLoader("boat_worker_role_tests", str(ROOT / "bin/boat-worker")).load_module()
+T3_ONLINE, LIVE_CATALOG, URLOPEN = cli.t3_online, boat_profile.live_catalog, urllib.request.urlopen  # Unpatched.
 
 
 class RoleModelTests(unittest.TestCase):
@@ -209,9 +215,12 @@ class LeadHarness(unittest.TestCase):
         text = (self.home / name).read_text()
         return text[text.index(boat_profile.BEGIN):text.index(boat_profile.END)]
 
+    def t3_online(self):
+        return True
+
     def status(self):
         output = io.StringIO()
-        with patch.object(cli, "t3_online", return_value=True), patch.object(cli, "logged_in", return_value=True), \
+        with patch.object(cli, "t3_online", self.t3_online), patch.object(cli, "logged_in", return_value=True), \
                 patch.object(cli, "probe", return_value="ok"), \
                 patch.object(cli, "boat_records", side_effect=lambda command, key:
                              [ENV] if key == "environments" else CREDENTIALS), redirect_stdout(output):
@@ -594,24 +603,19 @@ class SetupCheckRaceTests(LeadHarness):
         self.assertIn("[ok] work: last successful VM check", self.status())
 
 
-class SetupWithOverrideTests(LeadHarness):
-    """Rerunning setup while the team lead has an owner override. Setup edits the saved baseline only, so every
-    confirmation must call it that and show the model that new T3 chats, workers without a role and setup's VM check
-    really use. Setup and boat-worker verify run whole; T3, sign-in, Boat and the VM are stand-ins."""
-    LUNA = {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}
-    OPUS = ("set", "lead", "--provider", "claude", "--model", "claude-opus-5-5", "--effort", "high")
-    EDIT = ("edit", "codex", "gpt-6-luna", "")  # Luna lists one effort, so it is not asked.
+class SetupHarness(LeadHarness):
+    """Setup and boat-worker verify run whole; T3, sign-in, Boat and the VM are stand-ins."""
 
     def setUp(self):
         super().setUp()
         self.configure()
-        self.probes = []
+        self.probes, self.verified = [], []
         fake = SimpleNamespace(run=self.ssh, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
                                CalledProcessError=subprocess.CalledProcessError)
         for patcher in (patch.object(worker, "subprocess", fake), patch.object(worker, "delete_check_vm"),
                         patch.object(worker, "provision", side_effect=lambda name, environment: name),
                         patch.object(cli, "run", self.run_command), patch.object(cli, "add_workspace"),
-                        patch.object(cli, "t3_online", return_value=True), patch.object(cli, "projects", return_value=[]),
+                        patch.object(cli, "t3_online", self.t3_online), patch.object(cli, "projects", return_value=[]),
                         patch.object(cli, "logged_in", return_value=True), patch.object(cli, "probe", return_value="ok"),
                         patch.object(cli, "boat_records", side_effect=lambda command, key:
                                      [ENV] if key == "environments" else CREDENTIALS)):
@@ -625,6 +629,7 @@ class SetupWithOverrideTests(LeadHarness):
 
     def run_command(self, *argv):
         if argv[0] == "boat-worker":
+            self.verified.append(argv)
             worker.main(list(argv[1:]))
 
     def setup_again(self, *picker, catalog=CATALOG):
@@ -646,6 +651,15 @@ class SetupWithOverrideTests(LeadHarness):
                 patch.object(model_picker, "catalog", return_value=catalog):
             cli.setup(self.profile, cli.PROFILES[self.profile])
         return output.getvalue(), shown
+
+
+class SetupWithOverrideTests(SetupHarness):
+    """Rerunning setup while the team lead has an owner override. Setup edits the saved baseline only, so every
+    confirmation must call it that and show the model that new T3 chats, workers without a role and setup's VM check
+    really use."""
+    LUNA = {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}
+    OPUS = ("set", "lead", "--provider", "claude", "--model", "claude-opus-5-5", "--effort", "high")
+    EDIT = ("edit", "codex", "gpt-6-luna", "")  # Luna lists one effort, so it is not asked.
 
     def assert_shown(self, shown, baselines, lead, source):
         """Each confirmation names its baseline as such, and `lead` as the model in use and checked."""
@@ -968,16 +982,24 @@ class StartupResolutionTests(LeadHarness):
         self.assertEqual(self.roles(*ASTRA)[0], 0)  # Resolved to gpt-6.2-astra by the running T3 of that time.
         self.servers = []
 
+    def environment(self):
+        return {"HOME": str(self.home), "PATH": f"{self.fake / 'bin'}:{os.environ['PATH']}",
+                "PYTHONDONTWRITEBYTECODE": "1", "T3_BOAT_T3_PORT": str(self.port), "FAKE_T3_DIR": str(self.fake),
+                "FAKE_T3_DELAY": "0.5"}
+
+    def list_models(self, catalog):
+        """Change what the running fake T3 lists, in one step: it may be reading the file."""
+        (self.fake / "catalog.json.new").write_text(json.dumps(catalog))
+        os.replace(self.fake / "catalog.json.new", self.fake / "catalog.json")
+
     def serve(self, catalog, not_ready=0):
         """Start `t3-boat serve` with T3 stopped; it is up once the fake T3 serves. Returns the process."""
-        (self.fake / "catalog.json").write_text(json.dumps(catalog))
+        self.list_models(catalog)
         (self.fake / "not_ready").write_text(str(not_ready))
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
-        environment = {"HOME": str(self.home), "PATH": f"{self.fake / 'bin'}:{os.environ['PATH']}",
-                       "PYTHONDONTWRITEBYTECODE": "1", "T3_BOAT_T3_PORT": str(self.port), "FAKE_T3_DIR": str(self.fake),
-                       "FAKE_T3_DELAY": "0.5"}
+        environment = self.environment()
         self.log = self.fake / f"container-{len(self.servers)}.log"
         with self.log.open("w") as log:
             server = subprocess.Popen([sys.executable, str(ROOT / "bin/t3-boat"), "serve"], env=environment,
@@ -1054,7 +1076,8 @@ class StartupResolutionTests(LeadHarness):
         [started] = self.events("exec")
         self.assertEqual((started["pid"], started["argv"], started["cwd"]),
                          (server.pid, ["--no-browser", "--host", "0.0.0.0", "--port", str(self.port)], str(self.home)))
-        self.assertEqual({event["payload"]["instanceId"] for event in self.events("rpc")}, {"codex", "claudeAgent"})
+        # Only the catalog of the override's own provider is read.
+        self.assertEqual({event["payload"]["instanceId"] for event in self.events("rpc")}, {"codex"})
         server.terminate()
         self.assertEqual(server.wait(10), -signal.SIGTERM)  # The container's stop signal reaches T3 itself.
 
@@ -1094,8 +1117,138 @@ class StartupResolutionTests(LeadHarness):
     def test_a_t3_that_serves_no_catalog_in_time_leaves_the_last_resolution(self):
         before = self.files()
         line = boat_profile.resolve_after_start(self.profile, wait=0.3, poll=0.1)  # live_catalog: None (setUp).
-        self.assertIn("T3 served no model catalog within 0.3 seconds", line)
+        self.assertIn("T3 served no selectable codex models within 0.3 seconds", line)
         self.assertEqual(self.files(), before)
+
+    # Each lead: its override, the exact lead before, the newer exact lead, and the catalogs T3 serves before and after.
+    # The other provider lists nothing after.
+    OPUS = ("set", "lead", "--provider", "claude", "--family", "opus", "--effort", "high")
+    LEADS = {
+        "codex": (ASTRA, "gpt-6.2-astra", "gpt-6.3-astra", {"codex": NEWER["codex"], "claudeAgent": {}}),
+        "claudeAgent": (OPUS, "claude-opus-5-5", "claude-opus-5-6",
+                        {"codex": {}, "claudeAgent": {**CATALOG["claudeAgent"], "claude-opus-5-6": ["medium", "high"]}}),
+    }
+
+    def lead_of(self, provider):
+        """The override of the lead of `provider`, applied and covered by a VM check, and what LEADS says of it."""
+        argv, old, new, newer = self.LEADS[provider]
+        self.configure()
+        self.assertEqual(self.roles(*argv)[0], 0)
+        self.assertEqual(self.record()["lead"]["model"], old)
+        self.check_vm()
+        self.assertIn("[ok] work: last successful VM check", self.status())
+        return old, new, newer, self.check()["generation"]
+
+    def assert_moved(self, provider, model, generation):
+        """The lead is `model` in T3's settings, the skills, the applied record and for workers, in the generation
+        after `generation`, so the earlier VM check does not cover it."""
+        exact = {"provider": provider, "model": model, "effort": "high"}
+        self.assertEqual(self.selection(), {"instanceId": provider, "model": model, "options": [
+            {"id": boat_profile.OPTION[provider], "value": "high"}]})
+        for base in (".codex", ".claude"):
+            self.assertIn(f"| lead | {provider} | {model} | {boat_profile.OPTION[provider]}=high | owner override",
+                          self.skill(base))
+        self.assertEqual(role_models.exact(self.record()["lead"]), exact)
+        self.assertEqual(worker.worker_plan()[0], exact)
+        self.assertEqual(self.check(), {"lead": exact, "generation": generation + 1})
+        report = self.status()
+        self.assertIn(f"Lead model: {provider} / {model} / high (owner override)", report)
+        self.assertIn("[missing] work: last successful VM check", report)
+
+    def test_a_start_moves_the_lead_once_while_the_other_provider_lists_nothing(self):
+        for provider in self.LEADS:
+            with self.subTest(lead=provider):
+                old, new, newer, generation = self.lead_of(provider)
+                server = self.serve(newer)
+                self.assertIn(f"the team lead's model of new T3 chats is now {provider} / {new} / ", self.started(server))
+                self.assert_moved(provider, new, generation)
+                self.stop(server)
+                server = self.serve(newer)  # Another start finds the same model: no second move.
+                self.assertIn("is current in the live T3 catalog", self.started(server))
+                self.assert_moved(provider, new, generation)
+                self.stop(server)
+
+    def test_a_worker_reset_moves_the_lead_once_while_the_other_provider_lists_nothing(self):
+        for provider in self.LEADS:
+            with self.subTest(lead=provider):
+                old, new, newer, generation = self.lead_of(provider)
+                server = self.serve(CATALOG)
+                self.started(server)
+                self.assertEqual(self.check()["generation"], generation)
+                self.list_models(newer)
+                for attempt in ("first", "second"):
+                    result = subprocess.run([sys.executable, str(ROOT / "bin/t3-boat"), "roles", "reset", "builder"],
+                                            env=self.environment(), stdin=subprocess.DEVNULL, capture_output=True,
+                                            text=True, timeout=60)
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    move = f"Lead model of new T3 chats: {provider} / {old} / high -> {provider} / {new} / high"
+                    self.assertEqual(move in result.stdout, attempt == "first", result.stdout)
+                    self.assertEqual(cli.VM_CHECK in result.stdout, attempt == "first", result.stdout)
+                    self.assert_moved(provider, new, generation)
+                self.stop(server)
+
+    def resolve(self, wait=0.6):
+        """The one-time resolution, in this process, in the live catalog of the fake T3 that serves now."""
+        with patch.dict(os.environ, self.environment()), patch.object(boat_profile, "live_catalog", LIVE_CATALOG), \
+                redirect_stderr(io.StringIO()):
+            return boat_profile.resolve_after_start(self.profile, wait=wait, poll=0.1)
+
+    def refreshed(self):
+        return {event["payload"]["instanceId"] for event in self.events("rpc")}
+
+    def test_the_lead_never_comes_from_the_other_provider(self):
+        # The other provider's only model has the family of the lead's override, and it is healthy.
+        others = {"codex": {"claudeAgent": {"claude-astra-9": ["high"], "gpt-6.9-astra": ["high"]}, "codex": {}},
+                  "claudeAgent": {"codex": {"gpt-9-opus": ["high"], "claude-opus-9": ["high"]}, "claudeAgent": {}}}
+        for provider, listed in others.items():
+            with self.subTest(lead=provider):
+                old, new, newer, generation = self.lead_of(provider)
+                server = self.serve(CATALOG)
+                self.started(server)
+                before, checked = self.files(), self.check()
+                (self.fake / "events.jsonl").unlink()
+                self.list_models(listed)
+                # The override was resolved before: that resolution is kept, and so is its VM check.
+                self.assertIn(f"T3 served no selectable {provider} models within 0.6 seconds", self.resolve())
+                self.assertEqual(self.refreshed(), {provider})
+                self.assertGreater(len(self.events("rpc")), 1)  # Asked again until the deadline.
+                self.assertEqual((self.files(), self.check()), (before, checked))
+                self.assertIn("[ok] work: last successful VM check", self.status())
+                # No resolution of this override is recorded: the profile stays unapplied.
+                (self.home / f"profiles/{self.profile}.applied.json").unlink()
+                with redirect_stderr(io.StringIO()):
+                    boat_profile.prepare(self.profile)  # As a container start does, before T3 serves.
+                self.assertIn(f"T3 served no selectable {provider} models", self.resolve())
+                self.assertFalse((self.home / f"profiles/{self.profile}.applied.json").exists())
+                self.assertNotIn("defaultModelSelection",
+                                 json.loads((self.home / ".t3/userdata/settings.json").read_text()))
+                self.assertIn("[missing] Global profile codex+claude applied", self.status())
+                # Once its own provider lists models, it is resolved there.
+                self.list_models(newer)
+                self.resolve(wait=30)
+                self.assert_moved(provider, new, generation)
+                self.assertEqual(self.refreshed(), {provider})
+                self.stop(server)
+                (self.fake / "events.jsonl").unlink()
+                self.servers.clear()
+
+    def test_a_lead_moved_to_the_other_provider_while_a_start_waits_is_resolved_in_its_own_catalog(self):
+        self.lead_of("codex")
+        server = self.serve(CATALOG)
+        self.started(server)
+        opus = dict(CATALOG["claudeAgent"], **{"claude-opus-5-6": ["medium", "high"]})
+        self.list_models({"codex": NEWER["codex"], "claudeAgent": opus})
+
+        def changed_meanwhile(provider):
+            found = LIVE_CATALOG(provider)
+            if provider == "codex":  # The owner's change lands between this read and what the start does with it.
+                self.assertEqual(self.roles(*self.OPUS)[0], 0)
+            return found
+
+        with patch.dict(os.environ, self.environment()), patch.object(boat_profile, "live_catalog", changed_meanwhile):
+            line = boat_profile.resolve_after_start(self.profile, wait=10, poll=0.1)
+        self.assertIn("is now claudeAgent / claude-opus-5-6 / effort=high", line)
+        self.assertEqual(self.selection()["model"], "claude-opus-5-6")
 
 
 class RemovedModelRuleTests(unittest.TestCase):
