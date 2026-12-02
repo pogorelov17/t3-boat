@@ -31,10 +31,10 @@ starting with a short note in place of the instructions, and no Boat skill, guid
 generation that grows by one whenever that lead changes; a VM check is recorded for one lead and generation
 (lead_check), so any later change of the lead, even back to the checked model, asks for a new check.
 
-`.boat-checks/run` names the last run that applied a saved choice or a model list. T3's model list is read without the
-state lock, so a newer change can be applied before the list arrives. The reader therefore notes the last run, the
-selected profile and the saved profile before it asks (last_run), and the list is used only if they are all still the
-same; otherwise T3 is asked again (StaleCatalog).
+`.boat-checks/run` names the last run that applied a saved choice or a model list, or found in a model list that the
+lead in use is current. T3's model list is read without the state lock, so a newer change can be applied before the
+list arrives. The reader therefore notes the last run, the selected profile and the saved profile before it asks
+(last_run), and the list is used only if they are all still the same; otherwise T3 is asked again (StaleCatalog).
 Model versions are never compared, so a model that T3 withdrew is replaced, also by an older one.
 """
 import fcntl
@@ -818,6 +818,8 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
             resolved = role_models.exact(lead_of(name, state, roles, available))
             with state_lock():
                 unchanged = last_run(name) == run and applied_lead(name) == resolved
+                if unchanged:  # Outdates the lists that were asked for before this one, as prepare does.
+                    write(run_path(), uuid.uuid4().hex + "\n")
             if unchanged:
                 return f"the team lead's model {lead_cell(resolved)} is current in the live T3 catalog"
         except ProfileError:

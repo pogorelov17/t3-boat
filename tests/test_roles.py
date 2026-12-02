@@ -632,10 +632,11 @@ class SetupHarness(LeadHarness):
             self.verified.append(argv)
             worker.main(list(argv[1:]))
 
-    def setup_again(self, *picker, catalog=CATALOG):
-        """Rerun setup, keeping the playbook and model set and giving `picker` to the lead-model questions. Returns
-        the whole output, and what was shown for each accept-or-edit confirmation since the prompt before it."""
-        replies = iter(("", "", *picker, "", ""))
+    def setup_again(self, *picker, catalog=CATALOG, replies=None):
+        """Rerun setup, keeping the playbook and model set and giving `picker` to the lead-model questions, or with
+        `replies` for every question. Returns the whole output, and what was shown for each accept-or-edit
+        confirmation since the prompt before it."""
+        replies = replies or iter(("", "", *picker, "", ""))
         self.probes.clear()
         output, shown, start = io.StringIO(), [], [0]
 
@@ -1116,10 +1117,10 @@ class StartupResolutionTests(LeadHarness):
         self.assertEqual(self.events("rpc"), [])
 
     def test_a_t3_that_serves_no_catalog_in_time_leaves_the_last_resolution(self):
-        before = self.files()
+        before, run = self.files(), boat_profile.run_path().read_bytes()
         line = boat_profile.resolve_after_start(self.profile, wait=0.3, poll=0.1)  # live_catalog: None (setUp).
         self.assertIn("T3 served no selectable codex models within 0.3 seconds", line)
-        self.assertEqual(self.files(), before)
+        self.assertEqual((self.files(), boat_profile.run_path().read_bytes()), (before, run))
 
     # Each lead: its override, the exact lead before, the newer exact lead, and the catalogs T3 serves before and after.
     # The other provider lists nothing after.
@@ -1448,6 +1449,102 @@ class LateResponseTests(SetupHarness):
         self.assertIn("Lead model after you accept: codex / gpt-6.3-astra / high", shown[1])
         self.assert_probed(self.NEW)
         self.assert_lead(self.NEW, generation + 1, "ok")
+
+    def checked_old_lead(self):
+        """6.2 is in use and a VM check covers it. Returns what a check covers and the installation's files."""
+        self.configure()
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        self.check_vm()
+        self.asked.clear()
+        self.waiting.clear()
+        self.release.clear()
+        self.lines.clear()
+        checked = self.check()
+        self.assert_lead(self.OLD, checked["generation"], "ok")
+        return checked, self.files()
+
+    def start_confirms(self, checked, before):
+        """A whole container start, while another command's answer, which lists 6.3, is on its way: T3 has withdrawn
+        6.3, so the start finds 6.2 current. It ends after one request and changes neither the lead nor its VM check."""
+        kept = [boat_profile.ledger_path(self.profile), cli.receipt_path(self.profile, None)]
+        contents = [path.read_bytes() for path in kept]
+        self.start(CATALOG)
+        self.arrive()
+        self.assertEqual(self.asked, ["codex"])
+        self.assertIn("gpt-6.2-astra / reasoningEffort=high is current", self.lines[0])
+        self.assertEqual((self.files(), self.check()), (before, checked))
+        self.assertEqual([path.read_bytes() for path in kept], contents)
+
+    def test_a_role_change_drops_a_list_that_was_on_its_way_when_a_start_confirmed_the_lead(self):
+        for role, family, effort in (("lead", "astra", "high"), ("builder", "luna", "low")):
+            with self.subTest(role=role):
+                checked, before = self.checked_old_lead()
+                answers = []
+
+                def catalog(profile):
+                    answers.append(CATALOG if answers else NEWER)
+                    if len(answers) == 1:
+                        self.start_confirms(checked, before)
+                    return answers[-1]
+
+                output = io.StringIO()
+                with patch.object(cli, "catalog", catalog), redirect_stdout(output):
+                    cli.set_role(self.profile, role, "codex", family, None, effort)
+                self.assert_lead(self.OLD, checked["generation"], "ok")
+                self.assertEqual(answers, [NEWER, CATALOG])
+                self.assertNotIn("Lead model of new T3 chats:", output.getvalue())
+                self.assertNotIn("rerun it", output.getvalue())
+                overrides = self.state()["playbook"]["role_overrides"]
+                self.assertEqual(overrides["lead"], {"provider": "codex", "family": "astra", "effort": "high"})
+                self.assertEqual(overrides[role], {"provider": "codex", "family": family, "effort": effort})
+
+    def setup_while_a_start_confirms(self, moment):
+        """Setup reads a list with 6.3, and a start confirms 6.2 `moment`: "before display" (the list is on its way),
+        "after prompt" (the owner is asked to accept) or "before save" (the owner accepted). Returns what setup showed
+        for each confirmation, the lists it read and what the VM check covered before."""
+        checked, before = self.checked_old_lead()
+        answers, commit, confirmed = [], boat_profile.prepare, []
+
+        def confirm():
+            if not confirmed:
+                confirmed.append(True)
+                self.start_confirms(checked, before)
+
+        def catalog(profile):
+            answers.append(CATALOG if answers else NEWER)
+            if moment == "before display":
+                confirm()
+            return answers[-1]
+
+        def replies():
+            yield from ("", "")
+            if moment == "after prompt":
+                confirm()
+            yield from ("", "", "", "")
+
+        def prepare(*args, **options):
+            if moment == "before save":
+                confirm()
+            return commit(*args, **options)
+
+        with patch.object(model_picker, "prepare", prepare):
+            output, shown = self.setup_again(catalog=catalog, replies=replies())
+        self.assertTrue(confirmed)
+        return output, shown, answers, checked
+
+    def test_setup_shows_the_lead_again_when_a_start_confirmed_it_while_setup_held_an_older_list(self):
+        for moment in ("before display", "after prompt", "before save"):
+            with self.subTest(moment=moment):
+                output, shown, answers, checked = self.setup_while_a_start_confirms(moment)
+                self.assert_probed(self.OLD)
+                self.assert_lead(self.OLD, checked["generation"], "ok")
+                self.assertEqual(answers, [NEWER, CATALOG])
+                self.assertEqual(len(shown), 2)
+                self.assertIn("Lead model after you accept: codex / gpt-6.3-astra / high", shown[0])
+                self.assertIn("nothing was saved yet", shown[1])
+                self.assertIn("Lead model after you accept: codex / gpt-6.2-astra / high", shown[1])
+                self.assertEqual(self.state()["playbook"]["role_overrides"],
+                                 {"lead": {"provider": "codex", "family": "astra", "effort": "high"}})
 
     def around_the_commit(self, before=None, after=None):
         """Run `before` just before, or `after` just after, the first commit of a role command's change. The command
