@@ -32,7 +32,6 @@ PROFILES = {name: tuple("claude" if p == "claudeAgent" else p for p in providers
 SUBSCRIPTIONS = {"codex": "chatgpt-subscription", "claude": "claude-subscription"}
 BOAT_ENV = "https://boat.dev/dashboard?tab=environment"
 BOAT_AI = "https://boat.dev/dashboard?tab=agents"
-LOCAL_URL = "http://127.0.0.1:3773"
 
 
 class SetupError(Exception):
@@ -96,9 +95,15 @@ def repo_slug(value):
     return "/".join(match.groups())
 
 
+def local_url():
+    """Where the T3 that `t3-boat serve` runs answers on this machine."""
+    return f"http://127.0.0.1:{t3_port()}"
+
+
 def t3_online():
+    url = local_url()
     try:
-        with urllib.request.urlopen(LOCAL_URL + "/.well-known/t3/environment", timeout=3) as response:
+        with urllib.request.urlopen(url + "/.well-known/t3/environment", timeout=3) as response:
             return bool(json.load(response).get("environmentId"))
     except (OSError, ValueError, AttributeError):
         return False
@@ -551,7 +556,7 @@ def setup(profile=None, providers=None, restart_after_selection=False):
             add_workspace(starter, "Start here")
         save_check(profile, env, slug, credential, checked)
     print("For a fresh pairing link through your SSH tunnel, run on the VPS:")
-    print("docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url " + LOCAL_URL)
+    print("docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url " + local_url())
 
 
 def status(profile, providers):
@@ -916,8 +921,11 @@ def main():
 
 def t3_port():
     """The port T3 serves on: 3773, the port the container publishes, unless T3_BOAT_T3_PORT names another (tests)."""
-    from boat_run import t3_port as port  # The port that boat_profile's live catalog reads, too.
-    return port()
+    import boat_run  # The port that boat_profile's live catalog reads, too.
+    try:
+        return boat_run.t3_port()
+    except boat_run.RunError as error:
+        raise SetupError(str(error)) from None
 
 
 def resolve_after_start(profile):

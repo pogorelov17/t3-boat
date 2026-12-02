@@ -1251,6 +1251,94 @@ class StartupResolutionTests(LeadHarness):
         self.assertEqual(self.selection()["model"], "claude-opus-5-6")
 
 
+class ServePortTests(SetupHarness):
+    """`t3-boat status` and setup look for T3 on the port `t3-boat serve` uses. The readiness request and the server
+    that answers it are real; a request to any port but the one T3 listens on is refused here, so another T3 on the
+    machine that runs the tests cannot answer."""
+
+    def setUp(self):
+        self.requested = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), fake_t3.Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        patcher = patch.object(urllib.request, "urlopen", self.urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def t3_online(self):
+        return T3_ONLINE()
+
+    def urlopen(self, url, **options):
+        port = urlsplit(url).port
+        self.requested.append(port)
+        if port != self.listening:
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        return URLOPEN(url.replace(f":{port}/", f":{self.server.server_port}/"), **options)
+
+    def use(self, configured, listening):
+        """T3_BOAT_T3_PORT is `configured` (None: not set) and T3 listens only on `listening`."""
+        os.environ.pop("T3_BOAT_T3_PORT", None)
+        if configured is not None:
+            os.environ["T3_BOAT_T3_PORT"] = configured
+        self.listening = listening
+        self.requested.clear()
+
+    def test_the_prescribed_setup_rerun_records_the_check_on_the_configured_and_the_default_port(self):
+        exact = {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"}
+        for configured, port in (("43983", 43983), (None, 3773)):
+            with self.subTest(port=port):
+                self.configure()
+                self.use(configured, port)
+                self.check_vm()
+                report = self.status()
+                self.assertIn("[ok] T3 HTTP server", report)
+                self.assertIn("[ok] work: last successful VM check", report)
+                code, output, _ = self.roles(*ASTRA)
+                self.assertEqual(code, 0)
+                self.assertIn("rerun it: " + cli.VM_CHECK, output)
+                report = self.status()
+                self.assertIn("[ok] T3 HTTP server", report)
+                self.assertIn("[missing] work: last successful VM check", report)
+                self.verified.clear()
+                output, _ = self.setup_again("")
+                self.assertEqual([argv[:3] for argv in self.verified], [("boat-worker", "verify", "work")])
+                self.assertEqual(len([probe for probe in self.probes if "codex exec" in probe]), 1)
+                self.assertEqual(self.check()["lead"], exact)
+                receipt = cli.read_receipt(self.profile, None)
+                self.assertEqual(receipt["environment"], ENV["id"])
+                self.assertEqual(receipt["signature"], cli.check_signature(self.profile, ENV, "p"))
+                self.assertIn("docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url "
+                              f"http://127.0.0.1:{port}\n", output)
+                report = self.status()
+                self.assertIn("[ok] T3 HTTP server", report)
+                self.assertIn("[ok] work: last successful VM check", report)
+                self.assertEqual(set(self.requested), {port})
+
+    def test_a_t3_on_another_port_is_not_taken_for_this_one(self):
+        for configured, expected, listening in (("43983", 43983, 3773), (None, 3773, 43983)):
+            with self.subTest(configured=configured):
+                self.configure()
+                self.use(configured, listening)
+                self.assertIn("[missing] T3 HTTP server", self.status())
+                with self.assertRaisesRegex(cli.SetupError, "T3 is starting or unreachable"):
+                    self.setup_again("")
+                self.assertEqual((self.verified, set(self.requested)), ([], {expected}))
+
+    def test_a_port_that_serve_refuses_is_named(self):
+        for value in ("", "0", "65536", "http"):
+            with self.subTest(value=value):
+                self.use(value, 3773)
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["t3-boat", "status"]), patch.object(cli, "t3_online", T3_ONLINE), \
+                        redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+                    cli.entry()
+                self.assertIn("T3_BOAT_T3_PORT must be a TCP port", str(raised.exception.code))
+                self.assertEqual(self.requested, [])
+
+
 class RemovedModelRuleTests(unittest.TestCase):
     """Packages written for earlier versions may still declare `model_rules` in team.json and `exceptions` in a
     model set. T3 Boat no longer reads either: such a package loads and works, and nothing of them is enforced or
