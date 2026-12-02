@@ -31,7 +31,8 @@ import playbook_skills
 import role_models
 import t3_sessions
 import vm_lifetime
-from boat_profile import MISSING, PROVIDERS, OPTION, ProfileError, lead_of, read_applied, read_state, runtime_profile, state_lock
+from boat_profile import (MISSING, PROVIDERS, OPTION, ProfileError, applied_lead, check_digest, lead_check, read_applied,
+                          read_state, runtime_profile, state_lock)
 
 # The remote command that runs a setup script read from standard input. The script itself never travels in an
 # argument, so a long role guide cannot exceed the argument size limit here or on the VM.
@@ -356,13 +357,18 @@ def probe_rows(lead, profile):
     return {provider: lead if lead["provider"] == provider else None for provider in PROVIDERS[profile]}
 
 
-def verify(environment, slug=None):
+def verify(environment, slug=None, expect=None):
+    """Check Boat access and the effective lead model from a temporary VM.
+
+    The check covers the lead model that the last complete profile run applied (boat_profile.lead_check). `expect`,
+    which setup passes, is the check_digest of the lead check that setup will record: when the applied lead differs
+    by now, nothing is probed, so a recorded check always names the model it probed."""
     profile = runtime_profile()
     with state_lock():
-        state = read_state(profile)  # The check covers the effective lead model, the lead's override included.
-        if state is MISSING:
-            raise ProfileError("Select a model with t3-boat setup first")
-        lead = role_models.exact(lead_of(profile, state))
+        check = lead_check(profile)
+    if expect is not None and check_digest(check) != expect:
+        raise ProfileError("the team lead model changed after setup read it, so it is not checked; rerun t3-boat setup")
+    lead = check["lead"]
     if slug and not re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", slug):
         raise ValueError("Expected a GitHub owner/repository")
     vm = provision("t3-check-" + uuid.uuid4().hex[:12], environment)
@@ -419,7 +425,7 @@ def worker_plan(role=None):
     with state_lock(home):
         profile = runtime_profile(home)
         state, package = read_applied(profile)
-        lead = role_models.exact(lead_of(profile, state, home=home))  # As the applied run resolved it.
+        lead = applied_lead(profile)  # The model of new T3 chats, as the applied run resolved it.
     if role is None:
         return lead, PROVIDERS[profile], "a worker", WORKER_NOTE
     if package is None:
@@ -1145,6 +1151,7 @@ def parse(argv):
     checker = commands.add_parser("verify", help="check Boat access from a temporary VM")
     checker.add_argument("environment")
     checker.add_argument("slug", nargs="?")
+    checker.add_argument("--expect", help=argparse.SUPPRESS)  # Set by t3-boat setup: the lead check it records.
     return parser.parse_args(argv)
 
 
@@ -1163,7 +1170,7 @@ def main(argv):
     elif args.command == "list":
         list_runs()
     else:
-        verify(args.environment, args.slug)
+        verify(args.environment, args.slug, args.expect)
 
 
 if __name__ == "__main__":

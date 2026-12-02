@@ -22,10 +22,14 @@ The package is read once per run, in full, and everything is generated from that
 `profiles/PROFILE.applied.json`, records the saved choice it was generated from and each role's worker guide, so
 `boat-worker` starts workers from exactly what the team lead's skills describe, even after the owner edits the
 package directory, and the exact effective lead model it resolved. A container start prepares the profile before T3
-serves its catalog: it then keeps the lead model the last applied run resolved for the same override. A profile that
-cannot be applied, because setup has not run, the package cannot be read or the lead's family override cannot be
-resolved, leaves T3 starting with a short note in place of the instructions, and no Boat skill, guides or applied
-record.
+serves its catalog: it then keeps the lead model the last applied run resolved for the same override, and resolves a
+family override once more after T3 serves its catalog (resolve_after_start). A profile that cannot be applied,
+because setup has not run, the package cannot be read or the lead's family override cannot be resolved, leaves T3
+starting with a short note in place of the instructions, and no Boat skill, guides or applied record.
+
+`.boat-checks/PROFILE/lead.json`, the VM check ledger, holds the effective lead the last complete run applied and a
+generation that grows by one whenever that lead changes; a VM check is recorded for one lead and generation
+(lead_check), so any later change of the lead, even back to the checked model, asks for a new check.
 """
 import fcntl
 import json
@@ -33,6 +37,7 @@ import os
 import re
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -276,20 +281,79 @@ def read_profile(name):
     return (state, *check_attachment(name, state.get("playbook")))
 
 
+def applied_record(name):
+    """The saved profile and the record of the last complete run generated from it: (state, record). Call it under
+    state_lock. A profile whose generated files are missing or from another choice is refused."""
+    state = read_state(name)
+    if state is MISSING:
+        raise ProfileError("Select a model with t3-boat setup first")
+    record = saved(applied_path(name), missing=None)
+    if (not isinstance(record, dict) or record.get("profile") != state or "playbook" not in record
+            or not isinstance(record.get("lead"), dict) or not set(role_models.EXACT) <= set(record["lead"])):
+        raise ProfileError(f"the {name} profile is not applied, so no worker can start. The container log and "
+                           "t3-boat status name the reason; fix it, then restart the container or rerun t3-boat setup")
+    return state, record
+
+
 def read_applied(name):
     """The saved profile and what the last complete run generated from it, without reading the package again.
 
     Returns (state, playbook), where playbook is None or {"name", "label", "roles": {role: worker guide}}. Call
     it under state_lock. A profile whose generated files are missing or from another choice is refused.
     """
-    state = read_state(name)
-    if state is MISSING:
-        raise ProfileError("Select a model with t3-boat setup first")
-    record = saved(applied_path(name), missing=None)
-    if not isinstance(record, dict) or record.get("profile") != state or "playbook" not in record:
-        raise ProfileError(f"the {name} profile is not applied, so no worker can start. The container log and "
-                           "t3-boat status name the reason; fix it, then restart the container or rerun t3-boat setup")
+    state, record = applied_record(name)
     return state, record["playbook"]
+
+
+def applied_lead(name):
+    """The exact effective lead {provider, model, effort} that the last complete run applied: the model of new T3
+    chats, of role-less workers and of the VM check. Call it under state_lock."""
+    return role_models.exact(applied_record(name)[1]["lead"])
+
+
+def ledger_path(name, home=None):
+    return Path(home or Path.home()) / ".boat-checks" / name / "lead.json"
+
+
+def read_ledger(name, home=None):
+    """{"lead": exact lead, "generation": N}: the effective lead the last complete run applied and how often it has
+    changed, or None before the first such run. Kept while the profile is unapplied."""
+    try:
+        ledger = saved(ledger_path(name, home), missing=None)
+    except ProfileError:
+        return None
+    if (isinstance(ledger, dict) and isinstance(ledger.get("lead"), dict)
+            and set(ledger["lead"]) == set(role_models.EXACT) and type(ledger.get("generation")) is int):
+        return ledger
+    return None
+
+
+def next_ledger(ledger, lead, previous=None):
+    """The ledger after a complete run applied the exact `lead`. The generation grows by one whenever the effective
+    lead differs from the one applied before (`previous`, the earlier record's lead, stands in before the first
+    ledger), so a VM check of an earlier lead never matches again, even after a change back to it."""
+    if ledger is None:
+        return {"lead": lead, "generation": 0 if previous in (None, lead) else 1}
+    return ledger if ledger["lead"] == lead else {"lead": lead, "generation": ledger["generation"] + 1}
+
+
+def lead_check(name, home=None):
+    """What a VM check of profile `name` covers now: {"lead": the applied exact lead, "generation": N}. Call it under
+    state_lock. Raises ProfileError while the profile is not applied, which no VM check covers."""
+    lead = applied_lead(name)
+    ledger = read_ledger(name, home)
+    if ledger is None:  # Applied by a version without the ledger: the check covers the lead alone, as it did then.
+        return {"lead": lead, "generation": 0}
+    if ledger["lead"] != lead:
+        raise ProfileError(f"{ledger_path(name, home)} does not match the applied lead model; restart the container "
+                           "or rerun t3-boat setup")
+    return ledger
+
+
+def check_digest(check):
+    """A short, stable name of a lead_check result, which setup hands boat-worker verify."""
+    import hashlib
+    return hashlib.sha256(json.dumps(check, sort_keys=True).encode()).hexdigest()[:32]
 
 
 def live_catalog(name):
@@ -315,14 +379,15 @@ def recorded_lead(name, home=None):
     return record.get("lead") if isinstance(record, dict) else None
 
 
-def lead_of(name, state, available=None, home=None):
-    """The effective lead of a checked profile `state`: {provider, model, effort, source, selector}.
+def lead_of(name, state, roles, available=None, home=None):
+    """The effective lead of a checked profile `state`, whose attached playbook has `roles`:
+    {provider, model, effort, source, selector}.
 
     A family override is resolved in `available`, the live catalog; without one, the resolution the last applied run
     recorded for the same override is kept. Raises ProfileError when the lead's family cannot be resolved.
     """
     try:
-        return role_models.effective_lead(state[PARENT], role_models.lead_override(state.get("playbook")),
+        return role_models.effective_lead(state[PARENT], role_models.lead_override(state.get("playbook"), roles),
                                           available, None if available is not None else recorded_lead(name, home))
     except ValueError as error:
         raise ProfileError(f"the team lead's owner override {error}") from None
@@ -451,10 +516,11 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
                                    "`docker exec t3-boat t3-boat status` name the file")
     lead = None
     if state is not None:
-        override = role_models.lead_override(state.get("playbook"))
+        roles = package.roles if package else ()
+        override = role_models.lead_override(state.get("playbook"), roles)
         available = catalog() if catalog is not None and override is not None and "family" in override else None
         try:
-            lead = lead_of(name, state, available, home)
+            lead = lead_of(name, state, roles, available, home)
         except ProfileError as error:
             if warn is None:
                 raise
@@ -524,7 +590,8 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
                         "\n".join(["## Lead model", "",
                                    "The model of new T3 chats and the model every Boat worker opens with:", "",
                                    "| Row | Provider | Model | Option | Source |", "| --- | --- | --- | --- | --- |",
-                                   f"| {role_models.lead_name(lead_role)} | {lead['provider']} | {lead['model']} | "
+                                   f"| {role_models.lead_label(lead_role, roles)} | {lead['provider']} | "
+                                   f"{lead['model']} | "
                                    f"{OPTION[lead['provider']]}={lead['effort']} | {source} |"])]
             writes[skill_path] = "\n\n".join(sections) + "\n"
             note = (
@@ -601,6 +668,7 @@ def prepare(name=None, state=None, loaded=None, available=None):
         if record is not None and record in removals:
             removals.remove(record)
         last = writes.pop(record, None) if record is not None else None
+        previous = recorded_lead(name, home) if last is not None else None
         # Invalidate the record before the first change: the saved choice can be unchanged while the package's
         # contents changed, so an interrupted run must not leave the earlier record describing new lead files.
         if record is not None:
@@ -625,15 +693,77 @@ def prepare(name=None, state=None, loaded=None, available=None):
                     raise ProfileError(f"{path} does not hold what this run wrote, so the {name} profile is not "
                                        "applied; check whether another folder is mounted or linked over it, then "
                                        "restart the container or rerun setup")
+            # The ledger is written before the record that it must match (lead_check).
+            lead = role_models.exact(json.loads(last)["lead"])
+            ledger = read_ledger(name, home)
+            known = isinstance(previous, dict) and set(role_models.EXACT) <= set(previous)
+            updated = next_ledger(ledger, lead, role_models.exact(previous) if known else None)
+            if updated != ledger:
+                write(ledger_path(name, home), json.dumps(updated) + "\n")
             write(record, last)
     for notice in notices:
         print(f"T3 Boat: {notice}.", file=sys.stderr)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) not in (1, 2):
-        sys.exit("usage: boat_profile.py [PROFILE]")
+START_WAIT = 300  # Seconds a container start waits for the T3 it started to serve its live catalog.
+
+
+def resolve_after_start(name, wait=START_WAIT, poll=1.0):
+    """Resolve the team lead's family override once, in the live catalog of the T3 that this container start runs.
+
+    A container start prepares the profile before T3 runs, so a family override then keeps the model the last
+    applied run resolved, or leaves the profile unapplied when no run recorded one. `t3-boat serve` therefore starts
+    this once, detached, before it execs T3. It waits up to `wait` seconds for T3 to serve its catalog, then prepares
+    the saved profile with that catalog, under the state lock like set, reset and setup: the T3 settings (which T3
+    reloads when the file changes), the skill, the instructions, the applied record and the VM check ledger then all
+    name the same model, which new T3 chats use. Nothing watches the catalog afterwards. Returns a line for the
+    container log, or None when the profile has no family override of the team lead to resolve.
+    """
+    state = read_state(name, missing=None)
+    if state is None:
+        return None
     try:
-        prepare(sys.argv[1] if len(sys.argv) == 2 else None)
+        package, _, _ = check_attachment(name, state.get("playbook"))
+    except playbook.PlaybookError:
+        return None  # The profile is not applied; the container start logged why.
+    roles = package.roles if package else ()
+    override = role_models.lead_override(state.get("playbook"), roles)
+    if override is None or "family" not in override:
+        return None
+    deadline = time.monotonic() + wait
+    while (available := live_catalog(name)) is None:
+        if time.monotonic() >= deadline:
+            return (f"T3 served no model catalog within {wait:g} seconds of the container start, so the team lead's "
+                    f"owner override {role_models.selector(override)} was not resolved again; new T3 chats keep the "
+                    "model the last applied run resolved, if any (t3-boat status shows it)")
+        time.sleep(poll)
+    try:
+        resolved = role_models.exact(lead_of(name, state, roles, available))
+        with state_lock():
+            unchanged = applied_lead(name) == resolved
+        if unchanged:
+            return f"the team lead's model {lead_cell(resolved)} is current in the live T3 catalog"
+    except ProfileError:
+        pass  # Not applied yet, or not resolvable: prepare applies it, or logs why it cannot.
+    prepare(name, available=available)
+    try:
+        with state_lock():
+            lead = applied_lead(name)
+    except ProfileError:
+        return "the team lead's model was not applied after T3 started; the line above names the reason"
+    return f"the team lead's model of new T3 chats is now {lead_cell(lead)}, resolved in the live T3 catalog"
+
+
+if __name__ == "__main__":
+    after_start = sys.argv[1:2] == ["--after-start"]
+    arguments = sys.argv[2:] if after_start else sys.argv[1:]
+    if len(arguments) > 1 or (after_start and not arguments):
+        sys.exit("usage: boat_profile.py [PROFILE] | boat_profile.py --after-start PROFILE")
+    try:
+        if after_start:
+            if (line := resolve_after_start(arguments[0])) is not None:
+                print(f"T3 Boat: {line}.", file=sys.stderr)
+        else:
+            prepare(arguments[0] if arguments else None)
     except (ProfileError, playbook.PlaybookError) as exc:  # Anything else is a defect and keeps its traceback.
         sys.exit(f"T3 Boat profile: {exc}")

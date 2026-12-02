@@ -188,18 +188,27 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
                              f"{shown} | {_cell(entry['effort'])} | "
                              f"{assignment['source']} |")
     lines += ["", "An explicit owner request may choose another listed model for one delegation without saving it. "
-              + approval_rule(role_models.lead_name(lead_role))]
+              + approval_rule(role_models.lead_name(lead_role, package.roles))]
     return "\n".join(lines) + "\n"
 
 
 def approval_rule(lead):
-    """The one rule for every persistent model change, the team lead's (addressed as role `lead`) included."""
-    return ("Every role, including the team lead (`" + lead + "`), follows one rule for a persistent model change: "
+    """The one rule for every persistent model change, the team lead's (addressed as ROLE `lead`) included.
+
+    `lead` is the team lead's name (role_models.lead_name); None when a worker role of the playbook is named `lead`
+    while the team lead follows no role, and `lead` then names that worker role."""
+    named = f"including the team lead (`{lead}`)" if lead else "including the team lead"
+    rule = ("Every role, " + named + ", follows one rule for a persistent model change: "
             "first show the current assignment and the exact proposed diff (`t3-boat roles`), and only on the "
             "owner's explicit approval run `t3-boat roles set ROLE --provider PROVIDER (--family FAMILY | --model "
             "MODEL) --effort EFFORT`, or `t3-boat roles reset ROLE` (`--all` for every override). Never persist a "
             "model change on your own initiative. A change of the team lead applies to new T3 chats; this chat and "
             "running workers keep their model.")
+    if lead is None:
+        rule += (" Here `lead` names the playbook's worker role lead, so ROLE `lead` changes that worker role only. "
+                 "You follow no role, so you have no ROLE name and new T3 chats use the setup lead model; when the "
+                 "owner wants to change it, tell them that rerunning setup gives you the role lead.")
+    return rule
 
 
 # Every worker reports the same way, with or without a playbook role, and whatever its guide says.

@@ -1,12 +1,20 @@
 import io
 import json
 import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import boat_profile
 import playbook
 import playbook_skills
+import role_models
 from packages import write_package
 from test_model_picker import MODELS
 from test_profile import save
@@ -134,9 +143,8 @@ PROHIBITIONS = ("change its model with t3-boat setup", "never use this command t
                 "The lead model itself remains a setup choice", "the lead's own model and instances are never changed")
 
 
-class LeadRoleModelTests(unittest.TestCase):
-    """The team lead's model is changed and reset with the same roles commands, validation, storage and display
-    as every worker role; the setup baseline stays saved, and every consumer reads the effective lead."""
+class LeadHarness(unittest.TestCase):
+    """An installation with an attached playbook, set up as setup saves it, and helpers to run its commands."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -174,9 +182,15 @@ class LeadRoleModelTests(unittest.TestCase):
         return code or 0, output.getvalue(), ""
 
     def files(self):
-        """Every saved and generated file of the installation, by path."""
+        """Every saved and generated file of the installation, by path, without the VM check's state (check())."""
         return {str(path.relative_to(self.home)): path.read_bytes() for path in sorted(self.home.rglob("*"))
-                if path.is_file() and not path.name.endswith(".lock") and "teams" not in path.parts}
+                if path.is_file() and not path.name.endswith(".lock") and "teams" not in path.parts
+                and ".boat-checks" not in path.parts}
+
+    def check(self):
+        """What a VM check would cover now: the applied lead and its generation."""
+        with boat_profile.state_lock():
+            return boat_profile.lead_check(self.profile)
 
     def state(self):
         return json.loads((self.home / f"profiles/{self.profile}.json").read_text())
@@ -209,6 +223,11 @@ class LeadRoleModelTests(unittest.TestCase):
         self.assertIsNotNone(signature)
         write(cli.receipt_path(self.profile, None),
               json.dumps({"environment": ENV["id"], "signature": signature, "checked": "2026-12-01T00:00:00+00:00"}))
+
+
+class LeadRoleModelTests(LeadHarness):
+    """The team lead's model is changed and reset with the same roles commands, validation, storage and display
+    as every worker role; the setup baseline stays saved, and every consumer reads the effective lead."""
 
     def test_a_family_lead_override_is_stored_like_a_worker_override_and_reaches_every_consumer(self):
         self.configure()
@@ -301,7 +320,8 @@ class LeadRoleModelTests(unittest.TestCase):
         self.assertIn("Lead model of new T3 chats: codex / gpt-6.2-astra / high -> codex / gpt-6.2-sol / medium", output)
         self.assertIn("rerun it: docker exec -it t3-boat t3-boat setup", output)
         report = self.status()
-        self.assertIn("[ok] work: last successful VM check", report)  # The baseline the check covered is back.
+        # The baseline the earlier check covered is back, but every change asks for a new check (criterion 4).
+        self.assertIn("[missing] work: last successful VM check", report)
         self.assertIn("Lead model: codex / gpt-6.2-sol / medium (profile lead model)", report)
 
     def test_a_worker_change_leaves_the_lead_and_its_vm_check_alone(self):
@@ -328,7 +348,9 @@ class LeadRoleModelTests(unittest.TestCase):
         self.assertIn("| lead | codex | gpt-6.2-sol | reasoningEffort=medium | profile lead model |", self.skill())
         self.assertEqual(self.record()["lead"], dict(BASELINE, source="profile lead model", selector=None))
         self.assertEqual(worker.worker_plan()[0], BASELINE)
-        self.assertEqual(cli.check_signature(self.profile, ENV, "p"), signature)
+        # Only the VM check differs: a check made before the two changes covers neither (criterion 4).
+        self.assertEqual(self.check(), {"lead": BASELINE, "generation": 2})
+        self.assertNotEqual(cli.check_signature(self.profile, ENV, "p"), signature)
 
     def test_reset_all_removes_the_worker_and_lead_overrides(self):
         self.configure()
@@ -415,6 +437,411 @@ class LeadRoleModelTests(unittest.TestCase):
                     text = path.read_text(errors="replace")
                     for prohibition in PROHIBITIONS:
                         self.assertNotIn(prohibition, text, f"{path}: {prohibition}")
+
+
+NEWER = {"codex": dict(CATALOG["codex"], **{"gpt-6.3-astra": ["high"]}), "claudeAgent": CATALOG["claudeAgent"]}
+ASTRA = ("set", "lead", "--provider", "codex", "--family", "astra", "--effort", "high")
+
+
+class LeadCheckTests(LeadHarness):
+    """Every change of the effective lead model asks for a new VM check, reset and `reset --all` included; a change
+    that leaves the effective lead as it was keeps the check."""
+
+    def checked(self):
+        return [line for line in self.status().splitlines() if "last successful VM check" in line][0]
+
+    def test_every_effective_lead_change_asks_for_a_new_vm_check(self):
+        self.configure()
+        self.check_vm()
+        self.assertTrue(self.checked().startswith("[ok]"))
+        steps = [ASTRA, ("reset", "--all"), ("set", "lead", "--provider", "codex", "--model", "gpt-6.2-astra",
+                                              "--effort", "high"), ("reset", "lead"), ASTRA, ("reset", "--all")]
+        for number, argv in enumerate(steps):
+            with self.subTest(argv=argv):
+                self.check_vm()
+                if number == 5:  # A worker override too, which reset --all removes with the lead's.
+                    self.roles("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low")
+                    self.assertTrue(self.checked().startswith("[ok]"))
+                code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertIn("rerun it: docker exec -it t3-boat t3-boat setup", output)
+                self.assertTrue(self.checked().startswith("[missing]"), self.checked())
+        self.assertEqual(self.check(), {"lead": BASELINE, "generation": 6})
+
+    def test_worker_changes_and_an_unchanged_effective_lead_keep_the_vm_check(self):
+        self.configure()
+        self.check_vm()
+        steps = [("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low"),
+                 ("reset", "builder"),
+                 ("set", "reviewer", "--provider", "codex", "--model", "gpt-6-luna", "--effort", "low"),
+                 ("reset", "--all"),
+                 ("set", "lead", "--provider", "codex", "--model", BASELINE["model"], "--effort", "medium"),
+                 ("reset", "lead")]
+        for argv in steps:
+            with self.subTest(argv=argv):
+                code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertNotIn("rerun it", output)
+                self.assertNotIn("Lead model of new T3 chats", output)
+                self.assertTrue(self.checked().startswith("[ok]"), self.checked())
+        self.assertEqual(self.check(), {"lead": BASELINE, "generation": 0})
+
+    def test_reset_says_which_model_new_chats_use(self):
+        self.configure()
+        self.roles(*ASTRA)
+        self.roles("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low")
+        code, output, _ = self.roles("reset", "builder")
+        self.assertEqual(code, 0)
+        self.assertIn("Future builder workers inherit the selected model set", output)
+        self.assertIn("New T3 chats keep the team lead's owner override codex / family:astra / high.", output)
+        self.assertNotIn("setup lead model", output)
+        self.assertEqual(self.selection()["model"], "gpt-6.2-astra")
+        code, output, _ = self.roles("reset", "lead")
+        self.assertEqual(code, 0)
+        self.assertIn("New T3 chats use the setup lead model codex / gpt-6.2-sol / medium.", output)
+        self.assertNotIn("workers inherit", output)
+
+
+class SetupCheckRaceTests(LeadHarness):
+    """Setup records a VM check only for the lead model and generation that boat-worker verify probed. The other
+    writers of the profile run concurrently: here the container start's live resolution (boat_profile.prepare with a
+    catalog), run in another thread at a controlled point of the check."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure()
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        self.probes, self.provisioned, self.hooks = [], [], {}
+        fake = SimpleNamespace(run=self.ssh, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+                               CalledProcessError=subprocess.CalledProcessError)
+        for patcher in (patch.object(worker, "subprocess", fake), patch.object(worker, "provision", self.provision),
+                        patch.object(worker, "delete_check_vm", lambda vm: None),
+                        patch.object(cli, "run", self.run_command)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def provision(self, name, environment):
+        self.provisioned.append(name)
+        return name
+
+    def ssh(self, argv, **options):
+        command = argv[-1]
+        if "BOAT_OK" in command and "codex exec" in command:  # The probe of the lead's provider.
+            self.probes.append(command)
+            self.concurrently("probe")
+        return subprocess.CompletedProcess(argv, 0)
+
+    def run_command(self, *argv):
+        """`run("boat-worker", "verify", ...)` as setup calls it: the boat-worker command line, in this process."""
+        self.assertEqual(argv[:2], ("boat-worker", "verify"))
+        self.concurrently("before")
+        try:
+            with redirect_stdout(io.StringIO()):
+                worker.main(list(argv[1:]))
+        except (ValueError, RuntimeError) as error:
+            raise cli.SetupError(f"boat-worker failed: {error}") from None
+        self.concurrently("after")
+
+    def concurrently(self, moment):
+        """Run the changes planned for `moment` once, in another thread, to completion, while the check waits."""
+        for catalog in self.hooks.pop(moment, []):
+            thread = threading.Thread(target=lambda: boat_profile.prepare(self.profile, available=catalog))
+            thread.start()
+            thread.join()
+
+    def setup_check(self):
+        """What setup runs for one project: the VM check, then the record of it."""
+        with redirect_stdout(io.StringIO()):
+            checked = cli.vm_check(self.profile, ENV, None)
+            cli.save_check(self.profile, ENV, None, "p", checked)
+
+    def test_a_check_without_a_change_is_recorded_for_the_model_it_probed(self):
+        self.setup_check()
+        self.assertEqual(len(self.probes), 1)
+        self.assertIn("--model gpt-6.2-astra -c", self.probes[0])
+        self.assertIn('model_reasoning_effort="high"', self.probes[0])
+        self.assertIn("[ok] work: last successful VM check", self.status())
+
+    def test_a_change_while_the_check_runs_is_not_certified(self):
+        cases = {"change during the probe": {"probe": [NEWER]},
+                 "change and change back during the probe": {"probe": [NEWER, CATALOG]},
+                 "change after the probe, before setup records it": {"after": [NEWER]},
+                 "change and change back after the probe": {"after": [NEWER, CATALOG]}}
+        for case, hooks in cases.items():
+            with self.subTest(case=case):
+                boat_profile.prepare(self.profile, available=CATALOG)
+                self.probes.clear()
+                cli.receipt_path(self.profile, None).unlink(missing_ok=True)
+                self.hooks = hooks
+                with self.assertRaisesRegex(cli.SetupError, "changed while the VM check ran"):
+                    self.setup_check()
+                self.assertEqual(len(self.probes), 1)
+                self.assertIn("--model gpt-6.2-astra", self.probes[0])  # What was probed: the earlier lead.
+                self.assertFalse(cli.receipt_path(self.profile, None).exists())
+                self.assertNotIn("[ok] work: last successful VM check", self.status())
+
+    def test_a_change_before_the_vm_reads_the_lead_starts_no_check(self):
+        self.hooks = {"before": [NEWER]}
+        with self.assertRaisesRegex(cli.SetupError, "model changed after setup read it"):
+            self.setup_check()
+        self.assertEqual((self.provisioned, self.probes), ([], []))
+        self.assertFalse(cli.receipt_path(self.profile, None).exists())
+        self.assertNotIn("[ok] work: last successful VM check", self.status())
+        self.hooks = {}
+        self.setup_check()  # Rerunning setup checks the model that is applied now.
+        self.assertIn("--model gpt-6.3-astra", self.probes[0])
+        self.assertIn("[ok] work: last successful VM check", self.status())
+
+
+class LeadNameCollisionTests(LeadHarness):
+    """A team lead that follows no role, in a playbook with a worker role named `lead`: `lead` keeps addressing that
+    worker role and its saved override, and the team lead keeps its setup baseline."""
+
+    WORKER = {"provider": "codex", "family": "luna", "effort": "low"}
+
+    def configure_collision(self, profile="codex+claude"):
+        """A profile an earlier release saved: no lead role, and an owner override of the worker role `lead`."""
+        self.configure(profile, lead_role=None, roles={"lead": 1, "builder": 1})
+        state = self.state()
+        state["playbook"]["role_overrides"] = {"lead": dict(self.WORKER)}
+        save(self.home, profile, state["playbook"], lead=BASELINE)
+        with redirect_stderr(io.StringIO()):
+            boat_profile.prepare(profile)  # The container start of this release.
+
+    def test_the_worker_override_stays_a_worker_override_and_the_lead_its_baseline(self):
+        self.configure_collision()
+        self.assertEqual(self.selection()["model"], BASELINE["model"])
+        self.assertEqual(self.record()["lead"], dict(BASELINE, source="profile lead model", selector=None))
+        self.assertEqual(worker.worker_plan()[0], BASELINE)
+        self.assertEqual(worker.role_entries("lead"), [self.WORKER])
+        self.assertEqual(self.check(), {"lead": BASELINE, "generation": 0})
+        report = self.roles()[1].splitlines()
+        self.assertEqual([row for row in report if row.split("\t")[0] in ("lead", "T3 team lead")], [
+            "T3 team lead\t-\tcodex\tmodel:gpt-6.2-sol\tmedium\tprofile lead model",
+            "lead\t1\tcodex\tfamily:luna\tlow\towner override"])
+        self.assertIn("`lead` names the worker role lead of harbor-crew", self.roles()[1])
+        for base in (".codex", ".claude"):
+            skill = self.skill(base)
+            self.assertIn("| T3 team lead | codex | gpt-6.2-sol | reasoningEffort=medium | profile lead model |", skill)
+            self.assertIn("| lead | 1 | codex | luna | low | owner override |", skill)
+            self.assertIn(playbook_skills.approval_rule(None), skill)
+            self.assertIn("ROLE `lead` changes that worker role only", skill)
+
+    def test_lead_changes_and_resets_only_the_worker_role(self):
+        self.configure_collision()
+        self.check_vm()
+        code, output, error = self.roles(*ASTRA)
+        self.assertEqual((code, error), (0, ""), output)
+        self.assertEqual(self.state()["playbook"]["role_overrides"],
+                         {"lead": {"provider": "codex", "family": "astra", "effort": "high"}})
+        self.assertIn("lead: codex / family:luna / low (owner override) -> codex / family:astra / high "
+                      "(owner override)", output)
+        self.assertIn("Applied to future workers. Running workers", output)
+        self.assertNotIn("Lead model of new T3 chats", output)
+        self.assertEqual(self.selection()["model"], BASELINE["model"])
+        self.assertIn("[ok] work: last successful VM check", self.status())
+        code, output, error = self.roles("reset", "lead")
+        self.assertEqual((code, error), (0, ""), output)
+        self.assertIn("Future lead workers inherit the selected model set", output)
+        self.assertIn("New T3 chats use the setup lead model codex / gpt-6.2-sol / medium.", output)
+        self.assertNotIn("role_overrides", self.state()["playbook"])
+        self.assertIn("[ok] work: last successful VM check", self.status())
+
+    def choose(self, *replies):
+        """Setup's playbook question for the attached package, answered with `replies`."""
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=list(replies)), redirect_stdout(output):
+            attachment, package = cli.choose_playbook(self.profile, self.state()["playbook"])
+        return attachment, package, output.getvalue()
+
+    def accept(self, attachment, package):
+        """Save the choice as setup does once the owner accepts the lead model."""
+        loaded = boat_profile.check_attachment(self.profile, attachment, package)
+        boat_profile.prepare(self.profile, {"lead": BASELINE, "playbook": attachment}, loaded=loaded)
+
+    def test_setup_giving_the_lead_the_role_lead_does_not_promote_the_worker_override(self):
+        self.configure_collision("codex-only")
+        self.roles("set", "builder", "--provider", "codex", "--model", "gpt-6-luna", "--effort", "low")
+        attachment, package, output = self.choose("")
+        self.assertEqual(attachment["lead_role"], "lead")
+        self.assertEqual(attachment["role_overrides"],
+                         {"builder": {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}})
+        self.assertIn("the owner override codex / family:luna / low of the worker role 'lead' is removed", output)
+        self.accept(attachment, package)
+        self.assertEqual(self.selection()["model"], BASELINE["model"])
+        self.assertIn("lead\t-\tcodex\tmodel:gpt-6.2-sol\tmedium\tprofile lead model", self.roles()[1])
+
+    def test_setup_renaming_the_lead_keeps_its_override_and_the_profile_valid(self):
+        team = {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}
+        for reply, name in (("coordinator", "coordinator"), ("none", "lead")):
+            with self.subTest(reply=reply):
+                self.configure("codex-only", lead_role="planner", roles={"planner": 1, "coordinator": 1})
+                self.roles("set", "planner", "--provider", "codex", "--model", "gpt-6-luna", "--effort", "low")
+                self.roles("set", "coordinator", "--provider", "codex", "--family", "astra", "--effort", "high")
+                attachment, package, output = self.choose("", reply)
+                worker_row = {"provider": "codex", "family": "astra", "effort": "high"}
+                self.assertEqual(attachment["role_overrides"],
+                                 {name: team, **({} if name == "coordinator" else {"coordinator": worker_row})})
+                self.assertIn(f"the team lead's owner override codex / model:gpt-6-luna / low is kept under its new "
+                              f"name {name!r}", output)
+                if name == "coordinator":
+                    self.assertIn("the owner override codex / family:astra / high of the worker role 'coordinator' "
+                                  "is removed", output)
+                self.accept(attachment, package)
+                self.assertEqual(self.selection()["model"], "gpt-6-luna")
+                self.assertEqual(worker.worker_plan()[0], team)
+
+
+@unittest.skipUnless(shutil.which("node"), "the live catalog is read with node (lib/model_snapshot.mjs)")
+class StartupResolutionTests(LeadHarness):
+    """The container start, `t3-boat serve`, run as the container runs it: it prepares the profile before T3 runs,
+    then execs `t3`, here tests/fake_t3.py, which serves T3's environment probe and catalog RPC on the port it is
+    given. A team lead's family override is resolved once more, in that T3's live catalog, after it starts.
+
+    What these tests show is what t3-boat writes for T3 (its settings file, skill, instructions, applied record and
+    the VM check ledger) and what every t3-boat consumer reads. That the running T3 reloads the settings file it
+    serves new chats from is T3's own behaviour, which the fake does not have."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = self.home / "fake-t3"
+        (self.fake / "bin").mkdir(parents=True)
+        command = self.fake / "bin/t3"
+        command.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'tests/fake_t3.py'))}"
+                           ' "$@"\n')
+        command.chmod(0o755)
+        self.configure()
+        self.assertEqual(self.roles(*ASTRA)[0], 0)  # Resolved to gpt-6.2-astra by the running T3 of that time.
+        self.servers = []
+
+    def serve(self, catalog, not_ready=0):
+        """Start `t3-boat serve` with T3 stopped; it is up once the fake T3 serves. Returns the process."""
+        (self.fake / "catalog.json").write_text(json.dumps(catalog))
+        (self.fake / "not_ready").write_text(str(not_ready))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        environment = {"HOME": str(self.home), "PATH": f"{self.fake / 'bin'}:{os.environ['PATH']}",
+                       "PYTHONDONTWRITEBYTECODE": "1", "T3_BOAT_T3_PORT": str(self.port), "FAKE_T3_DIR": str(self.fake),
+                       "FAKE_T3_DELAY": "0.5"}
+        self.log = self.fake / f"container-{len(self.servers)}.log"
+        with self.log.open("w") as log:
+            server = subprocess.Popen([sys.executable, str(ROOT / "bin/t3-boat"), "serve"], env=environment,
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        self.servers.append(server)
+        self.addCleanup(self.stop, server)
+        return server
+
+    def stop(self, server):
+        if server.poll() is None:
+            server.terminate()
+            server.wait(10)
+        self.wait(lambda: not self.resolvers(), "the one-time resolution to end")
+
+    def files(self):
+        return {path: data for path, data in super().files().items() if not path.startswith("fake-t3/")}
+
+    def resolvers(self):
+        """The running one-time resolutions this test started (boat_profile.py --after-start)."""
+        found = []
+        for entry in Path("/proc").iterdir():
+            try:
+                if (entry.name.isdigit() and b"--after-start" in (entry / "cmdline").read_bytes()
+                        and f"FAKE_T3_DIR={self.fake}".encode() in (entry / "environ").read_bytes().split(b"\0")):
+                    found.append(int(entry.name))
+            except OSError:
+                pass
+        return found
+
+    def wait(self, ready, what, timeout=60):
+        deadline = time.monotonic() + timeout
+        while not ready():
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {what}")
+            time.sleep(0.1)
+
+    def events(self, kind):
+        path = self.fake / "events.jsonl"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [event for event in map(json.loads, lines) if event["event"] == kind]
+
+    def started(self, server):
+        """Wait until the T3 that `server` execs serves, then for its one-time resolution to end; returns the log."""
+        self.wait(lambda: len(self.events("serving")) == len(self.servers), "T3 to serve")
+        self.wait(lambda: not self.resolvers(), "the one-time resolution to end")
+        self.assertIsNone(server.poll(), self.log.read_text())  # T3 is still running.
+        return self.log.read_text()
+
+    def assert_everywhere(self, model):
+        """Every file t3-boat writes for T3, and every t3-boat consumer, names `model` as the lead model."""
+        exact = {"provider": "codex", "model": model, "effort": "high"}
+        self.assertEqual(self.selection(), {"instanceId": "codex", "model": model,
+                                            "options": [{"id": "reasoningEffort", "value": "high"}]})
+        for base in (".codex", ".claude"):
+            self.assertIn(f"| lead | codex | {model} | reasoningEffort=high | owner override (family:astra) |",
+                          self.skill(base))
+        for name in (".codex/AGENTS.md", ".claude/CLAUDE.md"):
+            self.assertIn(f"The lead model of new T3 chats is codex / {model} / reasoningEffort=high",
+                          self.instructions(name))
+        self.assertEqual(role_models.exact(self.record()["lead"]), exact)
+        self.assertEqual(worker.worker_plan()[0], exact)
+        self.assertEqual(self.check()["lead"], exact)
+        self.assertIn(f"Lead model: codex / {model} / high (owner override)", self.status())
+        self.assertIn(f"Lead model of new T3 chats: codex / {model} / high (owner override)", self.roles()[1])
+
+    def test_a_start_resolves_the_family_in_the_live_catalog_of_the_t3_it_execs(self):
+        self.check_vm()
+        server = self.serve(NEWER)
+        log = self.started(server)
+        self.assert_everywhere("gpt-6.3-astra")
+        self.assertIn("the team lead's model of new T3 chats is now codex / gpt-6.3-astra / reasoningEffort=high", log)
+        self.assertEqual(self.check()["generation"], 2)
+        self.assertIn("[missing] work: last successful VM check", self.status())
+        # T3 replaced the container start's process: same PID, the arguments and folder as before.
+        [started] = self.events("exec")
+        self.assertEqual((started["pid"], started["argv"], started["cwd"]),
+                         (server.pid, ["--no-browser", "--host", "0.0.0.0", "--port", str(self.port)], str(self.home)))
+        self.assertEqual({event["payload"]["instanceId"] for event in self.events("rpc")}, {"codex", "claudeAgent"})
+        server.terminate()
+        self.assertEqual(server.wait(10), -signal.SIGTERM)  # The container's stop signal reaches T3 itself.
+
+    def test_a_start_without_the_applied_record_applies_the_profile_once_t3_serves(self):
+        (self.home / f"profiles/{self.profile}.applied.json").unlink()
+        server = self.serve(NEWER)
+        log = self.started(server)
+        self.assertIn("cannot be resolved until T3 serves its live model catalog", log)  # Before T3 ran.
+        self.assert_everywhere("gpt-6.3-astra")
+
+    def test_a_playbook_restored_after_an_unapplied_start_is_applied_at_the_next_start(self):
+        package = self.home / "teams/roles"
+        package.rename(self.home / "teams/away")
+        first = self.serve(CATALOG)
+        self.assertIn("T3 starts without the codex+claude profile", self.started(first))
+        self.assertFalse((self.home / f"profiles/{self.profile}.applied.json").exists())
+        self.assertNotIn("defaultModelSelection", json.loads((self.home / ".t3/userdata/settings.json").read_text()))
+        self.assertEqual(self.events("rpc"), [])  # Nothing to resolve for a profile that is not applied.
+        self.stop(first)
+        (self.home / "teams/away").rename(package)
+        self.started(self.serve(CATALOG))
+        self.assert_everywhere("gpt-6.2-astra")
+
+    def test_a_provider_that_is_not_ready_yet_is_asked_again(self):
+        server = self.serve(NEWER, not_ready=2)
+        self.started(server)
+        self.assert_everywhere("gpt-6.3-astra")
+        self.assertGreater(len(self.events("rpc")), 2)
+
+    def test_a_start_without_a_family_override_of_the_lead_reads_no_catalog(self):
+        self.roles("set", "lead", "--provider", "codex", "--model", "gpt-6.2-astra", "--effort", "high")
+        before = self.files()
+        self.started(self.serve(NEWER))
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.events("rpc"), [])
+
+    def test_a_t3_that_serves_no_catalog_in_time_leaves_the_last_resolution(self):
+        before = self.files()
+        line = boat_profile.resolve_after_start(self.profile, wait=0.3, poll=0.1)  # live_catalog: None (setUp).
+        self.assertIn("T3 served no model catalog within 0.3 seconds", line)
+        self.assertEqual(self.files(), before)
 
 
 class RemovedModelRuleTests(unittest.TestCase):

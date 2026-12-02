@@ -183,6 +183,7 @@ class SetupWithPlaybookTests(unittest.TestCase):
         attachment = {"path": str(self.custom), "model_set": "codex-crew", "lead_role": "rigger"}
         state = json.loads((self.home / "profiles/codex-only.json").read_text())
         save(self.home, "codex-only", attachment, lead=state["lead"])
+        boat_profile.prepare("codex-only")  # As setup applies it; a check covers only an applied profile.
         self.assertEqual(cli.check_signature("codex-only", self.env, "p"), receipt["signature"])
         (self.custom / "team.json").write_text("{")
         output = io.StringIO()
