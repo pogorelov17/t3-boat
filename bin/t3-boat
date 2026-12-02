@@ -2,7 +2,9 @@
 """Run and provision the persistent T3 coordinator."""
 import argparse
 import fcntl
+import functools
 import hashlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -22,7 +24,7 @@ import playbook_pin
 import role_models
 from boat_profile import PARENT, read_profile, read_selection, read_state, select_profile, write
 from model_catalog import catalog
-from model_picker import configure, resolve
+from model_picker import configure
 
 # The provider subscriptions of each profile, with the names used for sign-in and Boat subscriptions.
 PROFILES = {name: tuple("claude" if p == "claudeAgent" else p for p in providers)
@@ -30,7 +32,6 @@ PROFILES = {name: tuple("claude" if p == "claudeAgent" else p for p in providers
 SUBSCRIPTIONS = {"codex": "chatgpt-subscription", "claude": "claude-subscription"}
 BOAT_ENV = "https://boat.dev/dashboard?tab=environment"
 BOAT_AI = "https://boat.dev/dashboard?tab=agents"
-LOCAL_URL = "http://127.0.0.1:3773"
 
 
 class SetupError(Exception):
@@ -94,9 +95,15 @@ def repo_slug(value):
     return "/".join(match.groups())
 
 
+def local_url():
+    """Where the T3 that `t3-boat serve` runs answers on this machine."""
+    return f"http://127.0.0.1:{t3_port()}"
+
+
 def t3_online():
+    url = local_url()
     try:
-        with urllib.request.urlopen(LOCAL_URL + "/.well-known/t3/environment", timeout=3) as response:
+        with urllib.request.urlopen(url + "/.well-known/t3/environment", timeout=3) as response:
             return bool(json.load(response).get("environmentId"))
     except (OSError, ValueError, AttributeError):
         return False
@@ -176,9 +183,11 @@ def bind_project(slug, label):
     print(f"Registered {slug} in T3 at {workspace}.")
 
 
-def parent_role(profile):
+def lead_model(profile):
+    """The effective lead of the saved profile: {provider, model, effort, source, selector}."""
     try:
-        return read_profile(profile)[0][PARENT]
+        state, package, _, _ = read_profile(profile)
+        return boat_profile.lead_of(profile, state, package.roles if package else ())
     except (boat_profile.ProfileError, playbook.PlaybookError) as error:  # The message names the file.
         raise ProfileError(str(error)) from None
 
@@ -196,14 +205,56 @@ def read_receipt(profile, slug):
         return {}
 
 
-def check_signature(profile, env, credential):
-    """What a VM check covered: the lead model it probed and the environment, or None for a profile that cannot
-    be applied, which no check covers. The attached playbook does not change what the check covers."""
-    try:
-        config = [read_profile(profile)[0][PARENT], env["id"], env.get("version"), credential]
-    except (boat_profile.ProfileError, playbook.PlaybookError):
-        return None
+def check_signature(profile, env, credential, check=None):
+    """What a VM check covered: the effective lead model it probed, the generation of that lead and the environment,
+    or None for a profile that is not applied, which no check covers.
+
+    `check` is the boat_profile.lead_check the VM check ran against; by default, the current one. Every change of the
+    effective lead starts a new generation, so a check never covers a later lead, even one that equals the lead it
+    probed (a change and a change back). Generation 0, the lead before any change, keeps the earlier signature."""
+    if check is None:
+        try:
+            with boat_profile.state_lock():
+                check = boat_profile.lead_check(profile)
+        except boat_profile.ProfileError:
+            return None
+    config = [check["lead"], env["id"], env.get("version"), credential]
+    if check["generation"]:
+        config.append(check["generation"])
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def vm_check(profile, env, slug):
+    """Run the VM check of the lead model that is applied now and return what it covered (lead_check).
+
+    boat-worker verify probes the lead only while it is still the one read here, so a change in between fails the
+    check instead of probing another model."""
+    try:
+        with boat_profile.state_lock():
+            checked = boat_profile.lead_check(profile)
+    except boat_profile.ProfileError as error:
+        raise ProfileError(str(error)) from None
+    run("boat-worker", "verify", env["name"], *([slug] if slug else []), "--expect",
+        boat_profile.check_digest(checked))
+    return checked
+
+
+def save_check(profile, env, slug, credential, checked):
+    """Record a successful VM check, bound to the lead and generation it probed (`checked`). Refused when the
+    effective lead changed while the check ran, even back to the checked model: that check covers no later lead."""
+    with boat_profile.state_lock():
+        try:
+            current = boat_profile.lead_check(profile)
+        except boat_profile.ProfileError:
+            current = None
+        if current != checked:
+            now = exact_text(current["lead"]) if current else "not applied"
+            raise SetupError(f"The team lead model changed while the VM check ran (checked "
+                             f"{exact_text(checked['lead'])}, now {now}), so no check is recorded. Rerun the VM "
+                             f"check: {VM_CHECK}")
+        record = {"environment": env["id"], "signature": check_signature(profile, env, credential, checked),
+                  "checked": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        write(receipt_path(profile, slug), json.dumps(record))
 
 
 def project_binding(git_dir):
@@ -413,7 +464,13 @@ def choose_playbook(profile, current):
         model_set = choose_model_set(profile, package, current["model_set"] if same else None)
         attachment = {"path": str(package.root), "model_set": model_set, "lead_role": lead_role}
         if same and current.get("role_overrides"):
-            attachment["role_overrides"] = dict(current["role_overrides"])
+            overrides, notices = role_models.carry_overrides(
+                current["role_overrides"], role_models.lead_name(current["lead_role"], package.roles),
+                role_models.lead_name(lead_role, package.roles))
+            for notice in notices:
+                print(f"Model overrides: {notice}.")
+            if overrides:
+                attachment["role_overrides"] = overrides
         return attachment, package
 
 
@@ -490,18 +547,16 @@ def setup(profile=None, providers=None, restart_after_selection=False):
                 raise SetupError("Repository attachment is still unconfirmed. Check Boat and rerun setup.")
             credential = check_access(env, profiles, providers)
         print("Starting a disposable small Boat VM for a live subscription and GitHub check.", flush=True)
-        run("boat-worker", "verify", env["name"], *([slug] if slug else []))
+        checked = vm_check(profile, env, slug)
         if slug:
             register(slug, env["name"])
         else:
             starter = Path.home() / "start-here"
             starter.mkdir(exist_ok=True)
             add_workspace(starter, "Start here")
-        record = {"environment": env["id"], "signature": check_signature(profile, env, credential),
-                  "checked": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        write(path, json.dumps(record))
+        save_check(profile, env, slug, credential, checked)
     print("For a fresh pairing link through your SSH tunnel, run on the VPS:")
-    print("docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url " + LOCAL_URL)
+    print("docker exec -it t3-boat t3 auth pairing create --ttl 5m --base-url " + local_url())
 
 
 def status(profile, providers):
@@ -517,7 +572,8 @@ def status(profile, providers):
     try:
         state = read_state(profile, missing=None)
         print("Playbook: " + describe(state and state.get("playbook")))
-        lead = parent_role(profile)
+        lead = lead_model(profile)
+        print(f"Lead model: {lead['provider']} / {lead['model']} / {lead['effort']} ({lead['source']})")
         t3_home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
         settings = json.loads((t3_home / "userdata/settings.json").read_text())
         selection = settings.get("defaultModelSelection", {})
@@ -604,9 +660,9 @@ def show_roles(profile):
     print(f"Profile: {profile}")
     print(f"Playbook: {package.label(where=False)}")
     print("Role\tInstance\tProvider\tModel selector\tEffort\tSource")
-    lead = state[PARENT]
-    print(f"{lead_role or 'T3 team lead'}\t-\t{lead['provider']}\tmodel:{lead['model']}\t"
-          f"{lead['effort']}\tprofile lead model")
+    lead, source = lead_assignment(state, lead_role, package.roles)
+    print(f"{role_models.lead_label(lead_role, package.roles)}\t-\t{lead['provider']}\t{role_models.choice(lead)}\t"
+          f"{lead['effort']}\t{source}")
     for role, assignment in assignments.items():
         if role == lead_role:
             continue
@@ -616,6 +672,11 @@ def show_roles(profile):
             kind = "model" if "model" in row else "family"
             print(f"{role}\t{number}\t{row['provider']}\t{kind}:{row[kind]}\t{row['effort']}\t"
                   f"{assignment['source']}")
+    try:
+        effective = boat_profile.lead_of(profile, state, package.roles)
+        print(f"Lead model of new T3 chats: {exact_text(effective)} ({effective['source']})")
+    except boat_profile.ProfileError as error:
+        print(f"Lead model of new T3 chats: not resolved: {error}")
     return 0
 
 
@@ -633,14 +694,6 @@ def show_models(profile, provider=None):
     return 0
 
 
-def resolved_assignment(row, available):
-    """Resolve or validate one override/base assignment against the live local catalog."""
-    provider = row["provider"]
-    if "model" in row:
-        return dict(row) if row["effort"] in available.get(provider, {}).get(row["model"], []) else None
-    return resolve(row, available)
-
-
 def live_catalog(profile):
     """Load the live provider catalog and keep a catalog problem inside the roles command's error contract."""
     try:
@@ -649,6 +702,76 @@ def live_catalog(profile):
         raise RoleError(str(error)) from None
 
 
+VM_CHECK = "docker exec -it t3-boat t3-boat setup"
+
+
+def lead_assignment(state, lead_role, roles):
+    """The team lead's saved selector and its source: the owner override, else the setup baseline."""
+    override = role_models.lead_override(state.get("playbook"), roles)
+    if override is not None:
+        return override, role_models.OVERRIDE
+    return state[PARENT], role_models.BASELINE
+
+
+def assignments(state, package, model_set, lead_role):
+    """Every role's selectors and source as one line each, the team lead's included, for set and reset output."""
+    rows = {role: (", ".join(role_models.selector(entry) for entry in assignment["entries"]) or "team lead chooses")
+            + f" ({assignment['source']})"
+            for role, assignment in role_models.effective(
+                package, model_set, state["playbook"].get("role_overrides", {})).items()}
+    lead, source = lead_assignment(state, lead_role, package.roles)
+    rows[role_models.lead_label(lead_role, package.roles)] = f"{role_models.selector(lead)} ({source})"
+    return rows
+
+
+def exact_text(lead):
+    return " / ".join(lead[key] for key in role_models.EXACT)
+
+
+def apply_roles(profile, state, updated, loaded, available=None, run=boat_profile.ANY_RUN):
+    """Prepare `updated`, then show each changed role's assignment before and after, the new T3 chats' model when it
+    changed or the profile was not applied before, and the VM check to rerun when the effective lead changed (a new
+    generation, boat_profile.next_ledger). Applying again the lead that the profile had before it became unapplied
+    keeps its VM check. The change is the one this commit made: a container start may move the lead just before or
+    after it."""
+    before = assignments(state, *loaded)
+    check_before, check_after, known = boat_profile.prepare(profile, updated, loaded=loaded, available=available,
+                                                            run=run)
+    after = assignments(updated, *loaded)
+    for role, row in after.items():
+        if before[role] != row:
+            print(f"{role}: {before[role]} -> {row}")
+    if check_after is not None and check_after != check_before:
+        print(f"Lead model of new T3 chats: {exact_text(check_before['lead']) if check_before else 'not resolved'} "
+              f"-> {exact_text(check_after['lead'])}. Existing chats keep their model.")
+        if check_after != known:
+            print(f"The last VM check covered the earlier lead model, so t3-boat status reports it missing; rerun it: "
+                  f"{VM_CHECK}")
+
+
+@contextmanager
+def setup_lock():
+    """Let one setup or role change run at a time, so that each starts from what the one before it saved."""
+    with (Path.home() / ".boat-setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def role_change(command):
+    """Run a role change under the setup lock, from reading the saved profile until the change is applied, so that it
+    never overwrites another role's change that runs at the same time with what it read earlier."""
+    @functools.wraps(command)
+    def locked(profile, *args, **options):
+        with setup_lock():
+            selected = read_selection(missing=None)
+            if selected != profile:
+                raise RoleError(f"setup selected the provider profile {selected} while this command waited, so "
+                                "nothing was changed; check `t3-boat roles` and run the command again")
+            return command(profile, *args, **options)
+    return locked
+
+
+@role_change
 def set_role(profile, role, provider, family, model, effort):
     if not role or not provider or not effort or bool(family) == bool(model):
         raise RoleError("usage: t3-boat roles set ROLE --provider PROVIDER (--family FAMILY | --model MODEL) "
@@ -662,21 +785,27 @@ def set_role(profile, role, provider, family, model, effort):
         role_models.check_overrides(package, overrides, boat_profile.PROVIDERS[profile], lead_role)
     except ValueError as error:
         raise RoleError(str(error)) from None
-    available = live_catalog(profile)
-    exact = resolved_assignment(row, available)
-    if exact is None:
-        raise RoleError(f"{role_models.selector(row)} does not resolve to a currently selectable model and effort")
-    previous = role_models.effective(package, model_set, attachment.get("role_overrides", {}))[role]
-    before = ", ".join(role_models.selector(entry) for entry in previous["entries"]) or "team lead chooses"
     updated = json.loads(json.dumps(state))
     updated["playbook"] = dict(attachment, role_overrides=overrides)
-    boat_profile.prepare(profile, updated, loaded=(package, model_set, lead_role))
-    print(f"{role}: {before} -> {role_models.selector(row)} (owner override)")
+    while True:
+        run = boat_profile.last_run(profile)
+        available = live_catalog(profile)
+        exact = role_models.resolve_row(row, available)
+        if exact is None:
+            raise RoleError(role_models.unresolved(row))
+        try:
+            apply_roles(profile, state, updated, (package, model_set, lead_role), available, run)
+            break
+        except boat_profile.StaleCatalog:
+            pass  # A container start applied its own list meanwhile: ask T3 again.
     print("Currently resolves to " + role_models.selector(exact) + ".")
-    print("Applied to future workers. Running workers were not changed; no image rebuild or container restart was needed.")
+    print("Applied to future workers"
+          + (" and new T3 chats" if role == role_models.lead_name(lead_role, package.roles) else "")
+          + ". Running workers and existing chats were not changed; no image rebuild or container restart was needed.")
     return 0
 
 
+@role_change
 def reset_roles(profile, role=None, all_roles=False):
     if bool(role) == bool(all_roles):
         raise RoleError("usage: t3-boat roles reset ROLE | t3-boat roles reset --all")
@@ -686,10 +815,8 @@ def reset_roles(profile, role=None, all_roles=False):
         changed = sorted(overrides)
         overrides.clear()
     else:
-        if role not in package.roles:
-            raise RoleError(f"{role!r} is not a role of {package.name}")
-        if role == lead_role:
-            raise RoleError(f"the {role!r} role is the T3 team lead; change its model with t3-boat setup")
+        if role not in package.roles and role != role_models.lead_name(lead_role, package.roles):
+            raise RoleError(f"{role!r} {role_models.not_a_role(package, lead_role)}")
         changed = [role] if role in overrides else []
         overrides.pop(role, None)
     updated = json.loads(json.dumps(state))
@@ -699,9 +826,20 @@ def reset_roles(profile, role=None, all_roles=False):
     else:
         new_attachment.pop("role_overrides", None)
     updated["playbook"] = new_attachment
-    boat_profile.prepare(profile, updated, loaded=(package, model_set, lead_role))
+    apply_roles(profile, state, updated, (package, model_set, lead_role))
     print("Reset owner overrides: " + (", ".join(changed) if changed else "none were set"))
-    print("Future workers inherit the selected model set; running workers were not changed.")
+    lead = role_models.lead_name(lead_role, package.roles)
+    workers = [name for name in changed if name != lead]
+    lines = []
+    if workers:
+        lines.append(f"Future {', '.join(workers)} workers inherit the selected model set, or the team lead's choice "
+                     "where it assigns none.")
+    remaining = role_models.lead_override(new_attachment, package.roles)
+    if remaining is not None:
+        lines.append(f"New T3 chats keep the team lead's owner override {role_models.selector(remaining)}.")
+    else:
+        lines.append(f"New T3 chats use the setup lead model {exact_text(state[PARENT])}.")
+    print(" ".join(lines) + " Running workers and existing chats were not changed.")
     return 0
 
 
@@ -762,30 +900,63 @@ def main():
         # Where the README copies an owner's own playbook package: `docker cp` needs the parent directory.
         (Path.home() / "teams").mkdir(exist_ok=True)
         os.chdir(Path.home())
-        os.execvp("t3", ["t3", "--no-browser", "--host", "0.0.0.0", "--port", "3773"])
+        port = t3_port()
+        if profile is not None:
+            resolve_after_start(profile)
+        os.execvp("t3", ["t3", "--no-browser", "--host", "0.0.0.0", "--port", str(port)])
     if args.command == "setup":
         if profile is None and not args.owner_approved:
             owner_input_required()
             return 2
-        with (Path.home() / ".boat-setup.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with setup_lock():
             setup(restart_after_selection=True)
         profile = read_selection()
     if args.command == "roles":
         if profile is None:
             raise RoleError("select provider subscriptions with t3-boat setup first")
-        if args.roles_action in ("set", "reset"):
-            with (Path.home() / ".boat-setup.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                return roles_command(profile, args)
         return roles_command(profile, args)
     if profile is None:
         return unconfigured_status()
     return status(profile, PROFILES[profile])
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
+def t3_port():
+    """The port T3 serves on: 3773, the port the container publishes, unless T3_BOAT_T3_PORT names another (tests)."""
+    import boat_run  # The port that boat_profile's live catalog reads, too.
+    try:
+        return boat_run.t3_port()
+    except boat_run.RunError as error:
+        raise SetupError(str(error)) from None
+
+
+def resolve_after_start(profile):
+    """Start boat_profile's one-time resolution of the team lead's family override in the live catalog of the T3
+    that this process is about to become (boat_profile.resolve_after_start).
+
+    It runs in a grandchild that is detached from this process: `t3` still replaces this process, keeps its PID and
+    receives the container's signals as before, and the container's init reaps the grandchild. Its log lines go to
+    the container log."""
+    command = [sys.executable, str(Path(__file__).resolve().parents[1] / "lib/boat_profile.py"), "--after-start",
+               profile]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    child = os.fork()
+    if child == 0:
+        try:
+            if os.fork() == 0:
+                null = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(null, 0)
+                os.close(null)
+                os.execv(sys.executable, command)
+        except OSError as error:
+            print(f"T3 Boat: the team lead's model is not resolved again after T3 starts: {error}", file=sys.stderr)
+        finally:
+            os._exit(0)
+    os.waitpid(child, 0)
+
+
+def entry():
+    """Run the command line and exit with its status; an error the owner can correct exits with its message."""
     try:
         sys.exit(main())
     except RoleError as error:
@@ -795,3 +966,8 @@ if __name__ == "__main__":
         sys.exit(f"T3 Boat profile: {error}")
     except (SetupError, ValueError, EOFError, OSError, KeyboardInterrupt) as error:
         sys.exit(f"{error or 'Setup interrupted.'}\nNext: docker exec -it t3-boat t3-boat setup")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    entry()

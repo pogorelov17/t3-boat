@@ -188,10 +188,20 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
                              f"{shown} | {_cell(entry['effort'])} | "
                              f"{assignment['source']} |")
     lines += ["", "An explicit owner request may choose another listed model for one delegation without saving it. "
-              "For a persistent change to future tasks, first show `t3-boat roles`, show the proposed diff, and "
-              "only on explicit owner approval run `t3-boat roles set ROLE ...`. Never persist a model change on "
-              "your own initiative."]
+              + approval_rule(role_models.lead_name(lead_role, package.roles))]
     return "\n".join(lines) + "\n"
+
+
+def approval_rule(lead):
+    """The one rule for every persistent model change, the team lead's included. `lead` is the name that addresses the
+    team lead (role_models.lead_name), or None when no name does."""
+    return ("Every role" + (f", including the team lead (`{lead}`)," if lead else "")
+            + " follows one rule for a persistent model change: "
+            "first show the current assignment and the exact proposed diff (`t3-boat roles`), and only on the "
+            "owner's explicit approval run `t3-boat roles set ROLE --provider PROVIDER (--family FAMILY | --model "
+            "MODEL) --effort EFFORT`, or `t3-boat roles reset ROLE` (`--all` for every override). Never persist a "
+            "model change on your own initiative. A change of the team lead applies to new T3 chats; this chat and "
+            "running workers keep their model.")
 
 
 # Every worker reports the same way, with or without a playbook role, and whatever its guide says.

@@ -19,6 +19,12 @@ cli = SourceFileLoader("t3_boat_runtime", str(ROOT / "bin/t3-boat")).load_module
 worker = SourceFileLoader("boat_worker", str(ROOT / "bin/boat-worker")).load_module()
 
 
+def expected_check(profile):
+    """The lead check setup hands boat-worker verify: the applied lead model and its generation."""
+    with cli.boat_profile.state_lock():
+        return cli.boat_profile.check_digest(cli.boat_profile.lead_check(profile))
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
@@ -130,7 +136,8 @@ class RuntimeTests(unittest.TestCase):
             workspace = Path(self.home.name, "start-here")
             add.assert_called_once_with(workspace, "Start here")
             self.assertEqual(cli.status(profile, cli.PROFILES[profile]), 0)
-            self.assertIn(("boat-worker", "verify", "base"), [c.args for c in run.call_args_list])
+            self.assertIn(("boat-worker", "verify", "base", "--expect", expected_check(profile)),
+                          [c.args for c in run.call_args_list])
             self.assertIn("Repository access deferred", out.getvalue())
         with patch.object(cli, "add_workspace") as add, redirect_stdout(StringIO()):
             cli.register("owner/first", "base")
@@ -173,6 +180,8 @@ class RuntimeTests(unittest.TestCase):
             return ""
         credentials = [{"isDefault": True, "connected": ["claude-subscription", "chatgpt-subscription"]}]
         empty = dict(self.boat_env, selectedRepositories=[])
+        # The container start applies the saved profile; setup's model step, which applies it too, is skipped here.
+        subprocess.run(["python3", str(ROOT / "lib/boat_profile.py"), "codex+claude"], check=True)
         with patch.object(cli, "t3_online", return_value=True), patch.object(cli, "probe", side_effect=probe), \
                 patch.object(cli, "configure"), \
                 patch.object(cli, "logged_in", return_value=True) as auth, patch.object(cli, "run") as run, \
@@ -184,7 +193,7 @@ class RuntimeTests(unittest.TestCase):
         register.assert_called_once_with("owner/example", "base")
         self.assertEqual([call.args for call in run.call_args_list], [
             ("install-claude",), ("boat", "env", "add-repo", "base", "owner/example"),
-            ("boat-worker", "verify", "base", "owner/example")])
+            ("boat-worker", "verify", "base", "owner/example", "--expect", expected_check("codex+claude"))])
 
     def test_check_vm_cleanup_waits_for_the_exact_operation(self):
         def result(status, vm="bx_check"):
@@ -204,6 +213,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_failed_model_reply_or_cleanup_fails_worker_check(self):
         cli.select_profile("codex+claude")
+        subprocess.run(["python3", str(ROOT / "lib/boat_profile.py"), "codex+claude"], check=True)  # Applied.
         for failure in ("reply", "delete"):
             with self.subTest(failure=failure):
                 calls = []
