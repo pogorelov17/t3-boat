@@ -179,8 +179,8 @@ def bind_project(slug, label):
 def lead_model(profile):
     """The effective lead of the saved profile: {provider, model, effort, source, selector}."""
     try:
-        state, *_ = read_profile(profile)
-        return boat_profile.lead_of(profile, state)
+        state, package, _, _ = read_profile(profile)
+        return boat_profile.lead_of(profile, state, package.roles if package else ())
     except (boat_profile.ProfileError, playbook.PlaybookError) as error:  # The message names the file.
         raise ProfileError(str(error)) from None
 
@@ -374,28 +374,6 @@ def choose_model_set(profile, package, current):
         print("Select a listed model set by number or name, or 'none'.")
 
 
-def carry_overrides(profile, current, package):
-    """The owner overrides of the attachment `current` that setup keeps when it attaches `package` (None for no
-    playbook): another release of the same playbook, by path or by name, keeps them. Prints each one it removes."""
-    if not current or not current.get("role_overrides"):
-        return {}
-    same = package is not None and Path(current["path"]) == package.root
-    if package is not None and not same:
-        try:
-            same = playbook.load(current["path"]).name == package.name
-        except playbook.PlaybookError:  # Its folder is gone: the last applied run recorded its name.
-            try:
-                with boat_profile.state_lock():
-                    state, applied = boat_profile.read_applied(profile)
-                same = state.get("playbook") == current and applied["name"] == package.name
-            except boat_profile.ProfileError:
-                same = False
-    kept, notices = role_models.carry_overrides(current["role_overrides"], package, same)
-    for notice in notices:
-        print(f"Model overrides: {notice}.")
-    return kept
-
-
 def choose_playbook(profile, current):
     """Ask whether to attach an external playbook package. Returns (attachment to save, loaded package), or
     (None, None).
@@ -442,7 +420,6 @@ def choose_playbook(profile, current):
                 return None, None
             path = current["path"]
         elif reply.lower() == "none":
-            carry_overrides(profile, current, None)
             return None, None
         elif reply.lower() == "bundled" and bundled:
             path = str(bundled.root)
@@ -479,16 +456,14 @@ def choose_playbook(profile, current):
         lead_role = choose_lead_role(package, current["lead_role"] if same else None)
         model_set = choose_model_set(profile, package, current["model_set"] if same else None)
         attachment = {"path": str(package.root), "model_set": model_set, "lead_role": lead_role}
-        overrides = carry_overrides(profile, current, package)
-        if overrides:
-            attachment["role_overrides"] = overrides
-            for key, row in overrides.items():
-                name = (f"; its name is now {role_models.lead_name(lead_role, package.roles)!r}"
-                        if key == role_models.TEAM_LEAD else "")
-                if name or not same:
-                    print(f"Model overrides: {role_models.describe_override(key, row)} is kept{name}.")
-            if (unused := role_models.unused_override(overrides, lead_role)) is not None:
-                print(f"Model overrides: {unused}.")
+        if same and current.get("role_overrides"):
+            overrides, notices = role_models.carry_overrides(
+                current["role_overrides"], role_models.lead_name(current["lead_role"], package.roles),
+                role_models.lead_name(lead_role, package.roles))
+            for notice in notices:
+                print(f"Model overrides: {notice}.")
+            if overrides:
+                attachment["role_overrides"] = overrides
         return attachment, package
 
 
@@ -674,13 +649,12 @@ def role_context(profile):
 
 def show_roles(profile):
     state, attachment, package, model_set, lead_role = role_context(profile)
-    overrides = attachment.get("role_overrides", {})
-    assignments = role_models.effective(package, model_set, overrides, lead_role)
+    assignments = role_models.effective(package, model_set, attachment.get("role_overrides", {}))
     print(f"Profile: {profile}")
     print(f"Playbook: {package.label(where=False)}")
     print("Role\tInstance\tProvider\tModel selector\tEffort\tSource")
-    lead, source = lead_assignment(state)
-    print(f"{role_models.lead_name(lead_role, package.roles)}\t-\t{lead['provider']}\t{role_models.choice(lead)}\t"
+    lead, source = lead_assignment(state, lead_role, package.roles)
+    print(f"{role_models.lead_label(lead_role, package.roles)}\t-\t{lead['provider']}\t{role_models.choice(lead)}\t"
           f"{lead['effort']}\t{source}")
     for role, assignment in assignments.items():
         if role == lead_role:
@@ -692,14 +666,13 @@ def show_roles(profile):
             print(f"{role}\t{number}\t{row['provider']}\t{kind}:{row[kind]}\t{row['effort']}\t"
                   f"{assignment['source']}")
     try:
-        effective = boat_profile.lead_of(profile, state)
+        effective = boat_profile.lead_of(profile, state, package.roles)
         print(f"Lead model of new T3 chats: {exact_text(effective)} ({effective['source']})")
     except boat_profile.ProfileError as error:
         print(f"Lead model of new T3 chats: not resolved: {error}")
-    if role_models.lead_name(lead_role, package.roles) == role_models.TEAM_LEAD:
-        print(f"`{role_models.TEAM_LEAD}` names the T3 team lead; `lead` names the worker role lead of {package.name}.")
-    if (unused := role_models.unused_override(overrides, lead_role)) is not None:
-        print(f"Note: {unused}.")
+    if role_models.lead_name(lead_role, package.roles) is None:
+        print(f"`lead` names the worker role lead of {package.name}; the {role_models.TEAM_LEAD}, which follows no "
+              "role, keeps the setup lead model. Rerunning setup gives the team lead the role lead.")
     return 0
 
 
@@ -728,9 +701,9 @@ def live_catalog(profile):
 VM_CHECK = "docker exec -it t3-boat t3-boat setup"
 
 
-def lead_assignment(state):
+def lead_assignment(state, lead_role, roles):
     """The team lead's saved selector and its source: the owner override, else the setup baseline."""
-    override = role_models.lead_override(state.get("playbook"))
+    override = role_models.lead_override(state.get("playbook"), roles)
     if override is not None:
         return override, role_models.OVERRIDE
     return state[PARENT], role_models.BASELINE
@@ -741,9 +714,9 @@ def assignments(state, package, model_set, lead_role):
     rows = {role: (", ".join(role_models.selector(entry) for entry in assignment["entries"]) or "team lead chooses")
             + f" ({assignment['source']})"
             for role, assignment in role_models.effective(
-                package, model_set, state["playbook"].get("role_overrides", {}), lead_role).items()}
-    lead, source = lead_assignment(state)
-    rows[role_models.lead_name(lead_role, package.roles)] = f"{role_models.selector(lead)} ({source})"
+                package, model_set, state["playbook"].get("role_overrides", {})).items()}
+    lead, source = lead_assignment(state, lead_role, package.roles)
+    rows[role_models.lead_label(lead_role, package.roles)] = f"{role_models.selector(lead)} ({source})"
     return rows
 
 
@@ -785,9 +758,8 @@ def set_role(profile, role, provider, family, model, effort):
     state, attachment, package, model_set, lead_role = role_context(profile)
     row = {"provider": provider, "effort": effort, ("family" if family else "model"): family or model}
     overrides = dict(attachment.get("role_overrides", {}))
+    overrides[role] = row
     try:
-        key = role_models.override_key(package, role, lead_role)
-        overrides[key] = row
         role_models.check_overrides(package, overrides, boat_profile.PROVIDERS[profile], lead_role)
     except ValueError as error:
         raise RoleError(str(error)) from None
@@ -800,7 +772,7 @@ def set_role(profile, role, provider, family, model, effort):
     apply_roles(profile, state, updated, (package, model_set, lead_role), available)
     print("Currently resolves to " + role_models.selector(exact) + ".")
     print("Applied to future workers"
-          + (" and new T3 chats" if key == role_models.TEAM_LEAD else "")
+          + (" and new T3 chats" if role == role_models.lead_name(lead_role, package.roles) else "")
           + ". Running workers and existing chats were not changed; no image rebuild or container restart was needed.")
     return 0
 
@@ -814,12 +786,10 @@ def reset_roles(profile, role=None, all_roles=False):
         changed = sorted(overrides)
         overrides.clear()
     else:
-        try:
-            key = role_models.override_key(package, role, lead_role)
-        except ValueError as error:
-            raise RoleError(str(error)) from None
-        changed = [key] if key in overrides else []
-        overrides.pop(key, None)
+        if role not in package.roles and role != role_models.lead_name(lead_role, package.roles):
+            raise RoleError(f"{role!r} {role_models.not_a_role(package, lead_role)}")
+        changed = [role] if role in overrides else []
+        overrides.pop(role, None)
     updated = json.loads(json.dumps(state))
     new_attachment = dict(attachment)
     if overrides:
@@ -828,14 +798,14 @@ def reset_roles(profile, role=None, all_roles=False):
         new_attachment.pop("role_overrides", None)
     updated["playbook"] = new_attachment
     apply_roles(profile, state, updated, (package, model_set, lead_role))
-    print("Reset owner overrides: " + (", ".join(
-        role_models.override_label(package, key, lead_role) for key in changed) or "none were set"))
-    workers = [key for key in changed if key not in (role_models.TEAM_LEAD, lead_role)]
+    print("Reset owner overrides: " + (", ".join(changed) if changed else "none were set"))
+    lead = role_models.lead_name(lead_role, package.roles)
+    workers = [name for name in changed if name != lead]
     lines = []
     if workers:
         lines.append(f"Future {', '.join(workers)} workers inherit the selected model set, or the team lead's choice "
                      "where it assigns none.")
-    remaining = role_models.lead_override(new_attachment)
+    remaining = role_models.lead_override(new_attachment, package.roles)
     if remaining is not None:
         lines.append(f"New T3 chats keep the team lead's owner override {role_models.selector(remaining)}.")
     else:

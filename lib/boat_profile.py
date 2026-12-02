@@ -5,16 +5,15 @@ A profile file, `profiles/PROFILE.json`, holds everything setup chose for that p
 
     {"lead": {"provider": ..., "model": ..., "effort": ...},
      "playbook": null | {"path": "/absolute/package/dir", "model_set": null | "NAME", "lead_role": null | "ROLE",
-                          "role_overrides": {"ROLE" | "@lead": {"provider": ..., "family" | "model": ...,
-                                                                "effort": ...}}},
+                          "role_overrides": {"ROLE": {"provider": ..., "family" | "model": ..., "effort": ...}}},
      "vm_lifetime": {"renew_before_expiry": ..., "extend_by": ..., "max_lifetime": ...}}  (optional, each key too)
 
 `lead` is the setup baseline of the team lead's model. `playbook` is the optional external package attached in
 setup: its directory, the model set chosen for this profile, and the package role whose guide the T3 team lead
 follows, plus optional owner-approved model overrides (`t3-boat roles set`) for future role workers and for the team
-lead, whose override is saved as `@lead` (lib/role_models.py). The effective lead, the lead's override or else the
-baseline, is the model of new T3 chats and the model every Boat worker opens with; a model family is resolved here,
-against the live T3 catalog, when the profile is prepared. `vm_lifetime` optionally
+lead, which is addressed by its role, or `lead` without one (lib/role_models.py). The effective lead, the lead's
+override or else the baseline, is the model of new T3 chats and the model every Boat worker opens with; a model
+family is resolved here, against the live T3 catalog, when the profile is prepared. `vm_lifetime` optionally
 overrides how long native worker VMs are renewed (lib/vm_lifetime.py); its values are checked when a worker starts.
 Setup writes the file in one atomic step, and every generated file (T3 settings, instructions, skills) is derived
 from it, so a container start can always regenerate them.
@@ -380,15 +379,16 @@ def recorded_lead(name, home=None):
     return record.get("lead") if isinstance(record, dict) else None
 
 
-def lead_of(name, state, available=None, home=None):
-    """The effective lead of a checked profile `state`: {provider, model, effort, source, selector}.
+def lead_of(name, state, roles, available=None, home=None):
+    """The effective lead of a checked profile `state`, whose attached playbook has `roles`:
+    {provider, model, effort, source, selector}.
 
     A family override is resolved in `available`, the live catalog; without one, the resolution the last applied run
     recorded for the same override is kept. Raises ProfileError when the lead's family cannot be resolved.
     """
     try:
-        return role_models.effective_lead(state[PARENT], role_models.lead_override(state.get("playbook")), available,
-                                          None if available is not None else recorded_lead(name, home))
+        return role_models.effective_lead(state[PARENT], role_models.lead_override(state.get("playbook"), roles),
+                                          available, None if available is not None else recorded_lead(name, home))
     except ValueError as error:
         raise ProfileError(f"the team lead's owner override {error}") from None
 
@@ -516,10 +516,11 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
                                    "`docker exec t3-boat t3-boat status` name the file")
     lead = None
     if state is not None:
-        override = role_models.lead_override(state.get("playbook"))
+        roles = package.roles if package else ()
+        override = role_models.lead_override(state.get("playbook"), roles)
         available = catalog() if catalog is not None and override is not None and "family" in override else None
         try:
-            lead = lead_of(name, state, available, home)
+            lead = lead_of(name, state, roles, available, home)
         except ProfileError as error:
             if warn is None:
                 raise
@@ -589,8 +590,8 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
                         "\n".join(["## Lead model", "",
                                    "The model of new T3 chats and the model every Boat worker opens with:", "",
                                    "| Row | Provider | Model | Option | Source |", "| --- | --- | --- | --- | --- |",
-                                   f"| {role_models.lead_name(lead_role, package.roles if package else ())} | "
-                                   f"{lead['provider']} | {lead['model']} | "
+                                   f"| {role_models.lead_label(lead_role, roles)} | {lead['provider']} | "
+                                   f"{lead['model']} | "
                                    f"{OPTION[lead['provider']]}={lead['effort']} | {source} |"])]
             writes[skill_path] = "\n\n".join(sections) + "\n"
             note = (
@@ -622,7 +623,7 @@ def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
         roles = {role: playbook_skills.worker_guide(package, role) for role in package.roles} if package else None
         writes[record] = json.dumps({"profile": state, "lead": lead, "playbook": package and {
             "name": package.name, "label": package.label(where=False), "roles": roles,
-            "assignments": role_models.effective(package, model_set, overrides, lead_role)}}, indent=2) + "\n"
+            "assignments": role_models.effective(package, model_set, overrides)}}, indent=2) + "\n"
     writes, removals = reconcile(writes, removals)
     for found in kept:
         notices.append(f"kept your own {found}; it has no t3-boat marker, so it is used in place of the "
@@ -722,10 +723,11 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
     if state is None:
         return None
     try:
-        check_attachment(name, state.get("playbook"))
+        package, _, _ = check_attachment(name, state.get("playbook"))
     except playbook.PlaybookError:
         return None  # The profile is not applied; the container start logged why.
-    override = role_models.lead_override(state.get("playbook"))
+    roles = package.roles if package else ()
+    override = role_models.lead_override(state.get("playbook"), roles)
     if override is None or "family" not in override:
         return None
     deadline = time.monotonic() + wait
@@ -736,7 +738,7 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
                     "model the last applied run resolved, if any (t3-boat status shows it)")
         time.sleep(poll)
     try:
-        resolved = role_models.exact(lead_of(name, state, available))
+        resolved = role_models.exact(lead_of(name, state, roles, available))
         with state_lock():
             unchanged = applied_lead(name) == resolved
         if unchanged:
