@@ -648,7 +648,8 @@ class SetupHarness(LeadHarness):
             return next(replies)
 
         with patch("builtins.input", answer), redirect_stdout(output), redirect_stderr(io.StringIO()), \
-                patch.object(model_picker, "catalog", return_value=catalog):
+                patch.object(model_picker, "catalog", **({"return_value": catalog} if isinstance(catalog, dict)
+                                                         else {"side_effect": catalog})):
             cli.setup(self.profile, cli.PROFILES[self.profile])
         return output.getvalue(), shown
 
@@ -1249,6 +1250,204 @@ class StartupResolutionTests(LeadHarness):
             line = boat_profile.resolve_after_start(self.profile, wait=10, poll=0.1)
         self.assertIn("is now claudeAgent / claude-opus-5-6 / effort=high", line)
         self.assertEqual(self.selection()["model"], "claude-opus-5-6")
+
+
+class LateResponseTests(SetupHarness):
+    """A model list that T3 was asked for before another change was applied, and that arrives after it. It must not
+    undo that change. Models are never compared by version: a model that T3 really withdrew is still replaced."""
+
+    OLD = {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"}
+    NEW = {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"}
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        self.listed, self.asked, self.lines, self.thread = CATALOG, [], [], None
+        self.waiting, self.release = threading.Event(), threading.Event()
+
+    def live_catalog(self, provider):
+        """What T3 lists when it is asked; the answer to the first request arrives only after `release`."""
+        answer = {provider: self.listed[provider]}
+        self.asked.append(provider)
+        if len(self.asked) == 1:
+            self.waiting.set()
+            self.assertTrue(self.release.wait(60))
+        return answer
+
+    def start(self, listed):
+        """A container start whose first request T3 answers with `listed`, late."""
+        self.listed = listed
+        patcher = patch.object(boat_profile, "live_catalog", self.live_catalog)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.thread = threading.Thread(target=lambda: self.lines.append(
+            boat_profile.resolve_after_start(self.profile, wait=30, poll=0.01)))
+        self.thread.start()
+        self.addCleanup(self.arrive)
+        self.assertTrue(self.waiting.wait(60))
+
+    def arrive(self):
+        self.release.set()
+        self.thread.join(60)
+        self.assertFalse(self.thread.is_alive())
+
+    def in_use(self):
+        """The lead model in T3's settings, the applied record, a worker without a role, and what a check covers."""
+        selection = self.selection()
+        return [{"provider": selection["instanceId"], "model": selection["model"],
+                 "effort": selection["options"][0]["value"]},
+                role_models.exact(self.record()["lead"]), worker.worker_plan()[0], self.check()["lead"]]
+
+    def assert_lead(self, lead, generation, receipt):
+        self.assertEqual(self.in_use(), [lead] * 4)
+        self.assertIn(f"| lead | codex | {lead['model']} |", self.skill())
+        self.assertIn(f"codex / {lead['model']} / reasoningEffort=high", self.instructions(".codex/AGENTS.md"))
+        self.assertEqual(self.check()["generation"], generation)
+        self.assertIn(f"[{receipt}] work: last successful VM check", self.status())
+
+    def assert_probed(self, lead):
+        [probe] = [probe for probe in self.probes if "codex exec" in probe]
+        self.assertIn("--model " + lead["model"] + " -c", probe)
+
+    def test_a_start_response_that_arrives_between_setup_and_its_vm_check_does_not_undo_setup(self):
+        generation = self.check()["generation"]
+        self.start(CATALOG)
+        self.listed = NEWER
+        vm_check = cli.vm_check
+
+        def late(*args):
+            self.arrive()
+            return vm_check(*args)
+
+        with patch.object(cli, "vm_check", late):
+            shown = self.setup_again("", catalog=NEWER)[1]
+        self.assertIn("Lead model after you accept: codex / gpt-6.3-astra / high", shown[0])
+        self.assert_probed(self.NEW)
+        self.assert_lead(self.NEW, generation + 1, "ok")
+        self.assertEqual(self.asked, ["codex", "codex"])  # The late answer was dropped and T3 was asked again.
+        self.assertIn("gpt-6.3-astra / reasoningEffort=high is current", self.lines[0])
+
+    def test_a_start_response_that_arrives_after_setups_vm_check_does_not_undo_setup(self):
+        generation = self.check()["generation"]
+        self.start(CATALOG)
+        self.listed = NEWER
+        self.setup_again("", catalog=NEWER)
+        self.assert_probed(self.NEW)
+        self.assert_lead(self.NEW, generation + 1, "ok")
+        self.arrive()
+        self.assert_lead(self.NEW, generation + 1, "ok")
+
+    def test_a_late_response_does_not_undo_a_setup_that_confirmed_the_lead_already_in_use(self):
+        boat_profile.prepare(self.profile, available=NEWER)
+        generation = self.check()["generation"]
+        self.start(CATALOG)  # T3 lists the newer model again only after this answer.
+        self.listed = NEWER
+        self.setup_again("", catalog=NEWER)
+        self.assert_lead(self.NEW, generation, "ok")  # The lead did not change, so neither did its generation.
+        self.arrive()
+        self.assert_lead(self.NEW, generation, "ok")
+
+    def test_a_model_withdrawn_after_setup_is_replaced_when_the_late_response_is_asked_for_again(self):
+        generation = self.check()["generation"]
+        self.start(CATALOG)
+        self.setup_again("", catalog=NEWER)
+        self.assert_lead(self.NEW, generation + 1, "ok")
+        self.listed = CATALOG  # T3 withdrew the newer model.
+        self.arrive()
+        self.assertEqual(len(self.asked), 2)
+        self.assert_lead(self.OLD, generation + 2, "missing")
+        self.assertIn("is now codex / gpt-6.2-astra", self.lines[0])
+
+    def test_a_model_withdrawn_before_a_later_start_is_replaced(self):
+        self.setup_again("", catalog=NEWER)
+        generation = self.check()["generation"]
+        self.assert_lead(self.NEW, generation, "ok")
+        self.start(CATALOG)
+        self.arrive()
+        self.assertEqual(len(self.asked), 1)
+        self.assert_lead(self.OLD, generation + 1, "missing")
+
+    def test_a_late_response_that_nothing_overtook_is_applied(self):
+        generation = self.check()["generation"]
+        self.check_vm()
+        self.start(NEWER)
+        self.arrive()
+        self.assertEqual(len(self.asked), 1)
+        self.assert_lead(self.NEW, generation + 1, "missing")
+
+    def test_a_late_response_for_an_earlier_override_changes_nothing(self):
+        changes = {"exact model": ("set", "lead", "--provider", "codex", "--model", "gpt-6.2-sol", "--effort", "high"),
+                   "reset": ("reset", "lead")}
+        for case, argv in changes.items():
+            with self.subTest(case=case):
+                self.configure()
+                self.assertEqual(self.roles(*ASTRA)[0], 0)
+                self.asked.clear()
+                self.waiting.clear()
+                self.release.clear()
+                self.lines.clear()
+                self.start(NEWER)
+                self.assertEqual(self.roles(*argv)[0], 0)
+                self.check_vm()
+                before, checked = self.files(), self.check()
+                self.arrive()
+                self.assertEqual((self.files(), self.check(), self.lines), (before, checked, [None]))
+                self.assertIn("[ok] work: last successful VM check", self.status())
+
+    def test_a_late_response_for_a_profile_that_is_no_longer_selected_changes_nothing(self):
+        self.configure("codex-only")
+        self.configure("codex+claude")
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        self.start(NEWER)
+        boat_profile.select_profile("codex-only")
+        with redirect_stderr(io.StringIO()):
+            boat_profile.prepare("codex-only")
+        before = self.files()
+        self.arrive()
+        self.assertEqual(self.files(), before)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_late_response_for_a_profile_deselected_without_an_apply_changes_nothing(self):
+        self.start(NEWER)
+        boat_profile.select_profile("codex-only")  # As setup saves it before the restart it asks for.
+        before = self.files()
+        self.arrive()
+        self.assertEqual(self.files(), before)
+
+    def test_a_list_that_a_role_change_read_before_a_start_moved_the_lead_does_not_move_it_back(self):
+        boat_profile.prepare(self.profile, available=CATALOG)
+        answers = iter((CATALOG, NEWER))
+
+        def catalog(profile):
+            answer = next(answers)
+            if answer is CATALOG:  # The start applies the newer model while this answer is on its way.
+                boat_profile.prepare(self.profile, available=NEWER)
+            return answer
+
+        output = io.StringIO()
+        with patch.object(cli, "catalog", catalog), redirect_stdout(output):
+            cli.set_role(self.profile, "builder", "codex", "luna", None, "low")
+        self.assertEqual(self.in_use(), [self.NEW] * 4)
+        self.assertEqual(self.state()["playbook"]["role_overrides"]["builder"]["family"], "luna")
+
+    def test_a_list_that_setup_read_before_a_start_moved_the_lead_is_read_and_shown_again(self):
+        generation = self.check()["generation"]
+        lists = iter((CATALOG, NEWER))
+        accept, done = boat_profile.prepare, []
+
+        def overtaken(name, *args, **options):
+            if not done:  # The start applies the newer model just before the owner's accept is applied.
+                done.append(True)
+                accept(name, available=NEWER)
+            return accept(name, *args, **options)
+
+        with patch.object(model_picker, "prepare", overtaken):
+            output, shown = self.setup_again("", "", catalog=lists)
+        self.assertEqual(len(shown), 2)
+        self.assertIn("Lead model after you accept: codex / gpt-6.2-astra / high", shown[0])
+        self.assertIn("Lead model after you accept: codex / gpt-6.3-astra / high", shown[1])
+        self.assert_probed(self.NEW)
+        self.assert_lead(self.NEW, generation + 1, "ok")
 
 
 class ServePortTests(SetupHarness):

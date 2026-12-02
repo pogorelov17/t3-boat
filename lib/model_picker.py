@@ -1,6 +1,7 @@
 """Select the lead model: the model of the T3 chats and the model every Boat worker opens with."""
 import role_models
-from boat_profile import PARENT, PROVIDERS, ProfileError, check_attachment, lead_of, prepare, read_state
+from boat_profile import (ANY_RUN, PARENT, PROVIDERS, ProfileError, StaleCatalog, check_attachment, last_run, lead_of,
+                          prepare, read_state)
 from model_catalog import catalog
 from role_models import resolve, stable_version  # noqa: F401  (also used through this module by boat-worker)
 
@@ -60,6 +61,18 @@ def lead_after_accept(profile, state, roles, available):
             "this setup's VM check use it, not the baseline.")
 
 
+def listed(profile):
+    """The selectable models of the profile's providers, with their efforts; at least one provider lists some."""
+    discovered = catalog(profile)
+    available = {
+        provider: {model: efforts for model, efforts in discovered.get(provider, {}).items() if efforts}
+        for provider in PROVIDERS[profile]
+    }
+    if not any(available.values()):
+        raise ValueError("No models with supported effort levels were discovered. Check the provider login and rerun setup.")
+    return available
+
+
 def configure(profile, attachment, package=None):
     """Pick the lead model for `profile` and save it together with the playbook `attachment` (or None).
 
@@ -77,14 +90,8 @@ def configure(profile, attachment, package=None):
         raise ValueError(f"Unknown profile {profile!r}")
     loaded = check_attachment(profile, attachment, package)
     package, model_set, lead_role = loaded
-    discovered = catalog(profile)
-    available = {
-        provider: {model: efforts for model, efforts in discovered.get(provider, {}).items() if efforts}
-        for provider in PROVIDERS[profile]
-    }
+    run, available = last_run(profile), listed(profile)
     providers = [provider for provider, models in available.items() if models]
-    if not providers:
-        raise ValueError("No models with supported effort levels were discovered. Check the provider login and rerun setup.")
     state = read_state(profile, missing=None)
     row = dict(state[PARENT]) if state else None
     suggested, source = suggestion(package, model_set, lead_role, available)
@@ -93,7 +100,9 @@ def configure(profile, attachment, package=None):
     if row is None and suggested:
         row = dict(suggested)
     roles = package.roles if package else ()
-    overridden = role_models.lead_override(attachment, roles) is not None
+    override = role_models.lead_override(attachment, roles)
+    overridden = override is not None
+    family = overridden and "family" in override
     if overridden:
         label, accept = "lead baseline (not used while the owner override is set)", "accept the baseline"
         print("The team lead has an owner override. Here you choose only its baseline, the model used once "
@@ -122,8 +131,18 @@ def configure(profile, attachment, package=None):
             chosen = {PARENT: row, "playbook": attachment}
             if state and "vm_lifetime" in state:  # The owner's own setting; setup does not ask for it.
                 chosen["vm_lifetime"] = state["vm_lifetime"]
-            prepare(profile, chosen, loaded=loaded, available=available)
-            return row
+            try:
+                # Only a family override takes its model from the list; any other lead is the owner's exact choice.
+                prepare(profile, chosen, loaded=loaded, available=available, run=run if family else ANY_RUN)
+                return row
+            except StaleCatalog:
+                print("Another change was applied while you chose, so nothing was saved yet. T3's models are read "
+                      "again; check the lead model below.")
+            run, available = last_run(profile), listed(profile)
+            providers = [provider for provider, models in available.items() if models]
+            suggested, _ = suggestion(package, model_set, lead_role, available)
+            editing = not usable(row, available)
+            continue
         if action == "refresh" and hint:
             row = dict(suggested)
         elif action in ("edit", "1", PARENT):

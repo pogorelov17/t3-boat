@@ -737,12 +737,12 @@ def applied_check(profile):
         return None
 
 
-def apply_roles(profile, state, updated, loaded, available=None):
+def apply_roles(profile, state, updated, loaded, available=None, run=boat_profile.ANY_RUN):
     """Prepare `updated`, then show each changed role's assignment before and after, and, when the effective lead
     changed (a new generation, boat_profile.next_ledger), the new T3 chats' model and the VM check to rerun."""
     package, model_set, lead_role = loaded
     before, check_before = assignments(state, *loaded), applied_check(profile)
-    boat_profile.prepare(profile, updated, loaded=loaded, available=available)
+    boat_profile.prepare(profile, updated, loaded=loaded, available=available, run=run)
     after, check_after = assignments(updated, *loaded), applied_check(profile)
     for role, row in after.items():
         if before[role] != row:
@@ -790,13 +790,19 @@ def set_role(profile, role, provider, family, model, effort):
         role_models.check_overrides(package, overrides, boat_profile.PROVIDERS[profile], lead_role)
     except ValueError as error:
         raise RoleError(str(error)) from None
-    available = live_catalog(profile)
-    exact = role_models.resolve_row(row, available)
-    if exact is None:
-        raise RoleError(role_models.unresolved(row))
     updated = json.loads(json.dumps(state))
     updated["playbook"] = dict(attachment, role_overrides=overrides)
-    apply_roles(profile, state, updated, (package, model_set, lead_role), available)
+    while True:
+        run = boat_profile.last_run(profile)
+        available = live_catalog(profile)
+        exact = role_models.resolve_row(row, available)
+        if exact is None:
+            raise RoleError(role_models.unresolved(row))
+        try:
+            apply_roles(profile, state, updated, (package, model_set, lead_role), available, run)
+            break
+        except boat_profile.StaleCatalog:
+            pass  # A container start applied its own list meanwhile: ask T3 again.
     print("Currently resolves to " + role_models.selector(exact) + ".")
     print("Applied to future workers"
           + (" and new T3 chats" if role == role_models.lead_name(lead_role, package.roles) else "")

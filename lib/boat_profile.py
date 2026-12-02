@@ -30,6 +30,12 @@ starting with a short note in place of the instructions, and no Boat skill, guid
 `.boat-checks/PROFILE/lead.json`, the VM check ledger, holds the effective lead the last complete run applied and a
 generation that grows by one whenever that lead changes; a VM check is recorded for one lead and generation
 (lead_check), so any later change of the lead, even back to the checked model, asks for a new check.
+
+`.boat-checks/run` names the last run that applied a saved choice or a model list. T3's model list is read without the
+state lock, so a newer change can be applied before the list arrives. The reader therefore notes the last run, the
+selected profile and the saved profile before it asks (last_run), and the list is used only if they are all still the
+same; otherwise T3 is asked again (StaleCatalog).
+Model versions are never compared, so a model that T3 withdrew is replaced, also by an older one.
 """
 import fcntl
 import json
@@ -38,6 +44,7 @@ import re
 import stat
 import sys
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -66,6 +73,15 @@ VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_/-]*")
 
 class ProfileError(ValueError):
     """A problem with a file the user can repair; reported as one line."""
+
+
+class StaleCatalog(ProfileError):
+    """After T3 was asked for the model list, another change was applied or another profile was selected. Nothing was
+    written; ask T3 again."""
+
+    def __init__(self):
+        super().__init__("another change was applied while T3's model list was read, so nothing was changed; run the "
+                         "command again")
 
 
 def write(target, content):
@@ -348,6 +364,22 @@ def lead_check(name, home=None):
         raise ProfileError(f"{ledger_path(name, home)} does not match the applied lead model; restart the container "
                            "or rerun t3-boat setup")
     return ledger
+
+
+def run_path(home=None):
+    return Path(home or Path.home()) / ".boat-checks/run"
+
+
+def last_run(name, home=None):
+    """What a model list that T3 is asked for now depends on: the last run, the selected profile and the saved profile
+    `name`, each as bytes or None. Read it before asking T3 for a list that prepare() will use."""
+    found = []
+    for path in (run_path(home), selection_path(home), profile_path(name, home)):
+        try:
+            found.append(playbook.read_regular(path))
+        except OSError:
+            found.append(None)
+    return tuple(found)
 
 
 def check_digest(check):
@@ -642,7 +674,10 @@ def applied(name):
     return not removals and all(p.is_file() and p.read_bytes() == data.encode() for p, data in writes.items())
 
 
-def prepare(name=None, state=None, loaded=None, available=None):
+ANY_RUN = object()  # Use the given model list, whatever was applied since it was read.
+
+
+def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
     """Write the saved choices (when setup passes `state`) and regenerate every file derived from them.
 
     The applied record is removed before anything changes. The profile file is then written in one atomic step:
@@ -653,6 +688,8 @@ def prepare(name=None, state=None, loaded=None, available=None):
     `loaded` is what check_attachment returned for `state`, when the caller already read the package.
     `available` is the live model catalog the caller already read, of some or all providers; the catalog of a
     provider it lacks is read from the running T3, and only for a family override of the team lead.
+    `run` is what last_run returned before T3 was asked for `available`. If it has changed since, nothing is written
+    and StaleCatalog is raised.
     """
     if name is not None:
         check_profile_name(name)
@@ -660,13 +697,20 @@ def prepare(name=None, state=None, loaded=None, available=None):
         raise ProfileError("an unconfigured installation cannot have profile state")
     home = Path.home()
     with state_lock(home):
+        if run is not ANY_RUN and last_run(name, home) != run:
+            raise StaleCatalog
         if state is not None:
             check_state(name, state)
             loaded = loaded or check_attachment(name, state.get("playbook"))
+        used = []
+
+        def catalog(provider):
+            used.append(available if provider in (available or {}) else live_catalog(provider))
+            return used[-1]
+
         writes, removals, notices = plan(name, state, loaded=loaded, warn=None if state else
                                          lambda message: print(f"T3 Boat: {message}.", file=sys.stderr),
-                                         catalog=lambda provider: available if provider in (available or {})
-                                         else live_catalog(provider))
+                                         catalog=catalog)
         record = applied_path(name, home) if name is not None else None
         if record is not None and record in removals:
             removals.remove(record)
@@ -681,6 +725,10 @@ def prepare(name=None, state=None, loaded=None, available=None):
                 raise ProfileError(f"{record}: cannot be removed: {error.strerror or error}") from None
         if state is not None:
             write(profile_path(name, home), json.dumps(state, indent=2) + "\n")
+        if state is not None or any(found is not None for found in used):
+            # Before the generated files, so an interrupted run also outdates the lists that were asked for before it.
+            # A container start that reads no list changes no choice, and repeating it changes no file.
+            write(run_path(home), uuid.uuid4().hex + "\n")
         for path, data in writes.items():
             write(path, data)
         playbook_skills.remove(removals)
@@ -720,43 +768,54 @@ def resolve_after_start(name, wait=START_WAIT, poll=1.0):
     override's provider (no other provider matters), then prepares the saved profile with that catalog, under the
     state lock like set, reset and setup: the T3 settings (which T3 reloads when the file changes), the skill, the
     instructions, the applied record and the VM check ledger then all name the same model, which new T3 chats use.
-    Nothing watches the catalog afterwards. Returns a line for the container log, or None when the profile has no
-    family override of the team lead to resolve.
+    If another change was applied before T3's answer arrived, the answer is dropped and T3 is asked again, for the
+    profile and override that are saved by then. Nothing watches the catalog afterwards. Returns a line for the
+    container log, or None when the profile is no longer selected or has no family override of the team lead to
+    resolve.
     """
-    state = read_state(name, missing=None)
-    if state is None:
-        return None
-    try:
-        package, _, _ = check_attachment(name, state.get("playbook"))
-    except playbook.PlaybookError:
-        return None  # The profile is not applied; the container start logged why.
-    roles = package.roles if package else ()
-    override = role_models.lead_override(state.get("playbook"), roles)
-    if override is None or "family" not in override:
-        return None
     deadline = time.monotonic() + wait
-    while (available := live_catalog(override["provider"])) is None:
-        if time.monotonic() >= deadline:
-            return (f"T3 served no selectable {override['provider']} models within {wait:g} seconds of the container "
-                    f"start, so the team lead's owner override {role_models.selector(override)} was not resolved "
-                    "again; new T3 chats keep the model the last applied run resolved, if any (t3-boat status shows "
-                    "it)")
-        time.sleep(poll)
-    try:
-        resolved = role_models.exact(lead_of(name, state, roles, available))
-        with state_lock():
-            unchanged = applied_lead(name) == resolved
-        if unchanged:
-            return f"the team lead's model {lead_cell(resolved)} is current in the live T3 catalog"
-    except ProfileError:
-        pass  # Not applied yet, or not resolvable: prepare applies it, or logs why it cannot.
-    prepare(name, available=available)
-    try:
-        with state_lock():
-            lead = applied_lead(name)
-    except ProfileError:
-        return "the team lead's model was not applied after T3 started; the line above names the reason"
-    return f"the team lead's model of new T3 chats is now {lead_cell(lead)}, resolved in the live T3 catalog"
+    while True:
+        run = last_run(name)  # Before everything that is read here: a change after this makes prepare refuse.
+        if read_selection(missing=None) != name:
+            return None  # Setup selected another profile, which the restart it asks for applies.
+        state = read_state(name, missing=None)
+        if state is None:
+            return None
+        try:
+            package, _, _ = check_attachment(name, state.get("playbook"))
+        except playbook.PlaybookError:
+            return None  # The profile is not applied; the container start logged why.
+        roles = package.roles if package else ()
+        override = role_models.lead_override(state.get("playbook"), roles)
+        if override is None or "family" not in override:
+            return None
+        available = live_catalog(override["provider"])
+        if available is None:
+            if time.monotonic() >= deadline:
+                return (f"T3 served no selectable {override['provider']} models within {wait:g} seconds of the "
+                        f"container start, so the team lead's owner override {role_models.selector(override)} was not "
+                        "resolved again; new T3 chats keep the model the last applied run resolved, if any (t3-boat "
+                        "status shows it)")
+            time.sleep(poll)
+            continue
+        try:
+            resolved = role_models.exact(lead_of(name, state, roles, available))
+            with state_lock():
+                unchanged = last_run(name) == run and applied_lead(name) == resolved
+            if unchanged:
+                return f"the team lead's model {lead_cell(resolved)} is current in the live T3 catalog"
+        except ProfileError:
+            pass  # Not applied yet, or not resolvable: prepare applies it, or logs why it cannot.
+        try:
+            prepare(name, available=available, run=run)
+        except StaleCatalog:
+            continue
+        try:
+            with state_lock():
+                lead = applied_lead(name)
+        except ProfileError:
+            return "the team lead's model was not applied after T3 started; the line above names the reason"
+        return f"the team lead's model of new T3 chats is now {lead_cell(lead)}, resolved in the live T3 catalog"
 
 
 if __name__ == "__main__":
