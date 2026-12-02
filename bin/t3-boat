@@ -2,7 +2,9 @@
 """Run and provision the persistent T3 coordinator."""
 import argparse
 import fcntl
+import functools
 import hashlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -750,6 +752,29 @@ def apply_roles(profile, state, updated, loaded, available=None):
               f"{VM_CHECK}")
 
 
+@contextmanager
+def setup_lock():
+    """Let one setup or role change run at a time, so that each starts from what the one before it saved."""
+    with (Path.home() / ".boat-setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def role_change(command):
+    """Run a role change under the setup lock, from reading the saved profile until the change is applied, so that it
+    never overwrites another role's change that runs at the same time with what it read earlier."""
+    @functools.wraps(command)
+    def locked(profile, *args, **options):
+        with setup_lock():
+            selected = read_selection(missing=None)
+            if selected != profile:
+                raise RoleError(f"setup selected the provider profile {selected} while this command waited, so "
+                                "nothing was changed; check `t3-boat roles` and run the command again")
+            return command(profile, *args, **options)
+    return locked
+
+
+@role_change
 def set_role(profile, role, provider, family, model, effort):
     if not role or not provider or not effort or bool(family) == bool(model):
         raise RoleError("usage: t3-boat roles set ROLE --provider PROVIDER (--family FAMILY | --model MODEL) "
@@ -777,6 +802,7 @@ def set_role(profile, role, provider, family, model, effort):
     return 0
 
 
+@role_change
 def reset_roles(profile, role=None, all_roles=False):
     if bool(role) == bool(all_roles):
         raise RoleError("usage: t3-boat roles reset ROLE | t3-boat roles reset --all")
@@ -879,17 +905,12 @@ def main():
         if profile is None and not args.owner_approved:
             owner_input_required()
             return 2
-        with (Path.home() / ".boat-setup.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with setup_lock():
             setup(restart_after_selection=True)
         profile = read_selection()
     if args.command == "roles":
         if profile is None:
             raise RoleError("select provider subscriptions with t3-boat setup first")
-        if args.roles_action in ("set", "reset"):
-            with (Path.home() / ".boat-setup.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                return roles_command(profile, args)
         return roles_command(profile, args)
     if profile is None:
         return unconfigured_status()

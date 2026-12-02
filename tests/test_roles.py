@@ -593,6 +593,156 @@ class SetupCheckRaceTests(LeadHarness):
         self.assertIn("[ok] work: last successful VM check", self.status())
 
 
+# One `t3-boat roles ...` command in its own process. It says when it starts to wait for the lock that commands share,
+# and, with a `gate` file name, when it has read the profile; it then goes on only once that file exists.
+COMMAND = """
+import fcntl, sys, time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+source, marks, gate, available, *argv = sys.argv[1:]
+import json
+cli = SourceFileLoader("t3_boat_command", source).load_module()
+marks, lock = Path(marks), fcntl.flock
+
+def flock(file, operation):
+    if Path(file.name).name == ".boat-setup.lock":
+        marks.with_suffix(".waits").touch()
+    return lock(file, operation)
+
+def pause():
+    if gate:
+        marks.with_suffix(".reads").touch()
+        while not Path(gate).exists():
+            time.sleep(0.02)
+
+def catalog(profile):
+    pause()
+    return json.loads(available)
+
+def check(profile, attachment, *rest, check=cli.boat_profile.check_attachment):
+    result = check(profile, attachment, *rest)
+    if "reset" in argv:  # A reset reads no catalog: pause it right after it read the profile.
+        pause()
+    return result
+
+fcntl.flock, cli.catalog, cli.boat_profile.check_attachment = flock, catalog, check
+sys.argv = ["t3-boat", "roles", *argv]
+cli.entry()
+"""
+
+
+class ConcurrentChangeTests(LeadHarness):
+    """Role changes that run at the same time, each in its own process, as the owner and the team lead run them."""
+
+    LEAD = {"provider": "codex", "family": "astra", "effort": "high"}
+    BUILDER = {"provider": "codex", "family": "luna", "effort": "low"}
+    SET = {"lead": ("set", "lead", "--provider", "codex", "--family", "astra", "--effort", "high"),
+           "builder": ("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low")}
+
+    def start(self, name, *argv, gate=""):
+        process = subprocess.Popen(
+            [sys.executable, "-c", COMMAND, str(ROOT / "bin/t3-boat"), str(self.home / name), str(gate),
+             json.dumps(self.available), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.communicate()))
+        return process
+
+    def wait(self, ready, what):
+        deadline = time.monotonic() + 60
+        while not ready():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.02)
+
+    def together(self, first, second):
+        """Run `first` until it has read the profile, start `second`, and let `first` go on only once `second` waits
+        for it (or has finished, when nothing makes it wait). Both must succeed."""
+        gate = self.home / "gate"
+        for name in ("gate", "first.reads", "first.waits", "second.waits"):
+            (self.home / name).unlink(missing_ok=True)
+        one = self.start("first", *first, gate=gate)
+        self.wait((self.home / "first.reads").exists, "the first command did not read the profile")
+        two = self.start("second", *second)
+        self.wait(lambda: (self.home / "second.waits").exists() or two.poll() is not None,
+                  "the second command neither waited nor finished")
+        gate.touch()
+        for process in (one, two):
+            output, error = process.communicate(timeout=60)
+            self.assertEqual((process.returncode, error), (0, ""), output)
+
+    def overrides(self):
+        return self.state()["playbook"].get("role_overrides", {})
+
+    def assert_applied(self, lead, builder):
+        """The saved overrides, and every file generated from them, name both roles' models."""
+        self.assertEqual(self.overrides(), {role: row for role, row in (("lead", lead), ("builder", builder)) if row})
+        self.assertEqual(self.record()["profile"], self.state())
+        self.assertEqual(self.record()["playbook"]["assignments"]["builder"]["entries"],
+                         [builder or {"provider": "codex", "family": "sol", "effort": "medium"}])
+        self.assertEqual(self.selection()["model"], "gpt-6.2-astra" if lead else BASELINE["model"])
+        self.assertTrue(boat_profile.applied(self.profile))
+
+    def test_changes_of_two_roles_at_the_same_time_are_both_saved(self):
+        for order in (("lead", "builder"), ("builder", "lead")):
+            with self.subTest(order=order):
+                self.configure()
+                self.together(self.SET[order[0]], self.SET[order[1]])
+                self.assert_applied(self.LEAD, self.BUILDER)
+
+    def test_a_set_and_a_reset_of_two_roles_at_the_same_time_are_both_saved(self):
+        for first, second in ((self.SET["lead"], ("reset", "builder")), (("reset", "builder"), self.SET["lead"])):
+            with self.subTest(first=first):
+                self.configure()
+                self.roles(*self.SET["builder"])
+                self.together(first, second)
+                self.assert_applied(self.LEAD, None)
+
+    def test_direct_calls_at_the_same_time_are_both_saved(self):
+        self.configure()
+        reading, go = threading.Event(), threading.Event()
+
+        def catalog(profile):
+            if threading.current_thread().name == "lead":
+                reading.set()
+                go.wait(60)
+            return self.available
+
+        arguments = {"lead": ("lead", "codex", "astra", None, "high"), "builder": ("builder", "codex", "luna", None, "low")}
+        waits, lock = threading.Event(), cli.fcntl.flock
+
+        def flock(file, operation):
+            if threading.current_thread().name == "builder" and Path(file.name).name == ".boat-setup.lock":
+                waits.set()
+            return lock(file, operation)
+
+        with patch.object(cli, "catalog", catalog), patch.object(cli.fcntl, "flock", flock), \
+                redirect_stdout(io.StringIO()):
+            threads = [threading.Thread(target=cli.set_role, args=(self.profile, *arguments[name]), name=name)
+                       for name in ("lead", "builder")]
+            threads[0].start()
+            self.assertTrue(reading.wait(60))
+            threads[1].start()
+            self.wait(lambda: waits.is_set() or not threads[1].is_alive(), "the second change did not run")
+            go.set()
+            for thread in threads:
+                thread.join(60)
+        self.assert_applied(self.LEAD, self.BUILDER)
+
+    def test_a_change_that_waited_while_setup_selected_another_profile_changes_nothing(self):
+        self.configure("codex+claude")
+        self.configure("codex-only")  # Each profile is saved; this one is selected.
+        with (self.home / ".boat-setup.lock").open("a") as setup:
+            cli.fcntl.flock(setup, cli.fcntl.LOCK_EX)
+            change = self.start("second", *self.SET["builder"])
+            self.wait((self.home / "second.waits").exists, "the command did not wait for setup")
+            boat_profile.select_profile("codex+claude")
+            boat_profile.prepare("codex+claude")
+            before = self.files()
+        output, error = change.communicate(timeout=60)
+        self.assertEqual(change.returncode, 1, output)
+        self.assertIn("T3 Boat roles: setup selected the provider profile codex+claude while this command waited", error)
+        self.assertEqual({k: v for k, v in self.files().items() if not k.startswith("second.")},
+                         {k: v for k, v in before.items() if not k.startswith("second.")})
+
+
 class LeadNameCollisionTests(LeadHarness):
     """A team lead that follows no role, in a playbook with a worker role named `lead`: `lead` keeps addressing that
     worker role and its saved override, and the team lead keeps its setup baseline."""
