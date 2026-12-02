@@ -1,37 +1,7 @@
 """Select the lead model: the model of the T3 chats and the model every Boat worker opens with."""
-import re
-
 from boat_profile import PARENT, PROVIDERS, check_attachment, prepare, read_state
 from model_catalog import catalog
-
-
-def stable_version(provider, family, model):
-    """Order stable family members by release version, then by snapshot date."""
-    date = re.search(r"-(\d{8}|\d{4}-\d{2}-\d{2})$", model)
-    release = model[:date.start()] if date else model
-    family = re.escape(family)
-    if provider == "codex":
-        match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-" + family, release)
-    else:
-        version = r"(\d+(?:[.-]\d+)*)"
-        match = re.fullmatch("claude-" + family + "-" + version, release)
-        if not match:
-            match = re.fullmatch("claude-" + version + "-" + family, release)
-    if match:
-        return tuple(map(int, re.split("[.-]", match[1]))), date[1].replace("-", "") if date else ""
-    return None
-
-
-def resolve(entry, available):
-    """The newest stable release of a package entry's family that supports its effort, or None."""
-    matches = []
-    for model, efforts in available.get(entry["provider"], {}).items():
-        version = stable_version(entry["provider"], entry["family"], model)
-        if version is not None and entry["effort"] in efforts:
-            matches.append((version, model))
-    if not matches:
-        return None
-    return {"provider": entry["provider"], "model": max(matches)[1], "effort": entry["effort"]}
+from role_models import resolve, stable_version  # noqa: F401  (also used through this module by boat-worker)
 
 
 def suggestion(package, model_set, lead_role, available):
@@ -124,7 +94,7 @@ def configure(profile, attachment, package=None):
             chosen = {PARENT: row, "playbook": attachment}
             if state and "vm_lifetime" in state:  # The owner's own setting; setup does not ask for it.
                 chosen["vm_lifetime"] = state["vm_lifetime"]
-            prepare(profile, chosen, loaded=loaded)
+            prepare(profile, chosen, loaded=loaded, available=available)
             return row
         if action == "refresh" and hint:
             row = dict(suggested)

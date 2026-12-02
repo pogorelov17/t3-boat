@@ -8,18 +8,24 @@ A profile file, `profiles/PROFILE.json`, holds everything setup chose for that p
                           "role_overrides": {"ROLE": {"provider": ..., "family" | "model": ..., "effort": ...}}},
      "vm_lifetime": {"renew_before_expiry": ..., "extend_by": ..., "max_lifetime": ...}}  (optional, each key too)
 
-`lead` is the model of the T3 chats (the team lead) and the model every Boat worker opens with. `playbook` is
-the optional external package attached in setup: its directory, the model set chosen for this profile, and the
-package role whose guide the T3 team lead follows, plus optional owner-approved model overrides for future role
-workers. `vm_lifetime` optionally overrides how long native worker VMs are renewed (lib/vm_lifetime.py); its values
-are checked when a worker starts. Setup writes the file in one atomic step, and every generated file (T3 settings, instructions, skills) is
-derived from it, so a container start can always regenerate them.
+`lead` is the setup baseline of the team lead's model. `playbook` is the optional external package attached in
+setup: its directory, the model set chosen for this profile, and the package role whose guide the T3 team lead
+follows, plus optional owner-approved model overrides (`t3-boat roles set`) for future role workers and for the team
+lead, which is addressed by its role, or `lead` without one (lib/role_models.py). The effective lead, the lead's
+override or else the baseline, is the model of new T3 chats and the model every Boat worker opens with; a model
+family is resolved here, against the live T3 catalog, when the profile is prepared. `vm_lifetime` optionally
+overrides how long native worker VMs are renewed (lib/vm_lifetime.py); its values are checked when a worker starts.
+Setup writes the file in one atomic step, and every generated file (T3 settings, instructions, skills) is derived
+from it, so a container start can always regenerate them.
 
 The package is read once per run, in full, and everything is generated from that one read. The last file written,
 `profiles/PROFILE.applied.json`, records the saved choice it was generated from and each role's worker guide, so
 `boat-worker` starts workers from exactly what the team lead's skills describe, even after the owner edits the
-package directory. A profile that cannot be applied, because setup has not run or the package cannot be read,
-leaves T3 starting with a short note in place of the instructions, and no Boat skill, guides or applied record.
+package directory, and the exact effective lead model it resolved. A container start prepares the profile before T3
+serves its catalog: it then keeps the lead model the last applied run resolved for the same override. A profile that
+cannot be applied, because setup has not run, the package cannot be read or the lead's family override cannot be
+resolved, leaves T3 starting with a short note in place of the instructions, and no Boat skill, guides or applied
+record.
 """
 import fcntl
 import json
@@ -286,6 +292,47 @@ def read_applied(name):
     return state, record["playbook"]
 
 
+def live_catalog(name):
+    """The live model catalog of the local T3, or None while T3 does not serve it, as at a container start, which
+    prepares the profile before T3 starts."""
+    import urllib.request
+    from boat_run import t3_port  # These modules read this one's constants.
+    from model_catalog import catalog
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{t3_port()}/.well-known/t3/environment", timeout=3):
+            pass
+        return catalog(name)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def recorded_lead(name, home=None):
+    """The effective lead the last applied run recorded, or None."""
+    try:
+        record = saved(applied_path(name, home), missing=None)
+    except ProfileError:
+        return None
+    return record.get("lead") if isinstance(record, dict) else None
+
+
+def lead_of(name, state, available=None, home=None):
+    """The effective lead of a checked profile `state`: {provider, model, effort, source, selector}.
+
+    A family override is resolved in `available`, the live catalog; without one, the resolution the last applied run
+    recorded for the same override is kept. Raises ProfileError when the lead's family cannot be resolved.
+    """
+    try:
+        return role_models.effective_lead(state[PARENT], role_models.lead_override(state.get("playbook")),
+                                          available, None if available is not None else recorded_lead(name, home))
+    except ValueError as error:
+        raise ProfileError(f"the team lead's owner override {error}") from None
+
+
+def lead_cell(lead):
+    """How the effective lead is shown: provider / model / option=effort."""
+    return f"{lead['provider']} / {lead['model']} / {OPTION[lead['provider']]}={lead['effort']}"
+
+
 def instructions(path, content):
     previous = read_owned(path)
     if previous.count(BEGIN) != previous.count(END) or previous.count(BEGIN) > 1:
@@ -370,13 +417,14 @@ def disabled_note(name, reason):
             "fixes it. Planning conversation is fine.")
 
 
-def plan(name=None, state=None, warn=None, loaded=None):
+def plan(name=None, state=None, warn=None, loaded=None, catalog=None):
     """Compute every file generated for profile `name` from `state` (by default, the saved one).
 
     Returns (writes, removals, notices). Nothing is written. `loaded` is the (package, model set, lead role) that
     check_attachment already returned for `state`, so the package is read only once. A saved package that cannot be
     read is reported through `warn` and leaves the profile unapplied, so T3 still starts and setup can attach it
-    again.
+    again; so does a team lead's family override that cannot be resolved. `catalog` returns the live model catalog
+    (or None) and is called only for a family override of the lead; without it, the last applied resolution is kept.
     """
     if name is not None:
         check_profile_name(name)
@@ -401,6 +449,19 @@ def plan(name=None, state=None, warn=None, loaded=None):
             # otherwise put a marker line inside the managed block and break the next start.
             state, reason = None, ("its attached playbook cannot be read; the container log and "
                                    "`docker exec t3-boat t3-boat status` name the file")
+    lead = None
+    if state is not None:
+        override = role_models.lead_override(state.get("playbook"))
+        available = catalog() if catalog is not None and override is not None and "family" in override else None
+        try:
+            lead = lead_of(name, state, available, home)
+        except ProfileError as error:
+            if warn is None:
+                raise
+            warn(f"{error}. T3 starts without the {name} profile until T3 serves that model or the owner changes "
+                 "or resets the override (`t3-boat roles`)")
+            state, reason = None, ("the team lead's model override cannot be resolved; the container log and "
+                                   "`docker exec t3-boat t3-boat status` name it")
     enabled = PROVIDERS[name] if name is not None else ()
     if state is not None:
         # The Boat skill holds the workflow the lead is told to follow; a file the owner put at its path is kept,
@@ -429,7 +490,6 @@ def plan(name=None, state=None, warn=None, loaded=None):
     if state is None:
         settings.pop("defaultModelSelection", None)
     else:
-        lead = state[PARENT]
         settings["defaultModelSelection"] = {
             "instanceId": lead["provider"], "model": lead["model"],
             "options": [{"id": OPTION[lead["provider"]], "value": lead["effort"]}],
@@ -457,15 +517,15 @@ def plan(name=None, state=None, warn=None, loaded=None):
             override = base / "AGENTS.override.md"
             if provider == "codex" and override.is_file() and override.stat().st_size:
                 raise ProfileError(f"{override} masks the required global profile")
-            lead = state[PARENT]
+            source = lead["source"] + (f" ({role_models.choice(lead['selector'])})" if lead["selector"] else "")
             sections = [base_skill,
                         playbook_skills.section(base, package, model_set, lead_role, installed, overrides).rstrip()
                         if package else generic,
                         "\n".join(["## Lead model", "",
-                                   "The model of this chat and the model every Boat worker opens with:", "",
-                                   "| Row | Provider | Model | Option |", "| --- | --- | --- | --- |",
-                                   f"| lead | {lead['provider']} | {lead['model']} | "
-                                   f"{OPTION[lead['provider']]}={lead['effort']} |"])]
+                                   "The model of new T3 chats and the model every Boat worker opens with:", "",
+                                   "| Row | Provider | Model | Option | Source |", "| --- | --- | --- | --- | --- |",
+                                   f"| {role_models.lead_name(lead_role)} | {lead['provider']} | {lead['model']} | "
+                                   f"{OPTION[lead['provider']]}={lead['effort']} | {source} |"])]
             writes[skill_path] = "\n\n".join(sections) + "\n"
             note = (
                 f"The active T3 Boat profile is `{name}`. You are the T3 team lead. "
@@ -474,7 +534,8 @@ def plan(name=None, state=None, warn=None, loaded=None):
                 "starting a VM; targeted web fact checks are fine here. Before any project source inspection, edits, "
                 "project commands, tests, installs, clones or extended research, load and follow "
                 f"{skill_path} automatically. Keep source on Boat. Post compact, factual updates in the parent. "
-                "Never change models silently."
+                "Never change models silently. The lead model of new T3 chats is "
+                f"{lead_cell(lead)} ({lead['source']})."
             )
             writes[target] = instructions(target, note + playbook_skills.lead_note(base, package, lead_role, installed))
         elif target.exists():
@@ -493,7 +554,7 @@ def plan(name=None, state=None, warn=None, loaded=None):
             removals.insert(0, record)  # Removed first, so no worker starts from the earlier choice.
     elif state is not None:
         roles = {role: playbook_skills.worker_guide(package, role) for role in package.roles} if package else None
-        writes[record] = json.dumps({"profile": state, "playbook": package and {
+        writes[record] = json.dumps({"profile": state, "lead": lead, "playbook": package and {
             "name": package.name, "label": package.label(where=False), "roles": roles,
             "assignments": role_models.effective(package, model_set, overrides)}}, indent=2) + "\n"
     writes, removals = reconcile(writes, removals)
@@ -512,7 +573,7 @@ def applied(name):
     return not removals and all(p.is_file() and p.read_bytes() == data.encode() for p, data in writes.items())
 
 
-def prepare(name=None, state=None, loaded=None):
+def prepare(name=None, state=None, loaded=None, available=None):
     """Write the saved choices (when setup passes `state`) and regenerate every file derived from them.
 
     The applied record is removed before anything changes. The profile file is then written in one atomic step:
@@ -521,6 +582,8 @@ def prepare(name=None, state=None, loaded=None):
     boat-worker refuses to start a worker and t3-boat status reports the profile as not applied until the next
     container start or setup regenerates every file.
     `loaded` is what check_attachment returned for `state`, when the caller already read the package.
+    `available` is the live model catalog the caller already read; otherwise it is read from the running T3, and
+    only for a family override of the team lead.
     """
     if name is not None:
         check_profile_name(name)
@@ -532,7 +595,8 @@ def prepare(name=None, state=None, loaded=None):
             check_state(name, state)
             loaded = loaded or check_attachment(name, state.get("playbook"))
         writes, removals, notices = plan(name, state, loaded=loaded, warn=None if state else
-                                         lambda message: print(f"T3 Boat: {message}.", file=sys.stderr))
+                                         lambda message: print(f"T3 Boat: {message}.", file=sys.stderr),
+                                         catalog=lambda: available if available is not None else live_catalog(name))
         record = applied_path(name, home) if name is not None else None
         if record is not None and record in removals:
             removals.remove(record)

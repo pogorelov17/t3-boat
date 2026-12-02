@@ -22,7 +22,7 @@ import playbook_pin
 import role_models
 from boat_profile import PARENT, read_profile, read_selection, read_state, select_profile, write
 from model_catalog import catalog
-from model_picker import configure, resolve
+from model_picker import configure
 
 # The provider subscriptions of each profile, with the names used for sign-in and Boat subscriptions.
 PROFILES = {name: tuple("claude" if p == "claudeAgent" else p for p in providers)
@@ -176,9 +176,10 @@ def bind_project(slug, label):
     print(f"Registered {slug} in T3 at {workspace}.")
 
 
-def parent_role(profile):
+def lead_model(profile):
+    """The effective lead of the saved profile: {provider, model, effort, source, selector}."""
     try:
-        return read_profile(profile)[0][PARENT]
+        return boat_profile.lead_of(profile, read_profile(profile)[0])
     except (boat_profile.ProfileError, playbook.PlaybookError) as error:  # The message names the file.
         raise ProfileError(str(error)) from None
 
@@ -197,11 +198,12 @@ def read_receipt(profile, slug):
 
 
 def check_signature(profile, env, credential):
-    """What a VM check covered: the lead model it probed and the environment, or None for a profile that cannot
-    be applied, which no check covers. The attached playbook does not change what the check covers."""
+    """What a VM check covered: the effective lead model it probed and the environment, or None for a profile that
+    cannot be applied, which no check covers. Only the attached playbook's override of the lead changes what the
+    check covers; a lead without one is the setup baseline, as before."""
     try:
-        config = [read_profile(profile)[0][PARENT], env["id"], env.get("version"), credential]
-    except (boat_profile.ProfileError, playbook.PlaybookError):
+        config = [role_models.exact(lead_model(profile)), env["id"], env.get("version"), credential]
+    except ProfileError:
         return None
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
@@ -517,7 +519,8 @@ def status(profile, providers):
     try:
         state = read_state(profile, missing=None)
         print("Playbook: " + describe(state and state.get("playbook")))
-        lead = parent_role(profile)
+        lead = lead_model(profile)
+        print(f"Lead model: {lead['provider']} / {lead['model']} / {lead['effort']} ({lead['source']})")
         t3_home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
         settings = json.loads((t3_home / "userdata/settings.json").read_text())
         selection = settings.get("defaultModelSelection", {})
@@ -604,9 +607,9 @@ def show_roles(profile):
     print(f"Profile: {profile}")
     print(f"Playbook: {package.label(where=False)}")
     print("Role\tInstance\tProvider\tModel selector\tEffort\tSource")
-    lead = state[PARENT]
-    print(f"{lead_role or 'T3 team lead'}\t-\t{lead['provider']}\tmodel:{lead['model']}\t"
-          f"{lead['effort']}\tprofile lead model")
+    lead, source = lead_assignment(state, lead_role)
+    print(f"{role_models.lead_name(lead_role)}\t-\t{lead['provider']}\t{role_models.choice(lead)}\t"
+          f"{lead['effort']}\t{source}")
     for role, assignment in assignments.items():
         if role == lead_role:
             continue
@@ -616,6 +619,11 @@ def show_roles(profile):
             kind = "model" if "model" in row else "family"
             print(f"{role}\t{number}\t{row['provider']}\t{kind}:{row[kind]}\t{row['effort']}\t"
                   f"{assignment['source']}")
+    try:
+        effective = boat_profile.lead_of(profile, state)
+        print(f"Lead model of new T3 chats: {exact_text(effective)} ({effective['source']})")
+    except boat_profile.ProfileError as error:
+        print(f"Lead model of new T3 chats: not resolved: {error}")
     return 0
 
 
@@ -633,20 +641,62 @@ def show_models(profile, provider=None):
     return 0
 
 
-def resolved_assignment(row, available):
-    """Resolve or validate one override/base assignment against the live local catalog."""
-    provider = row["provider"]
-    if "model" in row:
-        return dict(row) if row["effort"] in available.get(provider, {}).get(row["model"], []) else None
-    return resolve(row, available)
-
-
 def live_catalog(profile):
     """Load the live provider catalog and keep a catalog problem inside the roles command's error contract."""
     try:
         return catalog(profile)
     except ValueError as error:
         raise RoleError(str(error)) from None
+
+
+VM_CHECK = "docker exec -it t3-boat t3-boat setup"
+
+
+def lead_assignment(state, lead_role):
+    """The team lead's saved selector and its source: the owner override, else the setup baseline."""
+    override = role_models.lead_override(state.get("playbook"))
+    if override is not None:
+        return override, role_models.OVERRIDE
+    return state[PARENT], role_models.BASELINE
+
+
+def assignments(state, package, model_set, lead_role):
+    """Every role's selectors and source as one line each, the team lead's included, for set and reset output."""
+    rows = {role: (", ".join(role_models.selector(entry) for entry in assignment["entries"]) or "team lead chooses")
+            + f" ({assignment['source']})"
+            for role, assignment in role_models.effective(
+                package, model_set, state["playbook"].get("role_overrides", {})).items()}
+    lead, source = lead_assignment(state, lead_role)
+    rows[role_models.lead_name(lead_role)] = f"{role_models.selector(lead)} ({source})"
+    return rows
+
+
+def exact_text(lead):
+    return " / ".join(lead[key] for key in role_models.EXACT)
+
+
+def effective_lead(profile, state):
+    try:
+        return role_models.exact(boat_profile.lead_of(profile, state))
+    except boat_profile.ProfileError:
+        return None
+
+
+def apply_roles(profile, state, updated, loaded, available=None):
+    """Prepare `updated`, then show each changed role's assignment before and after, and, when the exact effective
+    lead changed, the new T3 chats' model and the VM check to rerun."""
+    package, model_set, lead_role = loaded
+    before, lead_before = assignments(state, *loaded), effective_lead(profile, state)
+    boat_profile.prepare(profile, updated, loaded=loaded, available=available)
+    after, lead_after = assignments(updated, *loaded), effective_lead(profile, updated)
+    for role, row in after.items():
+        if before[role] != row:
+            print(f"{role}: {before[role]} -> {row}")
+    if lead_after != lead_before:
+        print(f"Lead model of new T3 chats: {exact_text(lead_before) if lead_before else 'not resolved'} -> "
+              f"{exact_text(lead_after)}. Existing chats keep their model.")
+        print(f"The last VM check covered the earlier lead model, so t3-boat status reports it missing; rerun it: "
+              f"{VM_CHECK}")
 
 
 def set_role(profile, role, provider, family, model, effort):
@@ -663,17 +713,15 @@ def set_role(profile, role, provider, family, model, effort):
     except ValueError as error:
         raise RoleError(str(error)) from None
     available = live_catalog(profile)
-    exact = resolved_assignment(row, available)
+    exact = role_models.resolve_row(row, available)
     if exact is None:
-        raise RoleError(f"{role_models.selector(row)} does not resolve to a currently selectable model and effort")
-    previous = role_models.effective(package, model_set, attachment.get("role_overrides", {}))[role]
-    before = ", ".join(role_models.selector(entry) for entry in previous["entries"]) or "team lead chooses"
+        raise RoleError(role_models.unresolved(row))
     updated = json.loads(json.dumps(state))
     updated["playbook"] = dict(attachment, role_overrides=overrides)
-    boat_profile.prepare(profile, updated, loaded=(package, model_set, lead_role))
-    print(f"{role}: {before} -> {role_models.selector(row)} (owner override)")
+    apply_roles(profile, state, updated, (package, model_set, lead_role), available)
     print("Currently resolves to " + role_models.selector(exact) + ".")
-    print("Applied to future workers. Running workers were not changed; no image rebuild or container restart was needed.")
+    print("Applied to future workers" + (" and new T3 chats" if role == role_models.lead_name(lead_role) else "")
+          + ". Running workers and existing chats were not changed; no image rebuild or container restart was needed.")
     return 0
 
 
@@ -686,10 +734,9 @@ def reset_roles(profile, role=None, all_roles=False):
         changed = sorted(overrides)
         overrides.clear()
     else:
-        if role not in package.roles:
-            raise RoleError(f"{role!r} is not a role of {package.name}")
-        if role == lead_role:
-            raise RoleError(f"the {role!r} role is the T3 team lead; change its model with t3-boat setup")
+        if role not in package.roles and role != role_models.lead_name(lead_role):
+            raise RoleError(f"{role!r} is not a role of {package.name} or the T3 team lead "
+                            f"{role_models.lead_name(lead_role)!r}")
         changed = [role] if role in overrides else []
         overrides.pop(role, None)
     updated = json.loads(json.dumps(state))
@@ -699,9 +746,10 @@ def reset_roles(profile, role=None, all_roles=False):
     else:
         new_attachment.pop("role_overrides", None)
     updated["playbook"] = new_attachment
-    boat_profile.prepare(profile, updated, loaded=(package, model_set, lead_role))
+    apply_roles(profile, state, updated, (package, model_set, lead_role))
     print("Reset owner overrides: " + (", ".join(changed) if changed else "none were set"))
-    print("Future workers inherit the selected model set; running workers were not changed.")
+    print("Future workers inherit the selected model set and new T3 chats the setup lead model; running workers "
+          "and existing chats were not changed.")
     return 0
 
 
@@ -784,8 +832,8 @@ def main():
     return status(profile, PROFILES[profile])
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
+def entry():
+    """Run the command line and exit with its status; an error the owner can correct exits with its message."""
     try:
         sys.exit(main())
     except RoleError as error:
@@ -795,3 +843,8 @@ if __name__ == "__main__":
         sys.exit(f"T3 Boat profile: {error}")
     except (SetupError, ValueError, EOFError, OSError, KeyboardInterrupt) as error:
         sys.exit(f"{error or 'Setup interrupted.'}\nNext: docker exec -it t3-boat t3-boat setup")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    entry()
