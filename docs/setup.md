@@ -67,7 +67,7 @@ Setup asks, in this order:
 1. **Provider subscriptions:** answer `yes` or `no` separately for Codex with ChatGPT and Claude Code with Claude. A fresh setup accepts no default and stops if both answers are `no`.
 2. **Sign in** to each selected provider. Valid sessions are reused.
 3. **Playbook:** press **Enter** for a generic worker, or enter your explicit choice from [Choose a playbook](#choose-a-playbook-optional). Setup reports an inherited `lead` role and exact provider-matching model set; explicitly choose only an unresolved role or model set when offered.
-4. **Lead model:** the model and reasoning level of your chats, which every worker also opens with. Press **Enter** to accept the one shown, or type `edit` to choose another.
+4. **Lead model:** the model and reasoning level of your chats, which every worker also opens with. Press **Enter** to accept the one shown, or type `edit` to choose another. If the team lead has an owner override (see **Change role models without rebuilding** below), this step changes only the saved baseline; setup also shows the model that new chats use and its VM check tests.
 5. **GitHub repository URL:** enter the project URL you chose, or press **Enter** only if you explicitly chose to defer it and start with an idea in **Start here**.
 6. **Boat:** approve the device login if prompted, select the worker environment you prepared and confirm the repository attachment if prompted.
 

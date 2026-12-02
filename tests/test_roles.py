@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import boat_profile
+import model_picker
 import playbook
 import playbook_skills
 import role_models
@@ -591,6 +592,144 @@ class SetupCheckRaceTests(LeadHarness):
         self.setup_check()  # Rerunning setup checks the model that is applied now.
         self.assertIn("--model gpt-6.3-astra", self.probes[0])
         self.assertIn("[ok] work: last successful VM check", self.status())
+
+
+class SetupWithOverrideTests(LeadHarness):
+    """Rerunning setup while the team lead has an owner override. Setup edits the saved baseline only, so every
+    confirmation must call it that and show the model that new T3 chats, workers without a role and setup's VM check
+    really use. Setup and boat-worker verify run whole; T3, sign-in, Boat and the VM are stand-ins."""
+    LUNA = {"provider": "codex", "model": "gpt-6-luna", "effort": "low"}
+    OPUS = ("set", "lead", "--provider", "claude", "--model", "claude-opus-5-5", "--effort", "high")
+    EDIT = ("edit", "codex", "gpt-6-luna", "")  # Luna lists one effort, so it is not asked.
+
+    def setUp(self):
+        super().setUp()
+        self.configure()
+        self.probes = []
+        fake = SimpleNamespace(run=self.ssh, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+                               CalledProcessError=subprocess.CalledProcessError)
+        for patcher in (patch.object(worker, "subprocess", fake), patch.object(worker, "delete_check_vm"),
+                        patch.object(worker, "provision", side_effect=lambda name, environment: name),
+                        patch.object(cli, "run", self.run_command), patch.object(cli, "add_workspace"),
+                        patch.object(cli, "t3_online", return_value=True), patch.object(cli, "projects", return_value=[]),
+                        patch.object(cli, "logged_in", return_value=True), patch.object(cli, "probe", return_value="ok"),
+                        patch.object(cli, "boat_records", side_effect=lambda command, key:
+                                     [ENV] if key == "environments" else CREDENTIALS)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ssh(self, argv, **options):
+        if "BOAT_OK" in argv[-1]:
+            self.probes.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0)
+
+    def run_command(self, *argv):
+        if argv[0] == "boat-worker":
+            worker.main(list(argv[1:]))
+
+    def setup_again(self, *picker, catalog=CATALOG):
+        """Rerun setup, keeping the playbook and model set and giving `picker` to the lead-model questions. Returns
+        the whole output, and what was shown for each accept-or-edit confirmation since the prompt before it."""
+        replies = iter(("", "", *picker, "", ""))
+        self.probes.clear()
+        output, shown, start = io.StringIO(), [], [0]
+
+        def answer(prompt):
+            print(prompt)
+            text = output.getvalue()
+            if "'edit' to change it" in prompt:
+                shown.append(text[start[0]:])
+            start[0] = len(text)
+            return next(replies)
+
+        with patch("builtins.input", answer), redirect_stdout(output), redirect_stderr(io.StringIO()), \
+                patch.object(model_picker, "catalog", return_value=catalog):
+            cli.setup(self.profile, cli.PROFILES[self.profile])
+        return output.getvalue(), shown
+
+    def assert_shown(self, shown, baselines, lead, source):
+        """Each confirmation names its baseline as such, and `lead` as the model in use and checked."""
+        text = " / ".join(lead[key] for key in role_models.EXACT)
+        self.assertEqual(len(shown), len(baselines), shown)
+        for confirmation, baseline in zip(shown, baselines):
+            self.assertIn("lead baseline (not used while the owner override is set): "
+                          + " / ".join(baseline[key] for key in role_models.EXACT) + "\n", confirmation)
+            self.assertIn(f"Lead model after you accept: {text} ({source}). New T3 chats, workers without a role "
+                          "and this setup's VM check use it, not the baseline.\n", confirmation)
+            self.assertNotIn("\nlead: ", "\n" + confirmation)
+            self.assertNotIn("The lead model is the model of your T3 chats", confirmation)
+
+    def assert_used(self, baseline, lead):
+        """`baseline` is saved; `lead` is what new chats, workers without a role and the VM check use."""
+        self.assertEqual(self.state()["lead"], baseline)
+        self.assertEqual((self.selection()["instanceId"], self.selection()["model"],
+                          self.selection()["options"][0]["value"]), tuple(lead[key] for key in role_models.EXACT))
+        self.assertEqual(worker.worker_plan()[0], lead)
+        self.assertEqual(self.check()["lead"], lead)
+        command = "codex exec" if lead["provider"] == "codex" else "claude -p"
+        probes = [probe for probe in self.probes if command in probe]
+        self.assertEqual(len(probes), 1, self.probes)
+        self.assertIn("--model " + lead["model"], probes[0])
+        self.assertIn(lead["effort"], probes[0])
+        self.assertIn("[ok] work: last successful VM check", self.status())
+
+    def test_accepting_and_editing_the_baseline_show_the_lead_in_use_that_is_then_checked(self):
+        astra = {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"}
+        opus = {"provider": "claudeAgent", "model": "claude-opus-5-5", "effort": "high"}
+        for argv, lead, source in ((ASTRA, astra, "owner override family:astra"),
+                                   (self.OPUS, opus, "owner override model:claude-opus-5-5")):
+            for action, replies, baselines in (("accept", ("",), [BASELINE]),
+                                               ("edit", self.EDIT, [BASELINE, self.LUNA])):
+                with self.subTest(source=source, action=action):
+                    self.configure()
+                    self.assertEqual(self.roles(*argv)[0], 0)
+                    output, shown = self.setup_again(*replies)
+                    self.assert_shown(shown, baselines, lead, source)
+                    self.assertIn(f"subscription reply ({lead['model']} / {lead['effort']})", output)
+                    self.assert_used(baselines[-1], lead)
+
+    def test_a_family_is_shown_as_this_setup_resolves_it(self):
+        newest = {"provider": "codex", "model": "gpt-6.3-astra", "effort": "high"}
+        for action, replies, baselines in (("accept", ("",), [BASELINE]), ("edit", self.EDIT, [BASELINE, self.LUNA])):
+            with self.subTest(action=action):
+                self.configure()
+                self.assertEqual(self.roles(*ASTRA)[0], 0)
+                self.assertEqual(self.record()["lead"]["model"], "gpt-6.2-astra")
+                output, shown = self.setup_again(*replies, catalog=NEWER)
+                self.assert_shown(shown, baselines, newest, "owner override family:astra")
+                self.assertNotIn("gpt-6.2-astra / high", output)
+                self.assert_used(baselines[-1], newest)
+
+    def test_a_family_without_a_listed_release_is_shown_as_unusable_and_accepting_saves_nothing(self):
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        before = self.files()
+        output = io.StringIO()
+        catalog = {"codex": {"gpt-6.2-sol": ["medium"]}, "claudeAgent": {}}
+        replies = iter(("", "", ""))
+
+        def answer(prompt):
+            print(prompt)
+            return next(replies)
+
+        with patch("builtins.input", answer), redirect_stdout(output), redirect_stderr(io.StringIO()), \
+                patch.object(model_picker, "catalog", return_value=catalog), \
+                self.assertRaisesRegex(boat_profile.ProfileError, "codex / family:astra / high does not resolve"):
+            cli.setup(self.profile, cli.PROFILES[self.profile])
+        self.assertIn("Lead model after you accept: none; the team lead's owner override codex / family:astra / high does "
+                      "not resolve to a currently selectable model and effort. Accepting stops setup and saves nothing; "
+                      "change or reset the override with `t3-boat roles` first.", output.getvalue())
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.probes, [])
+
+    def test_without_a_lead_override_setup_still_shows_the_choice_as_the_lead_model(self):
+        self.roles("set", "builder", "--provider", "codex", "--family", "luna", "--effort", "low")  # A worker's only.
+        output, shown = self.setup_again(*self.EDIT)
+        self.assertIn("\nlead: codex / gpt-6.2-sol / medium\n", shown[0])
+        self.assertIn("The lead model is the model of your T3 chats", shown[0])
+        self.assertIn("lead: codex / gpt-6-luna / low\nEnter to accept, 'edit' to change it", shown[1])
+        for text in ("baseline", "Lead model after you accept"):
+            self.assertNotIn(text, output)
+        self.assert_used(self.LUNA, self.LUNA)
 
 
 # One `t3-boat roles ...` command in its own process. It says when it starts to wait for the lock that commands share,

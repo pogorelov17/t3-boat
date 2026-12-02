@@ -1,5 +1,6 @@
 """Select the lead model: the model of the T3 chats and the model every Boat worker opens with."""
-from boat_profile import PARENT, PROVIDERS, check_attachment, prepare, read_state
+import role_models
+from boat_profile import PARENT, PROVIDERS, ProfileError, check_attachment, lead_of, prepare, read_state
 from model_catalog import catalog
 from role_models import resolve, stable_version  # noqa: F401  (also used through this module by boat-worker)
 
@@ -46,8 +47,24 @@ def usable(row, available):
     return bool(row) and row.get("effort") in available.get(row.get("provider"), {}).get(row.get("model"), [])
 
 
+def lead_after_accept(profile, state, roles, available):
+    """What the owner is told about the lead model while `state` has an owner override of the team lead: the model
+    that accepting `state` applies, resolved as prepare() resolves it, in the same catalog."""
+    try:
+        lead = lead_of(profile, state, roles, available)
+    except ProfileError as error:
+        return (f"Lead model after you accept: none; {error}. Accepting stops setup and saves nothing; change or "
+                "reset the override with `t3-boat roles` first.")
+    source = f"{lead['source']} {role_models.choice(lead['selector'])}"
+    return (f"Lead model after you accept: {assignment(lead)} ({source}). New T3 chats, workers without a role and "
+            "this setup's VM check use it, not the baseline.")
+
+
 def configure(profile, attachment, package=None):
     """Pick the lead model for `profile` and save it together with the playbook `attachment` (or None).
+
+    The owner picks the baseline. While the attachment holds an owner override of the team lead, the baseline is
+    not used: every confirmation then says so and shows the lead model that accepting it applies.
 
     `package` is the attachment's package as setup read it and showed it to the owner. The suggestion below and
     every file generated from this choice come from that one read, even when the configured path names another
@@ -75,21 +92,32 @@ def configure(profile, attachment, package=None):
         print(f"Suggested by {source}: " + (assignment(suggested) if suggested else "no listed release supports it"))
     if row is None and suggested:
         row = dict(suggested)
-    print("The lead model is the model of your T3 chats and the model every Boat worker opens with. "
-          "The lead can pick another listed model for each brief.")
+    roles = package.roles if package else ()
+    overridden = role_models.lead_override(attachment, roles) is not None
+    if overridden:
+        label, accept = "lead baseline (not used while the owner override is set)", "accept the baseline"
+        print("The team lead has an owner override. Here you choose only its baseline, the model used once "
+              f"`t3-boat roles reset {role_models.lead_name(attachment['lead_role'], roles)}` removes the override. "
+              "The lead can pick another listed model for each brief.")
+    else:
+        label, accept = "lead", "accept"
+        print("The lead model is the model of your T3 chats and the model every Boat worker opens with. "
+              "The lead can pick another listed model for each brief.")
     editing = not usable(row, available)
     while True:
         if editing:
             if row and not usable(row, available):
-                print(f"lead: {assignment(row)} is not available; choose a model and supported effort.")
+                print(f"{label}: {assignment(row)} is not available; choose a model and supported effort.")
             current = row or {}
             provider = choose("Provider", providers, current.get("provider"))
             model = choose("Model", list(available[provider]), current.get("model"))
             effort = choose("Effort", available[provider][model], current.get("effort"))
             row, editing = {"provider": provider, "model": model, "effort": effort}, False
-        print(f"lead: {assignment(row)}")
+        print(f"{label}: {assignment(row)}")
+        if overridden:
+            print(lead_after_accept(profile, {PARENT: row, "playbook": attachment}, roles, available))
         hint = ", or 'refresh' for the playbook's suggestion" if suggested and suggested != row else ""
-        action = input(f"Enter to accept, 'edit' to change it{hint}: ").strip().lower()
+        action = input(f"Enter to {accept}, 'edit' to change it{hint}: ").strip().lower()
         if not action:
             chosen = {PARENT: row, "playbook": attachment}
             if state and "vm_lifetime" in state:  # The owner's own setting; setup does not ask for it.
