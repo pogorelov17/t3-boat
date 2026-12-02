@@ -1558,6 +1558,56 @@ class LateResponseTests(SetupHarness):
         self.assertIn("rerun it: docker exec -it t3-boat t3-boat setup\n", output)
         self.assert_lead(self.OLD, generation + 2, "missing")
 
+    OTHER = {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+
+    def after_a_start_without_the_family(self, baseline):
+        """A VM check covers 6.2; then a container start finds no model of the lead's family, so the profile is not
+        applied. T3 lists the family again before the owner's next command. Returns the checked generation."""
+        self.configure()
+        self.assertEqual(self.roles(*ASTRA)[0], 0)
+        boat_profile.prepare(self.profile, dict(self.state(), lead=baseline), available=CATALOG)
+        self.check_vm()
+        generation = self.check()["generation"]
+        self.assert_lead(self.OLD, generation, "ok")
+        self.asked.clear()
+        self.waiting.clear()
+        self.release.clear()
+        self.lines.clear()
+        self.start(dict(CATALOG, codex={model: efforts for model, efforts in CATALOG["codex"].items()
+                                        if "astra" not in model}))
+        with redirect_stderr(io.StringIO()):
+            self.arrive()
+        self.assertIn("was not applied after T3 started", self.lines[0])
+        self.assertFalse((self.home / f"profiles/{self.profile}.applied.json").exists())
+        self.assertIn("[missing] work: last successful VM check", self.status())
+        self.listed = CATALOG
+        return generation
+
+    def test_the_checked_lead_applied_again_after_a_start_without_its_family_keeps_the_vm_check(self):
+        for argv in (("reset", "lead"), ASTRA):
+            with self.subTest(argv=argv):
+                generation = self.after_a_start_without_the_family(self.OLD)
+                code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertIn("Lead model of new T3 chats: not resolved -> codex / gpt-6.2-astra / high. "
+                              "Existing chats keep their model.\n", output)
+                self.assertNotIn("VM check", output)
+                self.assertNotIn("rerun it", output)
+                self.assert_lead(self.OLD, generation, "ok")
+
+    def test_another_lead_applied_after_a_start_without_the_family_asks_for_a_new_vm_check(self):
+        other = ("set", "lead", "--provider", "codex", "--model", "gpt-6.2-sol", "--effort", "high")
+        for argv in (("reset", "lead"), other):
+            with self.subTest(argv=argv):
+                generation = self.after_a_start_without_the_family(self.OTHER)
+                code, output, error = self.roles(*argv)
+                self.assertEqual((code, error), (0, ""), output)
+                self.assertIn("Lead model of new T3 chats: not resolved -> codex / gpt-6.2-sol / high. "
+                              "Existing chats keep their model.\n", output)
+                self.assertIn("The last VM check covered the earlier lead model, so t3-boat status reports it missing; "
+                              "rerun it: docker exec -it t3-boat t3-boat setup\n", output)
+                self.assert_lead(self.OTHER, generation + 1, "missing")
+
 
 class ServePortTests(SetupHarness):
     """`t3-boat status` and setup look for T3 on the port `t3-boat serve` uses. The readiness request and the server

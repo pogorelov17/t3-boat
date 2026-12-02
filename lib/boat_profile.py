@@ -691,9 +691,10 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
     `run` is what last_run returned before T3 was asked for `available`. If it has changed since, nothing is written
     and StaleCatalog is raised.
 
-    Returns (before, after), what a VM check covered just before and just after this run: a lead_check, or None for a
-    profile that is not applied. Both are read under the state lock this run holds, so they describe this run's own
-    change of the lead and no other's.
+    Returns (before, after, known): `before` and `after` are what a VM check covered just before and just after this
+    run, a lead_check, or None for a profile that is not applied. `known` is `before`, or for a profile that was not
+    applied the ledger it kept, if any: this run ended an earlier VM check only if `after` differs from it. All are
+    read under the state lock this run holds, so they describe this run's own change of the lead and no other's.
     """
     if name is not None:
         check_profile_name(name)
@@ -711,6 +712,7 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
         if run is not ANY_RUN and last_run(name, home) != run:
             raise StaleCatalog
         check_before = covered()
+        known_before = check_before or (read_ledger(name, home) if name is not None else None)
         if state is not None:
             check_state(name, state)
             loaded = loaded or check_attachment(name, state.get("playbook"))
@@ -767,7 +769,7 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
         check_after = covered()
     for notice in notices:
         print(f"T3 Boat: {notice}.", file=sys.stderr)
-    return check_before, check_after
+    return check_before, check_after, known_before
 
 
 START_WAIT = 300  # Seconds a container start waits for the T3 it started to serve its live catalog.

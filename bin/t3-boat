@@ -729,11 +729,14 @@ def exact_text(lead):
 
 
 def apply_roles(profile, state, updated, loaded, available=None, run=boat_profile.ANY_RUN):
-    """Prepare `updated`, then show each changed role's assignment before and after, and, when the effective lead
-    changed (a new generation, boat_profile.next_ledger), the new T3 chats' model and the VM check to rerun. The lead's
-    change is the one this commit made: a container start may move the lead just before or after it."""
+    """Prepare `updated`, then show each changed role's assignment before and after, the new T3 chats' model when it
+    changed or the profile was not applied before, and the VM check to rerun when the effective lead changed (a new
+    generation, boat_profile.next_ledger). Applying again the lead that the profile had before it became unapplied
+    keeps its VM check. The change is the one this commit made: a container start may move the lead just before or
+    after it."""
     before = assignments(state, *loaded)
-    check_before, check_after = boat_profile.prepare(profile, updated, loaded=loaded, available=available, run=run)
+    check_before, check_after, known = boat_profile.prepare(profile, updated, loaded=loaded, available=available,
+                                                            run=run)
     after = assignments(updated, *loaded)
     for role, row in after.items():
         if before[role] != row:
@@ -741,8 +744,9 @@ def apply_roles(profile, state, updated, loaded, available=None, run=boat_profil
     if check_after is not None and check_after != check_before:
         print(f"Lead model of new T3 chats: {exact_text(check_before['lead']) if check_before else 'not resolved'} "
               f"-> {exact_text(check_after['lead'])}. Existing chats keep their model.")
-        print(f"The last VM check covered the earlier lead model, so t3-boat status reports it missing; rerun it: "
-              f"{VM_CHECK}")
+        if check_after != known:
+            print(f"The last VM check covered the earlier lead model, so t3-boat status reports it missing; rerun it: "
+                  f"{VM_CHECK}")
 
 
 @contextmanager
