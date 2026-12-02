@@ -1,13 +1,14 @@
 """Resolve and validate a playbook's role model assignments and owner overrides, the team lead's included.
 
 The owner overrides of a profile live in its attachment's `role_overrides`, one row per role:
-{"provider", "family" | "model", "effort"}. The T3 team lead is addressed by the playbook role setup chose for it, or
-`lead` when it follows none (lead_name). Its saved setup choice, the profile's `lead` row, is the baseline: the
-effective lead is the lead's override when there is one, else that baseline (effective_lead).
+{"provider", "family" | "model", "effort"}. A worker role's override is saved under the role's name. The T3 team
+lead's is always saved under TEAM_LEAD, which no role can be named, so neither becomes the other when setup gives the
+team lead another role or a playbook release adds or removes a role named `lead`.
 
-A team lead that follows no role while the playbook also has a worker role named `lead` has no name of its own: `lead`
-keeps addressing that worker role and its saved override, as it did before the team lead could be named, and the
-team lead keeps its setup baseline (lead_name returns None, and lead_label shows it as TEAM_LEAD).
+Roles commands address the team lead by lead_name: the playbook role setup chose for it; else `lead`; else, when the
+playbook has a worker role `lead`, TEAM_LEAD. The team lead's saved setup choice, the profile's `lead` row, is the
+baseline: the effective lead is its override when there is one, else that baseline (effective_lead). A worker override
+saved for the role that the team lead now follows stays saved but unused (unused_override).
 """
 import re
 
@@ -16,26 +17,43 @@ VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_/-]*")
 OVERRIDE = "owner override"
 BASELINE = "profile lead model"
 EXACT = ("provider", "model", "effort")
-TEAM_LEAD = "T3 team lead"  # How a team lead without a name is shown; never a role name (playbook.NAME).
+TEAM_LEAD = "@lead"  # The team lead's key in role_overrides; never a role name (playbook.NAME).
 
 
 def lead_name(lead_role, roles):
-    """The name that addresses the T3 team lead in roles commands and overrides: the playbook role setup chose for
-    it, else `lead`. None when it follows no role and `roles`, the playbook's roles, include a worker role `lead`."""
-    if lead_role:
-        return lead_role
-    return None if "lead" in roles else "lead"
+    """The name that addresses the T3 team lead in roles commands: the playbook role setup chose for it, else `lead`,
+    or TEAM_LEAD when `roles`, the playbook's roles, include a worker role `lead`."""
+    return lead_role or (TEAM_LEAD if "lead" in roles else "lead")
 
 
-def lead_label(lead_role, roles):
-    """How the T3 team lead is shown next to the playbook's roles."""
-    return lead_name(lead_role, roles) or TEAM_LEAD
-
-
-def not_a_role(package, lead_role):
-    """The refusal for a role name that is neither a role of `package` nor the T3 team lead's name."""
+def override_key(package, role, lead_role):
+    """The role_overrides key of the override that `role`, a name given to a roles command, addresses."""
     name = lead_name(lead_role, package.roles)
-    return f"is not a role of {package.name}" + (f" or the T3 team lead {name!r}" if name else "")
+    if role == name:
+        return TEAM_LEAD
+    if role not in package.roles:
+        raise ValueError(f"{role!r} is not a role of {package.name} or the T3 team lead {name!r}")
+    return role
+
+
+def override_label(package, key, lead_role):
+    """How the saved override under `key` is named to the owner."""
+    if key == TEAM_LEAD:
+        return lead_name(lead_role, package.roles)
+    return f"{key} (unused worker override)" if key == lead_role else key
+
+
+def describe_override(key, row):
+    """A saved override in a sentence, by whose it is."""
+    return (f"the team lead's owner override {selector(row)}" if key == TEAM_LEAD else
+            f"the owner override {selector(row)} of the worker role {key!r}")
+
+
+def unused_override(overrides, lead_role):
+    """What to tell the owner about a worker override saved for the role the team lead follows, or None."""
+    row = overrides.get(lead_role)
+    return row and (f"{describe_override(lead_role, row)} stays saved but is not used while the T3 team lead follows "
+                    f"{lead_role!r}; t3-boat roles reset --all removes it")
 
 
 def check_overrides(package, overrides, enabled, lead_role=None):
@@ -43,8 +61,10 @@ def check_overrides(package, overrides, enabled, lead_role=None):
     if not isinstance(overrides, dict):
         raise ValueError("role_overrides must be an object")
     for role, row in overrides.items():
-        if role not in package.roles and role != lead_name(lead_role, package.roles):
-            raise ValueError(f"role override {role!r} {not_a_role(package, lead_role)}")
+        if role != TEAM_LEAD and role not in package.roles:
+            raise ValueError(f"role override {role!r} is not a role of {package.name}")
+        if role == TEAM_LEAD:
+            role = lead_name(lead_role, package.roles)  # As the owner addresses it.
         if not isinstance(row, dict):
             raise ValueError(f"role override {role!r} must be an object")
         selector = {"provider", "family", "effort"} if "family" in row else {"provider", "model", "effort"}
@@ -58,14 +78,16 @@ def check_overrides(package, overrides, enabled, lead_role=None):
     return overrides
 
 
-def effective(package, model_set, overrides=None):
-    """Return each role's effective entries and their source, without resolving model families."""
+def effective(package, model_set, overrides=None, lead_role=None):
+    """Return each role's effective entries and their source, without resolving model families. The role the team
+    lead follows takes the team lead's override; every other role its own."""
     overrides = overrides or {}
     base = package.model_set(model_set)["roles"] if model_set else {}
     result = {}
     for role in package.roles:
-        if role in overrides:
-            result[role] = {"entries": [dict(overrides[role])], "source": OVERRIDE}
+        key = TEAM_LEAD if role == lead_role else role
+        if key in overrides:
+            result[role] = {"entries": [dict(overrides[key])], "source": OVERRIDE}
         elif role in base:
             result[role] = {"entries": [dict(row) for row in base[role]], "source": f"model set {model_set}"}
         else:
@@ -129,38 +151,23 @@ def unresolved(row):
     return f"{selector(row)} does not resolve to a currently selectable model and effort"
 
 
-def lead_override(attachment, roles):
-    """The owner override of the T3 team lead in a profile's attachment, whose playbook has `roles`, or None."""
-    if not attachment:
-        return None
-    name = lead_name(attachment.get("lead_role"), roles)
-    return None if name is None else attachment.get("role_overrides", {}).get(name)
+def lead_override(attachment):
+    """The owner override of the T3 team lead in a profile's attachment, or None."""
+    return (attachment or {}).get("role_overrides", {}).get(TEAM_LEAD)
 
 
-def carry_overrides(overrides, old_lead, new_lead):
-    """The owner overrides to keep when setup renames the T3 team lead of the same playbook from `old_lead` to
-    `new_lead` (each a lead_name, None for no name). Returns (overrides, notices).
-
-    The team lead's override follows the team lead to its new name. A worker role's override saved under the new
-    name is dropped and named in a notice instead of silently becoming the team lead's model, and a team lead
-    override that has no name to move to is dropped the same way.
-    """
-    kept = dict(overrides)
-    if old_lead == new_lead:
-        return kept, []
-    notices = []
-    team = kept.pop(old_lead, None) if old_lead is not None else None
-    if new_lead is not None and new_lead in kept:
-        notices.append(f"the owner override {selector(kept.pop(new_lead))} of the worker role {new_lead!r} is "
-                       f"removed: {new_lead!r} now names the T3 team lead, whose model it would otherwise change. "
-                       f"To use it for the team lead, run t3-boat roles set {new_lead} after setup")
-    if team is not None:
-        if new_lead is None:
-            notices.append(f"the team lead's owner override {selector(team)} is removed: the team lead follows no "
-                           "role and the playbook's worker role 'lead' keeps that name")
+def carry_overrides(overrides, package, same):
+    """The owner overrides to keep when setup attaches `package`, and a notice for each one it removes: (overrides,
+    notices). They are kept for another release of the playbook they were set for (`same`), except those of worker
+    roles it no longer has; another playbook, or none (`package` is None), keeps no override."""
+    kept, notices = {}, []
+    for key, row in overrides.items():
+        if same and (key == TEAM_LEAD or key in package.roles):
+            kept[key] = dict(row)
         else:
-            kept[new_lead] = team
-            notices.append(f"the team lead's owner override {selector(team)} is kept under its new name {new_lead!r}")
+            why = (f"{package.name} has no such role" if same else f"it is not known to be set for {package.name}" if package else
+                   "no playbook is attached")
+            notices.append(f"{describe_override(key, row)} is removed: {why}")
     return kept, notices
 
 

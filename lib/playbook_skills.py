@@ -163,7 +163,7 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
         path = skill_path(base, package, role)
         lines.append(f"| {role} | {spec['instances']} | {path if path in installed else 'not installed'} |")
     overrides = overrides or {}
-    assignments = role_models.effective(package, model_set, overrides)
+    assignments = role_models.effective(package, model_set, overrides, lead_role)
     if model_set is None and not overrides:
         lines += ["", "No model set of the package is selected for this profile, so the package assigns no models "
                       "here. Choose each worker's model yourself and name it in the parent update."]
@@ -187,27 +187,26 @@ def section(base, package, model_set, lead_role, installed, overrides=None):
                 lines.append(f"| {_cell(role)} | {number} | {entry['provider']} | "
                              f"{shown} | {_cell(entry['effort'])} | "
                              f"{assignment['source']} |")
+    if (unused := role_models.unused_override(overrides, lead_role)) is not None:
+        lines += ["", f"Note: {unused}."]
     lines += ["", "An explicit owner request may choose another listed model for one delegation without saving it. "
               + approval_rule(role_models.lead_name(lead_role, package.roles))]
     return "\n".join(lines) + "\n"
 
 
 def approval_rule(lead):
-    """The one rule for every persistent model change, the team lead's (addressed as ROLE `lead`) included.
-
-    `lead` is the team lead's name (role_models.lead_name); None when a worker role of the playbook is named `lead`
-    while the team lead follows no role, and `lead` then names that worker role."""
-    named = f"including the team lead (`{lead}`)" if lead else "including the team lead"
-    rule = ("Every role, " + named + ", follows one rule for a persistent model change: "
+    """The one rule for every persistent model change, the team lead's included. `lead` is the team lead's name
+    (role_models.lead_name)."""
+    rule = (f"Every role, including the team lead (`{lead}`), follows one rule for a persistent model change: "
             "first show the current assignment and the exact proposed diff (`t3-boat roles`), and only on the "
             "owner's explicit approval run `t3-boat roles set ROLE --provider PROVIDER (--family FAMILY | --model "
             "MODEL) --effort EFFORT`, or `t3-boat roles reset ROLE` (`--all` for every override). Never persist a "
             "model change on your own initiative. A change of the team lead applies to new T3 chats; this chat and "
             "running workers keep their model.")
-    if lead is None:
-        rule += (" Here `lead` names the playbook's worker role lead, so ROLE `lead` changes that worker role only. "
-                 "You follow no role, so you have no ROLE name and new T3 chats use the setup lead model; when the "
-                 "owner wants to change it, tell them that rerunning setup gives you the role lead.")
+    if lead == role_models.TEAM_LEAD:
+        rule += (f" The playbook has a worker role named lead: ROLE `lead` changes only the worker role lead, and "
+                 f"ROLE `{lead}` changes only you, the team lead. If the owner asks to change \"the lead\", ask which "
+                 "of the two they mean.")
     return rule
 
 
