@@ -91,7 +91,9 @@ docker exec t3-boat t3-boat roles reset ROLE
 docker exec t3-boat t3-boat roles reset --all
 ```
 
-`set` validates the enabled subscription and the live model catalog, then atomically updates the profile, generated lead skill and applied worker record. It affects future delegations; already-running workers keep their launch model. No image rebuild or container restart is needed. The lead model itself remains a setup choice.
+`set` validates the enabled subscription and the live model catalog, then atomically updates the profile, generated lead skill and applied worker record. It affects future delegations; already-running workers keep their launch model. No image rebuild or container restart is needed.
+
+The team lead's model changes the same way, with the same commands, checks and owner approval: name its playbook role as `ROLE`, or `lead` when the lead follows no role (`t3-boat roles` shows the name). The lead model you chose in setup stays saved as the baseline; an owner override takes its place until `t3-boat roles reset ROLE` (or `--all`) removes it. A family is resolved to its newest stable model in T3's live catalog whenever the profile is prepared (by `set`, `reset` and setup; a container start, which runs before T3 serves its catalog, keeps the model resolved last). The effective lead model applies to new T3 chats, to workers started without a role and to the VM check; chats that are already open keep their model. When the effective lead model changes, the command prints the old and new model, and `t3-boat status` reports the VM check missing until you rerun it with `docker exec -it t3-boat t3-boat setup`.
 
 ## Open your first chat
 
