@@ -4,6 +4,9 @@ GitHub Releases names for the official repository.
 Nothing else downloads it: the default image, its build and a container start never fetch a playbook. Setup asks
 GitHub's latest-release endpoint over HTTPS which release is current. GitHub names only a published, stable release
 there, and the answer is checked again: not a draft, not a prerelease, and a tag of the form vMAJOR.MINOR.PATCH.
+When GitHub's API refuses this address's unauthenticated requests (HTTP 403 or 429, as on shared addresses), the
+repository's latest-release link (/releases/latest), which leads to the same release, is read instead: it must
+redirect to that repository's /releases/tag/vMAJOR.MINOR.PATCH.
 Git then fetches that tag from the official repository over HTTPS, Python writes each file of its tree as a plain
 file, and the result must load as a playbook (playbook.load) whose team.json names the tag's version. Nothing here
 names a release, a commit or a file table, so a new release of the playbook needs no change to T3 Boat. The download
@@ -27,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import NamedTuple
@@ -37,6 +41,8 @@ NAME = "agent-playbook"
 URL = "https://github.com/pogorelov17/agent-playbook"
 REPOSITORY = URL + ".git"
 API = "https://api.github.com/repos/pogorelov17/agent-playbook/releases/latest"
+LINK = URL + "/releases/latest"  # GitHub's documented link to the latest release; it redirects to the release's tag.
+TAG_PAGE = URL + "/releases/tag/"
 # A stable version tag: no prerelease or build suffix, no leading zeros, ASCII digits only.
 TAG = re.compile(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
 MAX_ANSWER = 1 << 20    # Bytes of the latest-release answer.
@@ -49,6 +55,10 @@ SHOWN = 5               # Differences named in one message.
 
 class FetchError(Exception):
     """The suggested playbook could not be downloaded or is not a valid release; the message says why."""
+
+
+class Limited(FetchError):
+    """GitHub's API refused the request for its rate limit (HTTP 403 or 429)."""
 
 
 class Mismatch(FetchError):
@@ -73,8 +83,16 @@ class HttpsOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow no redirect: the redirect itself is the answer (read_redirect)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def read_https(url):
-    """The body of a GET request to an HTTPS address, at most MAX_ANSWER bytes. Raises FetchError naming the reason."""
+    """The body of a GET request to an HTTPS address, at most MAX_ANSWER bytes. Raises FetchError naming the reason,
+    Limited for a rate limit."""
     if not url.startswith("https://"):
         raise FetchError(f"{url} is not an HTTPS address")
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "t3-boat",
@@ -83,7 +101,8 @@ def read_https(url):
         with urllib.request.build_opener(HttpsOnly).open(request, timeout=REQUEST_TIMEOUT) as response:
             data = response.read(MAX_ANSWER + 1)
     except urllib.error.HTTPError as error:
-        raise FetchError(f"{url} answered HTTP {error.code} {error.reason}") from None
+        kind = Limited if error.code in (403, 429) else FetchError
+        raise kind(f"{url} answered HTTP {error.code} {error.reason}") from None
     except urllib.error.URLError as error:
         raise FetchError(f"{url} cannot be read: {error.reason}") from None
     except (OSError, ValueError, http.client.HTTPException) as error:
@@ -93,9 +112,45 @@ def read_https(url):
     return data
 
 
+def read_redirect(url):
+    """Where a HEAD request to an HTTPS address redirects, as an absolute address, or None if it does not redirect.
+    Raises FetchError naming the reason."""
+    if not url.startswith("https://"):
+        raise FetchError(f"{url} is not an HTTPS address")
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "t3-boat"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=REQUEST_TIMEOUT):
+            return None
+    except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400 and error.headers.get("Location"):
+            return urllib.parse.urljoin(url, error.headers["Location"])
+        raise FetchError(f"{url} answered HTTP {error.code} {error.reason}") from None
+    except urllib.error.URLError as error:
+        raise FetchError(f"{url} cannot be read: {error.reason}") from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise FetchError(f"{url} cannot be read: {error}") from None
+
+
+def linked_release():
+    """The release the repository's latest-release link leads to: GitHub redirects it to that release's tag page."""
+    target = read_redirect(LINK)
+    tag = target[len(TAG_PAGE):] if target and target.startswith(TAG_PAGE) else ""
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise FetchError(f"{LINK} leads to {target or 'no release'}, which is not a stable release tag of {URL}")
+    return Release(tag, match[1])
+
+
 def latest_release():
-    """The release GitHub Releases names as the latest of the official repository: stable and tagged vX.Y.Z."""
-    data = read_https(API)
+    """The release GitHub Releases names as the latest of the official repository: stable and tagged vX.Y.Z. Read from
+    GitHub's API, or from the latest-release link while the API refuses this address for its rate limit."""
+    try:
+        data = read_https(API)
+    except Limited as error:
+        try:
+            return linked_release()
+        except FetchError as fallback:
+            raise FetchError(f"{error}, and {fallback}") from None
     try:
         answer = json.loads(data)
     except (ValueError, RecursionError):

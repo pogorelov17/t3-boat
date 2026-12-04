@@ -24,6 +24,7 @@ GIT = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 UNREACHABLE = "https://127.0.0.1:9/repos/pogorelov17/agent-playbook/releases/latest"  # Nothing listens there.
 READ_HTTPS = playbook_fetch.read_https
+READ_REDIRECT = playbook_fetch.read_redirect
 
 
 def git(repository, *args):
@@ -83,7 +84,7 @@ class Suggested:
 
     def offline(self):
         """Fail the test if anything runs git or asks GitHub, and so if anything reaches the network."""
-        for name in ("_git", "read_https"):
+        for name in ("_git", "read_https", "read_redirect"):
             patcher = patch.object(playbook_fetch, name, side_effect=AssertionError(f"{name} ran"))
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -286,6 +287,56 @@ class FetchTests(Suggested, unittest.TestCase):
     def test_an_unreachable_endpoint_is_a_fetch_error(self):
         with self.assertRaisesRegex(playbook_fetch.FetchError, f"{UNREACHABLE} cannot be read: "):
             READ_HTTPS(UNREACHABLE)
+        with self.assertRaisesRegex(playbook_fetch.FetchError, f"{UNREACHABLE} cannot be read: "):
+            READ_REDIRECT(UNREACHABLE)
+        with self.assertRaisesRegex(playbook_fetch.FetchError, "is not an HTTPS address"):
+            READ_REDIRECT("http://github.com/pogorelov17/agent-playbook/releases/latest")
+
+    def rate_limited(self, link):
+        """GitHub's API refuses this address's unauthenticated requests; the latest-release link leads to `link`."""
+        self.links = []
+
+        def limited(url):
+            raise playbook_fetch.Limited(f"{url} answered HTTP 403 rate limit exceeded")
+
+        def redirect(url):
+            self.links.append(url)
+            return link
+        for name, value in (("read_https", limited), ("read_redirect", redirect)):
+            patcher = patch.object(playbook_fetch, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_rate_limited_api_falls_back_to_the_latest_release_link(self):
+        self.use_repository()
+        self.rate_limited("https://github.com/pogorelov17/agent-playbook/releases/tag/v7.1.0")
+        self.assertEqual(playbook_fetch.fetch(self.home / "teams"), self.target)
+        self.assertEqual(self.links, ["https://github.com/pogorelov17/agent-playbook/releases/latest"])
+        self.assertEqual(playbook.load(str(self.target)).version, "7.1.0")
+
+    def test_the_latest_release_link_must_lead_to_a_stable_tag_of_the_official_repository(self):
+        self.use_repository()
+        for link in (None, "https://github.com/pogorelov17/agent-playbook/releases",
+                     "https://github.com/someone/agent-playbook/releases/tag/v7.1.0",
+                     "https://github.com/pogorelov17/agent-playbook/releases/tag/v7.1.0-rc.1",
+                     "https://github.com/pogorelov17/agent-playbook/releases/tag/v7.1.0/x",
+                     "http://github.com/pogorelov17/agent-playbook/releases/tag/v7.1.0"):
+            with self.subTest(link):
+                self.rate_limited(link)
+                with self.assertRaisesRegex(playbook_fetch.FetchError,
+                                            "answered HTTP 403 rate limit exceeded, and .* is not a stable release"):
+                    playbook_fetch.fetch(self.home / "teams")
+                self.assert_nothing_left()
+
+    def test_only_a_rate_limit_falls_back(self):
+        self.use_repository()
+        self.break_network()
+        patcher = patch.object(playbook_fetch, "read_redirect", side_effect=AssertionError("fell back"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaisesRegex(playbook_fetch.FetchError, "cannot be read"):
+            playbook_fetch.fetch(self.home / "teams")
+        self.assert_nothing_left()
 
     def test_only_a_stable_release_with_a_version_tag_is_accepted(self):
         self.use_repository()
@@ -399,7 +450,7 @@ class FetchTests(Suggested, unittest.TestCase):
 class LiveReleaseTests(unittest.TestCase):
     """Against GitHub: the real latest release of the official repository downloads, its tag matches its package
     version, it loads, a second selection reuses it, and a tampered copy is refused and left as it is. Skipped only
-    when GitHub cannot be reached or limits this address's unauthenticated requests."""
+    when GitHub cannot be reached."""
 
     def test_real_latest_release(self):
         if os.environ.get("T3_BOAT_OFFLINE") == "1":
@@ -407,9 +458,11 @@ class LiveReleaseTests(unittest.TestCase):
         try:
             release = playbook_fetch.latest_release()
         except playbook_fetch.FetchError as error:
-            if any(reason in str(error) for reason in ("cannot be read", "answered HTTP 403", "answered HTTP 429")):
-                self.skipTest(f"GitHub is unreachable or rate-limited from here: {error}")
+            if "cannot be read" in str(error):
+                self.skipTest(f"GitHub is unreachable from here: {error}")
             raise
+        # The latest-release link, used when the API is rate-limited, names the same release.
+        self.assertEqual(playbook_fetch.linked_release(), release)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         teams = Path(temporary.name)
