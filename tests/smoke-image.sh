@@ -292,7 +292,8 @@ for profile in codex-only claude-only codex+claude; do
       # The image's code downloads the latest release as plain data, here from a repository inside the container and
       # a stand-in for GitHub's latest-release answer. A newer release is taken without any change to T3 Boat, a tag
       # that differs from its package version is refused, and a changed folder is refused and left as it is.
-      docker exec "$container" sh -eu <<'SH'
+      # `-i` passes this script on stdin; without it the shell reads nothing and nothing below runs.
+      docker exec -i "$container" sh -eu <<'SH'
 repository=$(mktemp -d)
 mkdir "$repository/guides"
 printf '# deckhand\n\nINSTRUCTIONS-FOR-deckhand\n' > "$repository/guides/deckhand.md"
@@ -348,20 +349,26 @@ assert sorted(os.listdir(teams)) == ["agent-playbook-3.1.0", "agent-playbook-3.2
 PYTHON
 test ! -e /data/package-code-ran
 rm -rf "$repository" "$teams"
+echo 'release checks ran' > /data/release-checks-ran
 SH
+      docker exec "$container" sh -c 'test "$(cat /data/release-checks-ran)" = "release checks ran" && rm /data/release-checks-ran'
       worker_role=
       worker_text='You are a worker on a disposable Boat VM, started by the T3 team lead.'
       ;;
     claude-only)
       if [[ $kind == bundled ]]; then
-        docker exec "$container" jq -e '.playbook == {"path": "/opt/t3-boat/playbook", "model_set": "claude-only", "lead_role": "lead"}' "$role_file" >/dev/null
+        # The bundled release is copied to the volume and attached from there, so it outlasts the image.
+        kept=/data/teams/$release_name
+        docker exec "$container" jq -e --arg path "$kept" '.playbook == {"path": $path, "model_set": "claude-only", "lead_role": "lead"}' "$role_file" >/dev/null
+        docker exec "$container" diff -r /opt/t3-boat/playbook "$kept"
+        [[ -z $(docker exec "$container" find "$kept" -type f -perm /111) ]] || { echo "the bundled copy has executable files" >&2; exit 1; }
         # Every role the package declares is installed, named from its manifest; T3 Boat lists none of its own.
         for role in $(docker exec "$container" jq -r '.roles | keys[]' /opt/t3-boat/playbook/team.json); do
           docker exec "$container" sh -c 'grep -Fq "name: playbook-agent-playbook-$1-" /data/.claude/skills/playbook-agent-playbook-"$1"-*/SKILL.md' _ "$role"
         done
         docker exec "$container" grep -Fq '## Attached playbook' "$skill"
         docker exec "$container" grep -Eq 'load and follow its lead guide at /data/.claude/skills/playbook-agent-playbook-lead-[0-9a-f]{8}/SKILL.md' "$note"
-        require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at /opt/t3-boat/playbook, model set claude-only, team lead follows lead"
+        require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $kept, model set claude-only, team lead follows lead"
         worker_role=$(docker exec "$container" jq -r '.roles | keys_unsorted | map(select(. != "lead"))[0]' /opt/t3-boat/playbook/team.json)
         worker_text=$(docker exec "$container" jq -r --arg role "$worker_role" '.roles[$role].bundle[0]' /opt/t3-boat/playbook/team.json)
         worker_text="<!-- file: $worker_text -->"
@@ -577,6 +584,36 @@ docker exec "$container" grep -Fq "agent-playbook (version $release_version)" /d
 cleanup
 container=
 volume=
+
+# The bundled release stays selected when the image is replaced by one that bundles a newer release: setup copied it
+# to the volume, and a container of the newer image still applies that copy. The newer image is this one with a
+# changed version in its bundled team.json, as a later BUNDLE_PLAYBOOK=1 build would hold a later release.
+if [[ $kind == bundled ]]; then
+  profile=claude-only
+  volume=$(docker volume create)
+  start
+  run_setup $'bundled\n\n\n\n'
+  kept=/data/teams/$release_name
+  status=$(status_output "$container")
+  require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $kept, model set claude-only, team lead follows lead"
+  original_image=$image
+  image=$(printf 'FROM %s\nUSER 0\nRUN jq ".version = \\"99.0.0\\"" /opt/t3-boat/playbook/team.json > /tmp/team.json && cat /tmp/team.json > /opt/t3-boat/playbook/team.json && rm /tmp/team.json\nUSER node:node\n' "$original_image" |
+    docker build -q --network none -)
+  restart
+  [[ $(docker exec "$container" jq -r .version /opt/t3-boat/playbook/team.json) == 99.0.0 ]]
+  status=$(status_output "$container")
+  require 't3-boat status' "$status" '[ok] Global profile claude-only applied'
+  require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $kept, model set claude-only, team lead follows lead"
+  docker exec "$container" grep -Fq "agent-playbook (version $release_version)" /data/.claude/skills/t3-boat/SKILL.md
+  offered=$(printf '\n' | docker exec -i "$container" python3 -c \
+    'import runpy; print(runpy.run_path("/opt/t3-boat/bin/t3-boat")["choose_playbook"]("claude-only", None))')
+  require 'choose_playbook' "$offered" "'bundled' for agent-playbook (version 99.0.0) at /opt/t3-boat/playbook"
+  cleanup
+  container=
+  volume=
+  docker rmi "$image" >/dev/null
+  image=$original_image
+fi
 
 # One host folder bind-mounted at both providers' skill folders, as `docker run -v DIR:/data/.codex/skills -v
 # DIR:/data/.claude/skills` does: two paths with different realpaths that are one folder. For each profile, and so
