@@ -405,6 +405,67 @@ class FetchTests(Suggested, unittest.TestCase):
             playbook_fetch.fetch(self.home / "teams")
         self.assert_nothing_left()
 
+    def test_a_schema_that_is_not_the_integer_1_is_refused(self):
+        # agent-playbook's own checker, which the bundled build ran before T3 Boat validated the download itself,
+        # accepts only the JSON integer 1: true (which Python compares equal to 1) and 1.0 are refused, in team.json
+        # and in every model set file.
+        self.use_repository()
+        manifest = json.loads((self.repository / "team.json").read_text())
+        model_set = {"schema": 1, "name": "solo", "roles": {"helm": {"provider": "codex", "family": "sol",
+                                                                     "effort": "high"}}}
+        cases = (("team.json", "true", "team.json: schema must be the integer 1, got True"),
+                 ("team.json", "1.0", "team.json: schema must be the integer 1, got 1.0"),
+                 ("sets/solo.json", "true", "sets/solo.json: schema must be the integer 1, got True"),
+                 ("sets/solo.json", None, "sets/solo.json: schema must be the integer 1, got None"))
+        for number, (name, schema, message) in enumerate(cases):
+            with self.subTest(file=name, schema=schema):
+                tag = f"v7.{number + 2}.0"
+                written = dict(manifest, version=tag[1:], model_sets={"solo": "sets/solo.json"})
+                written_set = dict(model_set)
+                target = written if name == "team.json" else written_set
+                if schema is None:
+                    del target["schema"]
+                else:
+                    target["schema"] = json.loads(schema)
+                (self.repository / "sets").mkdir(exist_ok=True)
+                (self.repository / "sets/solo.json").write_text(json.dumps(written_set))
+                (self.repository / "team.json").write_text(json.dumps(written))
+                self.assertIsNotNone(playbook.load(str(self.repository)))  # T3 Boat's loader alone accepts it.
+                git(self.repository, "add", "-A")
+                git(self.repository, "commit", "--quiet", "-m", tag)
+                git(self.repository, "tag", tag)
+                self.publish(tag)
+                with self.assertRaises(playbook_fetch.FetchError) as caught:
+                    playbook_fetch.load(self.home / "teams")
+                self.assertIs(type(caught.exception), playbook_fetch.FetchError)
+                self.assertIn(f"release {tag} is not a valid playbook: {message}", str(caught.exception))
+                self.assert_nothing_left()
+
+    def test_a_release_over_a_limit_is_refused_before_its_folder_is_created(self):
+        # Every check the attached read runs also runs before the release gets its folder, so a refused release
+        # leaves no folder of its version behind to block a later valid one of the same version.
+        self.use_repository()
+        extra = self.repository / "extra"
+        extra.mkdir()
+        for number in range(40):
+            (extra / f"{number}.md").write_text(f"{number}\n")
+        release_package(self.repository, "7.2.0")
+        self.publish("v7.2.0")
+        with patch.object(playbook_fetch, "MAX_ENTRIES", 30):
+            with self.assertRaises(playbook_fetch.FetchError) as caught:
+                playbook_fetch.load(self.home / "teams")
+            self.assertIs(type(caught.exception), playbook_fetch.FetchError)
+            self.assertIn("release v7.2.0 holds more than 30 files and folders", str(caught.exception))
+            self.assert_nothing_left()
+            # The same version, published again within the limit, is then downloaded and attached.
+            shutil.rmtree(extra)
+            git(self.repository, "add", "-A")
+            git(self.repository, "commit", "--quiet", "-m", "smaller")
+            git(self.repository, "tag", "-f", "-a", "-m", "release", "v7.2.0")
+            package = playbook_fetch.load(self.home / "teams")
+        self.assertEqual((package.root, package.version), (self.home / "teams/agent-playbook-7.2.0", "7.2.0"))
+        self.assertEqual(sorted(p.name for p in (self.home / "teams").iterdir()), ["agent-playbook-7.2.0"])
+
     def test_a_release_without_a_package_version_is_refused(self):
         self.use_repository()
         manifest = json.loads((self.repository / "team.json").read_text())

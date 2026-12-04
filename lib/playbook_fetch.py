@@ -17,7 +17,8 @@ The release lands in its own folder under /data/teams, named after its version, 
 reads it from the volume without the network, and an attached release stays attached when a newer one is published,
 until the owner selects the suggested playbook again. A folder of that name is used again only when it holds exactly
 the files just downloaded; a folder that differs is refused and left as it is, since the owner may have edited it on
-purpose. A failure leaves nothing behind and changes no selection.
+purpose. Every check runs on a temporary copy before the release gets that folder, so a refused release leaves
+nothing behind and changes no selection.
 """
 import hashlib
 import http.client
@@ -189,7 +190,12 @@ def _write_tree(work, tree, tree_id, tag):
     executable. Returns the SHA-256 of each file by its relative path."""
     listing = _git(work, "ls-tree", "-r", "-z", tree_id)
     files, total = {}, 0
-    for entry in filter(None, listing.split(b"\0")):
+    entries = list(filter(None, listing.split(b"\0")))
+    folders = {name.rsplit(b"/", end)[0] for entry in entries for name in [entry.partition(b"\t")[2]]
+               for end in range(1, name.count(b"/") + 1)}
+    if len(entries) + len(folders) > MAX_ENTRIES:
+        raise FetchError(f"release {tag} holds more than {MAX_ENTRIES} files and folders")
+    for entry in entries:
         meta, _, name = entry.partition(b"\t")
         mode, kind, blob = meta.decode("ascii").split()
         path = name.decode("utf-8", errors="replace")
@@ -275,33 +281,55 @@ def summary(found):
     return shown + (f"; and {len(found) - SHOWN} more" if len(found) > SHOWN else "")
 
 
-def _fetch(teams, target=None):
-    """Download the latest release and return (folder, release, files). The folder is `target`, by default
-    destination(teams, release). A folder already there is used only if it holds exactly the downloaded files;
-    otherwise Mismatch names the differences and the folder is never changed or replaced: it may be the owner's.
-    Raises FetchError naming the reason; nothing is left behind by a failed download."""
-    release = latest_release()
-    target = Path(target) if target else destination(teams, release)
+def _schemas(tree, package, tag):
+    """agent-playbook's own rule, which its checker applies and the loader does not: team.json and every model set
+    file name `schema` as the JSON integer 1 (not true, not 1.0)."""
+    for rel in ["team.json", *package.model_set_paths.values()]:
+        try:
+            data = json.loads(_read(tree / rel))
+        except (OSError, ValueError, RecursionError) as error:
+            raise FetchError(f"release {tag} is not a valid playbook: {rel} cannot be read: {error}") from None
+        schema = data.get("schema") if isinstance(data, dict) else None
+        if type(schema) is not int or schema != 1:
+            raise FetchError(f"release {tag} is not a valid playbook: {rel}: schema must be the integer 1, "
+                             f"got {schema!r}")
+
+
+def _validate(tree, files, release):
+    """Every check a release must pass, run on its temporary copy before it gets its folder: it loads as a package
+    that names the release's version, and the folder check the attached read runs again (differences) finds nothing.
+    A release refused here therefore never leaves a folder of its version behind."""
+    try:
+        package = playbook.load(str(tree))
+    except playbook.PlaybookError as error:
+        raise FetchError(f"release {release.tag} is not a valid playbook: {error}") from None
+    _schemas(tree, package, release.tag)
+    if package.version != release.version:
+        raise FetchError(f"release {release.tag} holds a team.json of version {package.version or 'none'}, "
+                         f"not {release.version}")
+    found = differences(tree, files, release.tag)
+    if not found and any(files.get(rel) != digest for rel, digest in package.files.items()):
+        found = ["it changed while it was read"]
+    if found:
+        raise FetchError(f"release {release.tag} cannot be kept: {summary(found)}")
+
+
+def _save(target, release, fill):
+    """Write a release into a temporary folder next to `target` (fill(work, tree) writes it under `tree` and returns
+    the SHA-256 of each file by its relative path), validate it in full, then give it its folder by a rename.
+    A folder already at `target` is used only if it holds exactly those files; otherwise Mismatch names the
+    differences and the folder is never changed or replaced: it may be the owner's. Returns the files. Raises
+    FetchError naming the reason; nothing is left behind by a failure."""
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=".download-", dir=target.parent))
     except OSError as error:
         raise FetchError(f"{target.parent}: cannot be written: {error.strerror or error}") from None
     try:
-        (work / "repo").mkdir()
-        _git(work, "init", "--quiet")
-        _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", REPOSITORY, "refs/tags/" + release.tag)
-        tree_id = _git(work, "rev-parse", "--verify", "FETCH_HEAD^{tree}").decode().strip()
         tree = work / "tree"
         tree.mkdir()
-        files = _write_tree(work, tree, tree_id, release.tag)
-        try:
-            package = playbook.load(str(tree))
-        except playbook.PlaybookError as error:
-            raise FetchError(f"release {release.tag} is not a valid playbook: {error}") from None
-        if package.version != release.version:
-            raise FetchError(f"release {release.tag} holds a team.json of version {package.version or 'none'}, "
-                             f"not {release.version}")
+        files = fill(work, tree)
+        _validate(tree, files, release)
         if target.exists() or target.is_symlink():
             if found := differences(target, files, release.tag):
                 raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
@@ -314,7 +342,22 @@ def _fetch(teams, target=None):
         raise FetchError(f"{work}: {error.strerror or error}") from None
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return target, release, files
+    return files
+
+
+def _fetch(teams, target=None):
+    """Download the latest release and return (folder, release, files). The folder is `target`, by default
+    destination(teams, release); see _save."""
+    release = latest_release()
+    target = Path(target) if target else destination(teams, release)
+
+    def download(work, tree):
+        (work / "repo").mkdir()
+        _git(work, "init", "--quiet")
+        _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", REPOSITORY, "refs/tags/" + release.tag)
+        tree_id = _git(work, "rev-parse", "--verify", "FETCH_HEAD^{tree}").decode().strip()
+        return _write_tree(work, tree, tree_id, release.tag)
+    return target, release, _save(target, release, download)
 
 
 def fetch(teams, target=None):
@@ -322,10 +365,9 @@ def fetch(teams, target=None):
     return _fetch(teams, target)[0]
 
 
-def load(teams, target=None):
-    """The latest release as a loaded package: downloaded, and checked against the download in the very read that
-    is applied. Raises Mismatch if the folder differs from it, also when it changes after _fetch compared it."""
-    target, release, files = _fetch(teams, target)
+def _applied(target, release, files):
+    """The release in `target` as a loaded package, checked against `files` in the very read that is applied.
+    Raises Mismatch if the folder differs from them, also when it changes after _save compared it."""
     try:
         package = playbook.load(str(target))
     except playbook.PlaybookError as error:
@@ -336,6 +378,12 @@ def load(teams, target=None):
     if found:
         raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
     return package
+
+
+def load(teams, target=None):
+    """The latest release as a loaded package: downloaded, and checked against the download in the very read that
+    is applied (_applied)."""
+    return _applied(*_fetch(teams, target))
 
 
 def bundle(path):
