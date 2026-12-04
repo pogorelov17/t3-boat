@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import boat_profile
 import playbook
 import playbook_fetch
-import playbook_pin
 import role_models
 from boat_profile import PARENT, read_profile, read_selection, read_state, select_profile, write
 from model_catalog import catalog
@@ -385,9 +384,10 @@ def choose_playbook(profile, current):
     """Ask whether to attach an external playbook package. Returns (attachment to save, loaded package), or
     (None, None).
 
-    Entering `agent-playbook` downloads the suggested package at its pinned commit into /data/teams, as data,
-    and attaches it like any other path; nothing is downloaded unless the owner enters it. A failed download
-    leaves the current choice in place and asks again.
+    Entering `agent-playbook` downloads the latest stable release of the suggested package into /data/teams, as
+    data, and attaches it like any other path; nothing is downloaded unless the owner enters it. A failed download
+    leaves the current choice in place and asks again. An attached release stays attached when a newer one is
+    published: Enter keeps the current playbook without the network.
 
     The package is the read the owner saw here: its roles, counts and model sets. Setup passes it on, so the model
     suggestion and every generated file describe that same release even if the path is switched to another one
@@ -408,11 +408,9 @@ def choose_playbook(profile, current):
           "repositories.")
     print(f"Current playbook: {describe(current)}")
     teams = Path.home() / "teams"
-    pin = playbook_pin.PIN
-    suggested = playbook_fetch.destination(teams)
-    print(f"Suggested: agent-playbook, {playbook_fetch.URL} at commit {pin.commit[:12]}. Enter "
-          f"'agent-playbook' to download that commit into {suggested} and attach it; it is read as data and nothing "
-          "from it runs here. Nothing is downloaded unless you enter it.")
+    print(f"Suggested: agent-playbook, the latest release of {playbook_fetch.URL}. Enter 'agent-playbook' to "
+          f"download it into {teams}/agent-playbook-VERSION and attach it; it is read as data and nothing from it "
+          "runs here. Nothing is downloaded unless you enter it.")
     choices = "Enter to keep it, 'none' to detach" if current else "Enter for none"
     choices += ", 'agent-playbook' for the suggested playbook"
     if bundled:
@@ -432,17 +430,14 @@ def choose_playbook(profile, current):
             path = str(bundled.root)
         elif reply.lower() == "agent-playbook":
             other = "Enter to keep the current playbook, 'none' to detach it" if current else "Enter for none"
-            if suggested.exists() or suggested.is_symlink():
-                print(f"Checking {suggested} against the pinned commit {pin.commit} (offline) ...", flush=True)
-            else:
-                print(f"Downloading {playbook_fetch.URL} at commit {pin.commit} ...", flush=True)
+            print(f"Downloading the latest release of {playbook_fetch.URL} ...", flush=True)
             try:
-                package = playbook_fetch.load(teams)  # Checked against the pin in the read that is applied.
+                package = playbook_fetch.load(teams)  # Checked against the download in the read that is applied.
             except playbook_fetch.Mismatch as error:
                 print(f"agent-playbook was not attached: {error}. Nothing was changed, and the folder was left as "
-                      f"it is. Enter its path to attach it as your own package (shown as unverified), "
-                      f"move it away and enter 'agent-playbook' to download the pinned commit again, {other}, or "
-                      "the path of another package directory in the container.")
+                      f"it is. Enter its path to attach it as your own package, move it away and enter "
+                      f"'agent-playbook' to download the release again, {other}, or the path of another package "
+                      "directory in the container.")
                 continue
             except playbook_fetch.FetchError as error:
                 print(f"agent-playbook could not be downloaded: {error}. Nothing was changed. Check this server's "

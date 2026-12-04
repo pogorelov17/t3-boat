@@ -9,9 +9,8 @@ Loading reads and checks every file the manifest names, in full, before anything
 the contents in memory: every guide, skill and worker instruction made from one loaded package comes from the
 same read, even while the owner edits the directory.
 
-A package names a commit only when its whole folder holds the suggested playbook's pinned release
-(playbook_pin.check) and every file this read used has the pinned content. Any other `.commit` file is shown as
-an unverified claim.
+The package is named by its manifest's name and version. Loading records the SHA-256 of every file it used
+(`files`), so a caller can tell that the read it applies matches files it expects (playbook_fetch.load).
 """
 import hashlib
 import json
@@ -20,12 +19,11 @@ import re
 import stat
 from pathlib import Path
 
-import playbook_pin
-
 ROOT = Path(__file__).resolve().parents[1]
-# A copy of agent-playbook that an image built with BUNDLE_PLAYBOOK=1 contains (scripts/fetch-playbook); setup
-# offers it as "bundled" only when it is there. The default image has none and never fetches one on its own; setup
-# downloads the suggested one into the volume only when the owner selects it (playbook_fetch.py).
+# A copy of agent-playbook's latest release that an image built with BUNDLE_PLAYBOOK=1 contains, downloaded when
+# the image was built (scripts/fetch-playbook); setup offers it as "bundled" only when it is there. The default image
+# has none and never fetches one on its own; setup downloads the suggested one into the volume only when the owner
+# selects it (playbook_fetch.py).
 BUNDLED = ROOT / "playbook"
 # Package provider names and the T3 provider instance each one runs on, in display order.
 PROVIDER_IDS = {"codex": "codex", "claude": "claudeAgent"}
@@ -101,7 +99,7 @@ def _text_field(entry, key):
 class Package:
     """One validated package directory, read in full. Every path a manifest names must stay inside it."""
 
-    def __init__(self, path, pin=None):
+    def __init__(self, path):
         if not isinstance(path, (str, Path)) or not Path(path).is_absolute():
             raise PlaybookError(f"{path}: enter an absolute directory path")
         self.root = Path(path)
@@ -123,19 +121,10 @@ class Package:
         else:
             raise PlaybookError(f"{self.manifest_path}: the package kept changing while it was read; "
                                 "finish editing it and try again")
-        used = {path.relative_to(self.base).as_posix(): hashlib.sha256(data).hexdigest()
-                for path, data in self._read.items()}
+        # The SHA-256 of every file this read used, by its path relative to the package.
+        self.files = {path.relative_to(self.base).as_posix(): hashlib.sha256(data).hexdigest()
+                      for path, data in self._read.items()}
         del self._read, self._paths
-        # The pinned commit, only when this folder and the bytes read here are that release; otherwise the
-        # differences from it, when the folder's `.commit` claims it.
-        self.pin, self.differences = None, []
-        pin = pin or playbook_pin.PIN
-        if self.commit == pin.commit:
-            differences, digests = playbook_pin.check(self.base, pin)
-            if not differences and all(digests.get(rel) == digest for rel, digest in used.items()):
-                self.pin = pin.commit
-            else:
-                self.differences = differences or ["it changed while it was read"]
 
     # Reading. Every file is read once per attempt, then read again to confirm nothing changed in between.
 
@@ -246,12 +235,6 @@ class Package:
                 raise PlaybookError(f"{manifest_path}: roles {other!r} and {role!r} share a skill name; rename one")
         version = data.get("version")
         self.version = version if isinstance(version, str) and TEXT.fullmatch(version) else None
-        commit_path = self._resolve(".commit")
-        try:
-            commit = read_regular(commit_path, 128).decode("ascii", errors="replace").strip()
-        except (OSError, ValueError):
-            commit = ""
-        self.commit = commit if re.fullmatch(r"[0-9a-f]{7,64}", commit) else None
         sets = data.get("model_sets", {})
         if not isinstance(sets, dict) or not all(isinstance(v, str) for v in sets.values()):
             raise PlaybookError(f"{manifest_path}: model_sets must map names to file paths")
@@ -284,12 +267,9 @@ class Package:
     # The loaded package, from memory only.
 
     def label(self, where=True):
-        """How setup, status and the skill name this package; `where` adds its directory on this server. A commit
-        is named as such only when it was verified against the pin; any other `.commit` is marked unverified."""
-        commit = ("commit " + self.pin[:12] if self.pin else
-                  self.commit and "unverified commit " + self.commit[:12])
-        detail = ", ".join(part for part in (self.version and "version " + self.version, commit) if part)
-        return f"{self.name}" + (f" ({detail})" if detail else "") + (f" at {self.root}" if where else "")
+        """How setup, status and the skill name this package; `where` adds its directory on this server."""
+        return f"{self.name}" + (f" (version {self.version})" if self.version else "") + (
+            f" at {self.root}" if where else "")
 
     def bundle(self, role):
         """A role's instruction text: its bundle files in order, each after a comment naming it, as the
@@ -319,6 +299,6 @@ class Package:
         return entries[0] if entries else None
 
 
-def load(path, pin=None):
-    """Read a package; `pin` is the release its `.commit` is checked against (by default playbook_pin.PIN)."""
-    return Package(path, pin)
+def load(path):
+    """Read a package."""
+    return Package(path)

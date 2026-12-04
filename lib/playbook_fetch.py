@@ -1,42 +1,117 @@
-"""Download the suggested external playbook at one pinned commit, only when the owner selects it in setup.
+"""Download the suggested external playbook, only when the owner selects it in setup: the latest stable release that
+GitHub Releases names for the official repository.
 
-Nothing else downloads it: the default image, its build and a container start never fetch a playbook. The download
-is data only. Git fetches the pinned commit, Python writes each file of its tree as a plain file, the result is
-compared with the pinned file table (playbook_pin), and playbook.load checks it like any other package. No code
-from the package runs on this server, and no hook, filter, link or submodule from the repository is followed. The
-release lands in its own folder under /data/teams, named after the commit, so a later setup or container start
-reads it from the volume without the network. Reusing that folder checks every file against the pinned table
-first, offline; a folder that differs is refused and left as it is, since the owner may have edited it on purpose.
+Nothing else downloads it: the default image, its build and a container start never fetch a playbook. Setup asks
+GitHub's latest-release endpoint over HTTPS which release is current. GitHub names only a published, stable release
+there, and the answer is checked again: not a draft, not a prerelease, and a tag of the form vMAJOR.MINOR.PATCH.
+Git then fetches that tag from the official repository over HTTPS, Python writes each file of its tree as a plain
+file, and the result must load as a playbook (playbook.load) whose team.json names the tag's version. Nothing here
+names a release, a commit or a file table, so a new release of the playbook needs no change to T3 Boat. The download
+is data only: no code from the package runs on this server, and no hook, filter, link or submodule from the
+repository is followed.
+
+The release lands in its own folder under /data/teams, named after its version, so a later setup or container start
+reads it from the volume without the network, and an attached release stays attached when a newer one is published,
+until the owner selects the suggested playbook again. A folder of that name is used again only when it holds exactly
+the files just downloaded; a folder that differs is refused and left as it is, since the owner may have edited it on
+purpose. A failure leaves nothing behind and changes no selection.
 """
+import hashlib
+import http.client
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 import playbook
-import playbook_pin
 
-URL = playbook_pin.URL
+NAME = "agent-playbook"
+URL = "https://github.com/pogorelov17/agent-playbook"
 REPOSITORY = URL + ".git"
-MAX_TREE = 64 << 20  # Bytes of the whole downloaded tree; the package's own limits are checked when it loads.
+API = "https://api.github.com/repos/pogorelov17/agent-playbook/releases/latest"
+# A stable version tag: no prerelease or build suffix, no leading zeros, ASCII digits only.
+TAG = re.compile(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))")
+MAX_ANSWER = 1 << 20    # Bytes of the latest-release answer.
+MAX_TREE = 64 << 20     # Bytes of the whole downloaded tree; the package's own limits are checked when it loads.
+MAX_ENTRIES = 10000     # Entries of a folder compared with a download.
+REQUEST_TIMEOUT = 30
 TIMEOUT = 300
+SHOWN = 5               # Differences named in one message.
 
 
 class FetchError(Exception):
-    """The suggested playbook could not be downloaded or is not a valid package; the message says why."""
+    """The suggested playbook could not be downloaded or is not a valid release; the message says why."""
 
 
 class Mismatch(FetchError):
-    """The download folder exists but does not hold the pinned release. It is left as it is; nothing is fetched."""
+    """The download folder exists but does not hold the release just downloaded. It is left as it is."""
 
 
-def destination(teams, pin=None):
-    return Path(teams) / f"agent-playbook-{(pin or playbook_pin.PIN).commit[:12]}"
+class Release(NamedTuple):
+    tag: str        # As published, for example v1.2.3.
+    version: str    # The tag without its v: the version the package's team.json must name.
 
 
-def _git(work, *args, repository=None, commit=None):
+def destination(teams, release):
+    return Path(teams) / f"{NAME}-{release.version}"
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another HTTPS address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise FetchError(f"{req.full_url} redirected to {newurl}, which is not an HTTPS address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_https(url):
+    """The body of a GET request to an HTTPS address, at most MAX_ANSWER bytes. Raises FetchError naming the reason."""
+    if not url.startswith("https://"):
+        raise FetchError(f"{url} is not an HTTPS address")
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "t3-boat",
+                                                   "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        with urllib.request.build_opener(HttpsOnly).open(request, timeout=REQUEST_TIMEOUT) as response:
+            data = response.read(MAX_ANSWER + 1)
+    except urllib.error.HTTPError as error:
+        raise FetchError(f"{url} answered HTTP {error.code} {error.reason}") from None
+    except urllib.error.URLError as error:
+        raise FetchError(f"{url} cannot be read: {error.reason}") from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise FetchError(f"{url} cannot be read: {error}") from None
+    if len(data) > MAX_ANSWER:
+        raise FetchError(f"{url} answered more than {MAX_ANSWER} bytes")
+    return data
+
+
+def latest_release():
+    """The release GitHub Releases names as the latest of the official repository: stable and tagged vX.Y.Z."""
+    data = read_https(API)
+    try:
+        answer = json.loads(data)
+    except (ValueError, RecursionError):
+        raise FetchError(f"the answer of {API} is not JSON") from None
+    tag = answer.get("tag_name") if isinstance(answer, dict) else None
+    if not isinstance(tag, str):
+        raise FetchError(f"the answer of {API} names no release tag")
+    if answer.get("draft") is not False or answer.get("prerelease") is not False:
+        raise FetchError(f"the latest release {tag!r} is a draft or a prerelease")
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise FetchError(f"the latest release tag {tag!r} is not a stable version tag (vMAJOR.MINOR.PATCH)")
+    return Release(tag, match[1])
+
+
+def _git(work, *args):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(work), "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     command = ["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
@@ -54,95 +129,165 @@ def _git(work, *args, repository=None, commit=None):
     return result.stdout
 
 
-def _write_tree(work, tree, commit):
-    """Write the commit's files under `tree` from git's object data: regular files only, nothing executable."""
-    listing = _git(work, "ls-tree", "-r", "-z", "--full-tree", commit)
-    total = 0
+def _write_tree(work, tree, tree_id, tag):
+    """Write the files of git tree `tree_id` under `tree` from git's object data: regular files only, nothing
+    executable. Returns the SHA-256 of each file by its relative path."""
+    listing = _git(work, "ls-tree", "-r", "-z", tree_id)
+    files, total = {}, 0
     for entry in filter(None, listing.split(b"\0")):
         meta, _, name = entry.partition(b"\t")
         mode, kind, blob = meta.decode("ascii").split()
         path = name.decode("utf-8", errors="replace")
         parts = path.split("/")
         if mode not in ("100644", "100755") or kind != "blob":
-            raise FetchError(f"{path} in the pinned commit is not a regular file (mode {mode})")
+            raise FetchError(f"{path} in release {tag} is not a regular file (mode {mode})")
         if path.startswith("/") or any(part in ("", ".", "..") for part in parts):
-            raise FetchError(f"{path!r} in the pinned commit is not a plain relative path")
+            raise FetchError(f"{path!r} in release {tag} is not a plain relative path")
         data = _git(work, "cat-file", "blob", blob)
         total += len(data)
         if total > MAX_TREE:
-            raise FetchError(f"the pinned commit holds more than {MAX_TREE} bytes")
+            raise FetchError(f"release {tag} holds more than {MAX_TREE} bytes")
         target = tree.joinpath(*parts)
         target.parent.mkdir(parents=True, exist_ok=True)
         with open(target, "xb") as handle:
             handle.write(data)
+        files[path] = hashlib.sha256(data).hexdigest()
+    return files
 
 
-def fetch(teams, repository=None, pin=None):
-    """Return the folder holding the pinned release under `teams`, downloading it first if it is not there.
+def _read(path):
+    """A regular file's bytes, refusing a link or anything else at the path without blocking."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC)
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return handle.read(MAX_TREE + 1)
 
-    An existing folder of that name is used only if it holds exactly the pinned files (playbook_pin.check), without
-    the network; otherwise Mismatch names the differences and the folder is never changed or replaced: it may be
-    the owner's. Raises FetchError naming the reason; nothing is left behind by a failed download.
-    """
-    repository = repository or REPOSITORY
-    pin = pin or playbook_pin.PIN
-    commit = pin.commit
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise FetchError(f"{commit!r} is not a full commit ID")
-    teams = Path(teams)
-    target = destination(teams, pin)
-    if target.exists() or target.is_symlink():
-        differences, _ = playbook_pin.check(target, pin)
-        if differences:
-            raise Mismatch(f"{target} does not hold the pinned commit {commit[:12]}: "
-                           + playbook_pin.summary(differences))
-        return target
+
+def differences(root, files, tag):
+    """How the folder `root` differs from a download: `files` maps each downloaded file's relative path to its
+    SHA-256. Each difference is a sentence naming a path relative to `root`; none means the folder holds exactly
+    those files, each a regular file, with no link anywhere."""
+    root = Path(root)
+    found, seen, total = [], set(), 0
+    folders = {"/".join(path.split("/")[:end]) for path in files for end in range(1, path.count("/") + 1)}
     try:
-        teams.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix=".download-", dir=teams))
+        if root.is_symlink() or not root.is_dir():
+            return [f"{root} is not a folder"]
     except OSError as error:
-        raise FetchError(f"{teams}: cannot be written: {error.strerror or error}") from None
+        return [f"{root}: {error.strerror or error}"]
+    pending = [""]
+    while pending:
+        folder = pending.pop()
+        try:
+            entries = sorted(os.scandir(root / folder), key=lambda entry: entry.name)
+        except OSError as error:
+            found.append(f"{folder or '.'} cannot be read: {error.strerror or error}")
+            continue
+        for entry in entries:
+            rel = f"{folder}/{entry.name}" if folder else entry.name
+            if len(seen) >= MAX_ENTRIES or total > MAX_TREE:
+                return found + [f"it holds more than release {tag} ({MAX_ENTRIES} entries or {MAX_TREE} bytes)"]
+            seen.add(rel)
+            try:
+                kind = entry.stat(follow_symlinks=False).st_mode
+            except OSError as error:
+                found.append(f"{rel} cannot be read: {error.strerror or error}")
+                continue
+            if stat.S_ISLNK(kind):
+                found.append(f"{rel} is a link")
+            elif stat.S_ISDIR(kind):
+                if rel in folders:
+                    pending.append(rel)
+                else:
+                    found.append(f"{rel}/ was added")
+            elif rel not in files:
+                found.append(f"{rel} was added")
+            else:
+                try:
+                    data = _read(entry.path)
+                except OSError as error:
+                    found.append(f"{rel} is not a readable regular file: {error.strerror or error}")
+                    continue
+                total += len(data)
+                if hashlib.sha256(data).hexdigest() != files[rel]:
+                    found.append(f"{rel} differs from release {tag}")
+    return found + [f"{rel} is missing" for rel in sorted(set(files) - seen)]
+
+
+def summary(found):
+    shown = "; ".join(found[:SHOWN])
+    return shown + (f"; and {len(found) - SHOWN} more" if len(found) > SHOWN else "")
+
+
+def _fetch(teams, target=None):
+    """Download the latest release and return (folder, release, files). The folder is `target`, by default
+    destination(teams, release). A folder already there is used only if it holds exactly the downloaded files;
+    otherwise Mismatch names the differences and the folder is never changed or replaced: it may be the owner's.
+    Raises FetchError naming the reason; nothing is left behind by a failed download."""
+    release = latest_release()
+    target = Path(target) if target else destination(teams, release)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=".download-", dir=target.parent))
+    except OSError as error:
+        raise FetchError(f"{target.parent}: cannot be written: {error.strerror or error}") from None
     try:
         (work / "repo").mkdir()
         _git(work, "init", "--quiet")
-        _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", repository, commit)
-        fetched = _git(work, "rev-parse", "FETCH_HEAD^{commit}").decode().strip()
-        if fetched != commit:  # A commit ID names its content, so this pins every file.
-            raise FetchError(f"{repository} returned commit {fetched[:12]}, not the pinned {commit[:12]}")
-        tree_id = _git(work, "rev-parse", commit + "^{tree}").decode().strip()
-        if tree_id != pin.tree:
-            raise FetchError(f"commit {commit[:12]} holds tree {tree_id[:12]}, not the pinned {pin.tree[:12]}")
+        _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", REPOSITORY, "refs/tags/" + release.tag)
+        tree_id = _git(work, "rev-parse", "--verify", "FETCH_HEAD^{tree}").decode().strip()
         tree = work / "tree"
         tree.mkdir()
-        _write_tree(work, tree, commit)
-        (tree / ".commit").write_text(commit + "\n")
-        if differences := playbook_pin.check(tree, pin)[0]:
-            raise FetchError(f"the download differs from the pinned file table: {playbook_pin.summary(differences)}")
+        files = _write_tree(work, tree, tree_id, release.tag)
         try:
-            playbook.load(str(tree), pin)
+            package = playbook.load(str(tree))
         except playbook.PlaybookError as error:
-            raise FetchError(f"the pinned commit is not a valid playbook: {error}") from None
-        try:
-            os.rename(tree, target)
-        except OSError as error:
-            raise FetchError(f"{target}: cannot be created: {error.strerror or error}") from None
+            raise FetchError(f"release {release.tag} is not a valid playbook: {error}") from None
+        if package.version != release.version:
+            raise FetchError(f"release {release.tag} holds a team.json of version {package.version or 'none'}, "
+                             f"not {release.version}")
+        if target.exists() or target.is_symlink():
+            if found := differences(target, files, release.tag):
+                raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
+        else:
+            try:
+                os.rename(tree, target)
+            except OSError as error:
+                raise FetchError(f"{target}: cannot be created: {error.strerror or error}") from None
     except OSError as error:
         raise FetchError(f"{work}: {error.strerror or error}") from None
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return target
+    return target, release, files
 
 
-def load(teams, repository=None, pin=None):
-    """The pinned release as a loaded package: downloaded if needed, and verified in the very read that is applied.
-    Raises Mismatch if the folder differs from the pin, also when it changes after fetch checked it."""
-    pin = pin or playbook_pin.PIN
-    target = fetch(teams, repository, pin)
+def fetch(teams, target=None):
+    """The folder holding the latest release, downloaded first (see _fetch)."""
+    return _fetch(teams, target)[0]
+
+
+def load(teams, target=None):
+    """The latest release as a loaded package: downloaded, and checked against the download in the very read that
+    is applied. Raises Mismatch if the folder differs from it, also when it changes after _fetch compared it."""
+    target, release, files = _fetch(teams, target)
     try:
-        package = playbook.load(str(target), pin)
+        package = playbook.load(str(target))
     except playbook.PlaybookError as error:
-        raise Mismatch(f"{target} does not hold the pinned commit {pin.commit[:12]}: {error}") from None
-    if package.pin != pin.commit:
-        raise Mismatch(f"{target} does not hold the pinned commit {pin.commit[:12]}: "
-                       + playbook_pin.summary(package.differences or [".commit does not name it"]))
+        raise Mismatch(f"{target} does not hold release {release.tag}: {error}") from None
+    found = differences(target, files, release.tag)
+    if not found and any(files.get(rel) != digest for rel, digest in package.files.items()):
+        found = ["it changed while it was read"]
+    if found:
+        raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
     return package
+
+
+def bundle(path):
+    """Download the latest release into `path`, for an image built with BUNDLE_PLAYBOOK=1 (scripts/fetch-playbook)."""
+    path = Path(path).absolute()
+    try:
+        package = load(path.parent, path)
+    except FetchError as error:
+        raise SystemExit(f"agent-playbook could not be bundled: {error}") from None
+    print(f"Bundled {package.label()}", file=sys.stderr)
