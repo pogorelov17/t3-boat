@@ -649,7 +649,7 @@ PYTHON
   docker exec "$container" cmp /data/profiles/claude-only.bundled-record.json /data/earlier-record.json
   docker exec "$container" test ! -e /data/profiles/claude-only.applied.json
   docker exec "$container" jq -e '.playbook.path == "/opt/t3-boat/playbook"' /data/profiles/claude-only.json >/dev/null
-  if docker exec "$container" grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md; then echo "the newer image's release was applied" >&2; exit 1; fi
+  docker exec "$container" sh -c '! grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md' # Nothing from the newer image's release.
   image=$original_image
   restart
   require 'docker logs' "$(container_logs "$container")" "is kept at $kept"
@@ -672,7 +672,7 @@ PYTHON
   image=$newer_image
   restart
   kept_status
-  if docker exec "$container" grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md; then echo "the newer image's release was applied" >&2; exit 1; fi
+  docker exec "$container" sh -c '! grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md' # Nothing from the newer image's release.
   cleanup
   container=
   volume=
