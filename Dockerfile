@@ -46,15 +46,15 @@ RUN chmod -R a+rX,go-w /opt/t3-boat/bin /opt/t3-boat/lib /opt/t3-boat/skills && 
     && ln -s /opt/t3-boat/bin/t3-boat /usr/local/bin/t3-boat \
     && ln -s /data/.local/bin/claude /usr/local/bin/claude
 
-# Optional, off by default: `--build-arg BUNDLE_PLAYBOOK=1` adds agent-playbook at the commit pinned in
-# scripts/fetch-playbook, which setup then offers as the `bundled` playbook. The default image contains no
-# playbook, and neither its build nor a running container fetches or needs one.
+# Optional, off by default: `--build-arg BUNDLE_PLAYBOOK=1` adds agent-playbook's latest stable release at build
+# time (scripts/fetch-playbook, the same download as setup's `agent-playbook` choice), which setup then offers as the
+# `bundled` playbook. The default image contains no playbook, and neither its build nor a running container fetches
+# or needs one.
 ARG BUNDLE_PLAYBOOK=0
-ARG PLAYBOOK_REPOSITORY=
 RUN --mount=type=bind,source=scripts/fetch-playbook,target=/tmp/fetch-playbook \
     case "$BUNDLE_PLAYBOOK" in 0|1) ;; *) echo 'BUNDLE_PLAYBOOK must be 0 or 1' >&2; exit 1 ;; esac; \
     if [ "$BUNDLE_PLAYBOOK" = 1 ]; then \
-      PLAYBOOK_REPOSITORY="$PLAYBOOK_REPOSITORY" sh /tmp/fetch-playbook /opt/t3-boat/playbook \
+      T3_BOAT_LIB=/opt/t3-boat/lib sh /tmp/fetch-playbook /opt/t3-boat/playbook \
       && chmod -R a+rX,go-w /opt/t3-boat/playbook; \
     fi
 USER node:node
