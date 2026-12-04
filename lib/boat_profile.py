@@ -247,7 +247,8 @@ def held(name, attachment, home=None):
 
 # The version in an applied record's label: `NAME (version X.Y.Z)`, or `NAME (version X.Y.Z, commit ...)` as an earlier
 # T3 Boat labelled the release it had pinned.
-RECORDED_VERSION = re.compile(r"[^()]* \(version ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:, [^()]*)?\)")
+RECORDED_VERSION = re.compile(r"[^()]* \(version ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"
+                              r"(?:, [^()]*)?\)")
 
 
 def _renders(name, attachment, package, recorded):

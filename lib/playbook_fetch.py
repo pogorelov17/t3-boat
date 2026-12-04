@@ -56,8 +56,8 @@ MAX_ENTRIES = 10000     # Entries of a folder compared with a download.
 REQUEST_TIMEOUT = 30
 TIMEOUT = 300
 SHOWN = 5               # Differences named in one message.
-# The file the bundling helper before T3 Boat v1.0.2 wrote beside the release's files, at the top of its output, to
-# name the commit it had pinned. Only the bundling helper allows it in a folder it reuses (bundle); it is neither read
+# The file the bundling helper of earlier T3 Boat versions wrote beside the release's files, at the top of its output,
+# to name the commit it had pinned. Only the bundling helper allows it in a folder it reuses (bundle); it is neither read
 # nor trusted, and every other file must still be exactly the release's.
 EARLIER_HELPER_FILE = ".commit"
 
