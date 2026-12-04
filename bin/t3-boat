@@ -261,11 +261,9 @@ def project_binding(git_dir):
     return repo_slug(probe(*git, "remote.origin.url") or ""), probe(*git, "boat.environment")
 
 
-def describe(attachment, profile=None):
+def describe(attachment):
     if attachment is None:
         return "none (the team lead briefs every worker itself)"
-    if profile is not None and (reason := boat_profile.held(profile, attachment)) is not None:
-        return f"cannot be read: {reason}"
     try:
         package = playbook.load(attachment["path"])
     except playbook.PlaybookError as error:
@@ -410,7 +408,7 @@ def choose_playbook(profile, current):
           "Attached, it decides the team's roles, their instructions, counts and models; without one the team lead "
           "briefs every worker itself. It applies to every project of this profile; nothing is added to your "
           "repositories.")
-    print(f"Current playbook: {describe(current, profile)}")
+    print(f"Current playbook: {describe(current)}")
     teams = Path.home() / "teams"
     print(f"Suggested: agent-playbook, the latest release of {playbook_fetch.URL}. Enter 'agent-playbook' to "
           f"download it into {teams}/agent-playbook-VERSION and attach it; it is read as data and nothing from it "
@@ -429,10 +427,6 @@ def choose_playbook(profile, current):
         if not reply:
             if current is None:
                 return None, None
-            if (reason := boat_profile.held(profile, current)) is not None:  # Never the new image's release instead.
-                print(f"{reason}. Enter 'none', 'agent-playbook'" + (", 'bundled'" if bundled else "")
-                      + ", or the path of a package directory in the container.")
-                continue
             path = current["path"]
         elif reply.lower() == "none":
             return None, None
@@ -586,7 +580,7 @@ def status(profile, providers):
     problem = None
     try:
         state = read_state(profile, missing=None)
-        print("Playbook: " + describe(state and state.get("playbook"), profile))
+        print("Playbook: " + describe(state and state.get("playbook")))
         lead = lead_model(profile)
         print(f"Lead model: {lead['provider']} / {lead['model']} / {lead['effort']} ({lead['source']})")
         t3_home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")

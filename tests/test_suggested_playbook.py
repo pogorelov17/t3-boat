@@ -1,22 +1,18 @@
 """The suggested external playbook: offered in setup, and only when selected, downloaded at the latest stable release
 that GitHub Releases names for the official repository."""
-import io
 import json
 import os
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.request
-from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-import boat_profile
 import playbook
 import playbook_fetch
 import playbook_skills
@@ -560,57 +556,6 @@ class FetchTests(Suggested, unittest.TestCase):
         self.assertEqual(playbook.load(str(target)).version, "7.1.0")
         self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["playbook"])
 
-    def bundle(self, target):
-        return subprocess.run(
-            [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import playbook_fetch; "
-             "playbook_fetch.REPOSITORY = sys.argv[3]; playbook_fetch.read_https = lambda url: sys.argv[4].encode(); "
-             "playbook_fetch.bundle(sys.argv[2])",
-             str(ROOT / "lib"), str(target), playbook_fetch.REPOSITORY, self.latest.decode()],
-            capture_output=True, text=True)
-
-    def test_the_bundled_build_reuses_an_earlier_helper_output_of_the_same_release(self):
-        # The helper before this change (scripts/fetch-playbook at a pinned commit) wrote a `.commit` file beside the
-        # release's files and reused its output when that file named its pin. Run again on that untouched output of
-        # the same release, the helper reuses it: every other file must still be exactly the release's, and the
-        # `.commit` file is neither read nor trusted, only allowed as a regular file at the top.
-        self.use_repository()
-        target = self.home / "image/playbook"
-        self.assertEqual(self.bundle(target).returncode, 0)
-        (target / ".commit").write_text("4fec124cb74fe4be2791db9aa04380033dc78ce4\n")
-        before = snapshot(target)
-        result = self.bundle(target)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"suggested-crew (version 7.1.0) at {target}", result.stderr)
-        self.assertEqual(snapshot(target), before)
-        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["playbook"])
-        # Anything else that differs is still refused and left as it is, also beside a `.commit` file.
-        (target / "crew/helm/ROLE.md").write_text("EDITED\n")
-        before = snapshot(target)
-        result = self.bundle(target)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("crew/helm/ROLE.md differs from release v7.1.0", result.stderr)
-        self.assertEqual(snapshot(target), before)
-        (target / "crew/helm/ROLE.md").write_bytes(
-            subprocess.run(["git", "-C", str(self.repository), "show", "v7.1.0:crew/helm/ROLE.md"],
-                           capture_output=True, check=True).stdout)
-        for kind in ("folder", "link"):
-            with self.subTest(kind):
-                (target / ".commit").unlink() if not (target / ".commit").is_dir() else (target / ".commit").rmdir()
-                if kind == "folder":
-                    (target / ".commit").mkdir()
-                else:
-                    (target / ".commit").symlink_to("team.json")
-                result = self.bundle(target)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(".commit", result.stderr)
-        # The setup download keeps no such allowance: its folder never held a `.commit` file.
-        (target / ".commit").unlink()
-        teams = self.home / "teams"
-        shutil.copytree(target, self.target)
-        (self.target / ".commit").write_text("4fec124cb74fe4be2791db9aa04380033dc78ce4\n")
-        with self.assertRaisesRegex(playbook_fetch.Mismatch, r"\.commit was added"):
-            playbook_fetch.load(teams)
-
     def test_the_bundle_script_uses_the_same_download(self):
         script = (ROOT / "scripts/fetch-playbook").read_text()
         self.assertIn("playbook_fetch.bundle(", script)
@@ -651,178 +596,6 @@ class LiveReleaseTests(unittest.TestCase):
             playbook_fetch.load(teams)
         self.assertEqual(snapshot(target), before)
         self.assertEqual(sorted(p.name for p in teams.iterdir()), [target.name])
-
-
-class EarlierBundledSelectionTests(Suggested, unittest.TestCase):
-    """A bundled choice that an earlier T3 Boat saved as the image's own folder (/opt/t3-boat/playbook) and applied.
-    When the image is replaced by one that bundles another release, the container start keeps the release that was
-    applied: before anything overwrites the applied record, it finds that release by the record's version, label, worker
-    guides and model assignments, in the image when it still bundles it, in the saved copy on the volume, or else at
-    the official repository's tag of that version (never Latest), and attaches it from the volume. When none matches,
-    the new image's release is not applied and the record is kept."""
-    choose = test_setup_playbook.ChoosePlaybookTests.choose
-    PROFILE = "claude-only"
-    EARLIER_LABEL = "agent-playbook (version 7.1.0, commit 4fec124cb74f)"  # As the earlier T3 Boat labelled it.
-
-    def setUp(self):
-        test_setup_playbook.ChoosePlaybookTests.setUp(self)
-        # The official repository, with the bundled release at its tag v7.1.0. Latest is never asked.
-        self.repository = self.home / "remote"
-        shutil.copytree(self.bundled, self.repository)
-        git(self.repository, "init", "--quiet")
-        git(self.repository, "add", "-A")
-        git(self.repository, "commit", "--quiet", "-m", "release 7.1.0")
-        git(self.repository, "tag", "-a", "-m", "release", "v7.1.0")
-        for name, value in (("REPOSITORY", "file://" + str(self.repository)),
-                            ("read_https", AssertionError("Latest was asked")),
-                            ("read_redirect", AssertionError("Latest was asked"))):
-            patcher = (patch.object(playbook_fetch, name, value) if isinstance(value, str)
-                       else patch.object(playbook_fetch, name, side_effect=value))
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.kept = self.home / "teams/agent-playbook-7.1.0"
-        self.attachment = {"path": str(self.bundled), "model_set": "claude-only", "lead_role": "lead"}
-        self.saved = save(self.home, self.PROFILE, self.attachment)
-        self.applied = boat_profile.applied_path(self.PROFILE)
-        boat_profile.prepare(self.PROFILE)  # As the earlier T3 Boat applied it, from the image's folder.
-        record = json.loads(self.applied.read_text())
-        label = record["playbook"]["label"]
-        self.assertEqual(label, "agent-playbook (version 7.1.0)")
-        record["playbook"]["label"] = self.EARLIER_LABEL
-        record["playbook"]["roles"] = {role: text.replace(label, self.EARLIER_LABEL, 1)
-                                       for role, text in record["playbook"]["roles"].items()}
-        self.applied.write_text(json.dumps(record, indent=2) + "\n")
-        self.record = self.applied.read_text()
-        self.earlier = record["playbook"]
-
-    def replace_image(self, version="7.2.0"):
-        """A newer image whose build bundled another release at the same path: other guides and other models."""
-        test_setup_playbook.ChoosePlaybookTests.replace_image(self, version)
-        lead = self.bundled / "crew/lead/ROLE.md"
-        lead.write_text(lead.read_text() + "NEWER-RELEASE\n")
-        model_set = self.bundled / "assignments/claude-only.json"
-        model_set.write_text(model_set.read_text().replace("opus", "sonnet"))
-
-    def start(self):
-        """The container start (boat_profile.py PROFILE), before T3 runs and before any setup prompt."""
-        output = io.StringIO()
-        with redirect_stderr(output):
-            boat_profile.prepare(self.PROFILE, start=True)
-        return output.getvalue()
-
-    def generated(self):
-        return "".join(path.read_text() for path in sorted((self.home / ".claude").rglob("*")) if path.is_file())
-
-    def assert_kept(self, path):
-        state = json.loads(self.saved.read_text())
-        self.assertEqual(state["playbook"], dict(self.attachment, path=str(path)))
-        self.assertTrue(boat_profile.applied(self.PROFILE))
-        record = json.loads(self.applied.read_text())["playbook"]
-        self.assertEqual(record["label"], "agent-playbook (version 7.1.0)")
-        self.assertEqual(record["assignments"], self.earlier["assignments"])
-        self.assertEqual(record["assignments"]["lead"]["entries"][0]["family"], "opus")
-        self.assertEqual(sorted(record["roles"]), sorted(self.earlier["roles"]))
-        for role, text in record["roles"].items():
-            self.assertEqual(text.replace("agent-playbook (version 7.1.0)", self.EARLIER_LABEL, 1),
-                             self.earlier["roles"][role])
-        self.assertNotIn("NEWER-RELEASE", self.generated())
-        self.assertNotIn("7.2.0", self.generated())
-        self.assertFalse(boat_profile.held_path(self.PROFILE).exists())
-        self.assertEqual(playbook.load(str(path)).version, "7.1.0")
-
-    def assert_held(self):
-        self.assertEqual(json.loads(self.saved.read_text())["playbook"], self.attachment)  # The choice is unchanged.
-        self.assertFalse(self.applied.exists())  # No worker starts from it, nor from the new image's release.
-        with self.assertRaisesRegex(playbook.PlaybookError, "could not be restored"):
-            boat_profile.applied(self.PROFILE)  # As for any attachment that cannot be read (t3-boat status).
-        self.assertNotIn("NEWER-RELEASE", self.generated())
-        self.assertNotIn("7.2.0", self.generated())
-        self.assertFalse(list((self.home / ".claude/skills").glob("playbook-*")))
-        with self.assertRaisesRegex(playbook.PlaybookError, "could not be restored"):
-            boat_profile.check_attachment(self.PROFILE, self.attachment)
-        self.assertIn("cannot be read: ", test_setup_playbook.cli.describe(self.attachment, self.PROFILE))
-        self.assertNotIn("7.2.0", test_setup_playbook.cli.describe(self.attachment, self.PROFILE))
-
-    def test_a_replaced_image_keeps_the_applied_release_from_its_tag_and_later_starts_offline(self):
-        self.replace_image()
-        output = self.start()
-        self.assertIn(f"kept at {self.kept}", output)
-        self.assert_kept(self.kept)
-        self.assertEqual(sorted(p.name for p in (self.home / "teams").iterdir()), ["agent-playbook-7.1.0", "harbor"])
-        # A later start reads the copy on the volume, offline, and changes nothing.
-        self.offline()
-        before = {path: path.read_bytes() for path in (self.saved, self.applied)}
-        self.assertEqual(self.start(), "")
-        self.assert_kept(self.kept)
-        self.assertEqual({path: path.read_bytes() for path in before}, before)
-
-    def test_the_container_start_command_restores_it_before_applying(self):
-        # What `t3-boat serve` runs before T3: lib/boat_profile.py PROFILE.
-        self.replace_image()
-        output = io.StringIO()
-        with patch.object(sys, "argv", ["boat_profile.py", self.PROFILE]), redirect_stderr(output):
-            runpy.run_path(str(ROOT / "lib/boat_profile.py"), run_name="__main__")
-        self.assertIn(f"kept at {self.kept}", output.getvalue())
-        self.assert_kept(self.kept)
-
-    def test_an_image_that_still_bundles_the_applied_release_is_copied_offline(self):
-        self.offline()
-        self.start()
-        self.assert_kept(self.kept)
-
-    def test_a_saved_copy_of_the_applied_version_is_used_offline(self):
-        playbook_fetch.keep_bundled(self.home / "teams", self.bundled)
-        self.replace_image()
-        self.offline()
-        self.start()
-        self.assert_kept(self.kept)
-
-    def test_an_unavailable_tag_keeps_the_record_and_applies_no_new_release(self):
-        self.replace_image()
-        git(self.repository, "tag", "-d", "v7.1.0")
-        output = self.start()
-        self.assertIn("could not be restored", output)
-        self.assertIn("git fetch failed", output)
-        held = boat_profile.held_path(self.PROFILE)
-        self.assertIn(f"{held} keeps the record", output)
-        self.assertEqual(held.read_text(), self.record)  # The record of the applied release is kept as evidence.
-        self.assert_held()
-        self.assertFalse(self.kept.exists())
-        # Setup's Enter does not attach the new image's release in its place.
-        result, shown = self.choose(self.PROFILE, self.attachment, "", "none")
-        self.assertIsNone(result)
-        self.assertIn("could not be restored", shown)
-        self.assertNotIn("Attaching", shown)
-        # Once the tag can be fetched again, the next start restores the release from the kept record.
-        git(self.repository, "tag", "-a", "-m", "release", "v7.1.0", "HEAD")
-        self.start()
-        self.assert_kept(self.kept)
-
-    def test_without_a_matching_record_no_new_release_is_applied_until_setup_chooses(self):
-        self.applied.unlink()
-        self.replace_image()
-        output = self.start()
-        self.assertIn("could not be restored", output)
-        self.assert_held()
-        # The owner chooses in setup: `bundled` copies the new image's release and applies it; the hold ends.
-        result, _ = self.choose(self.PROFILE, self.attachment, "bundled")
-        newer = self.home / "teams/agent-playbook-7.2.0"
-        self.assertEqual(result, dict(self.attachment, path=str(newer)))
-        state = dict(json.loads(self.saved.read_text()), playbook=result)
-        boat_profile.prepare(self.PROFILE, state, loaded=boat_profile.check_attachment(self.PROFILE, result))
-        self.assertFalse(boat_profile.held_path(self.PROFILE).exists())
-        self.assertTrue(boat_profile.applied(self.PROFILE))
-        self.assertIn("NEWER-RELEASE", self.generated())
-
-    def test_a_tag_that_differs_from_the_applied_release_is_not_used(self):
-        self.replace_image()
-        (self.repository / "crew/lead/ROLE.md").write_text("# lead\n\nRETAGGED\n")
-        git(self.repository, "commit", "--quiet", "-am", "retag")
-        git(self.repository, "tag", "-f", "-a", "-m", "release", "v7.1.0")
-        output = self.start()
-        self.assertIn("could not be restored", output)
-        self.assert_held()
-        self.assertNotIn("RETAGGED", self.generated())
 
 
 class SetupSuggestedTests(Suggested, unittest.TestCase):

@@ -608,75 +608,10 @@ if [[ $kind == bundled ]]; then
   offered=$(printf '\n' | docker exec -i "$container" python3 -c \
     'import runpy; print(runpy.run_path("/opt/t3-boat/bin/t3-boat")["choose_playbook"]("claude-only", None))')
   require 'choose_playbook' "$offered" "'bundled' for agent-playbook (version 99.0.0) at /opt/t3-boat/playbook"
-  newer_image=$image
   cleanup
   container=
   volume=
-
-  # A bundled choice that T3 Boat v1.0.1 and earlier saved: the image's own folder, applied from there, with a record
-  # whose label names the commit that version pinned, and no copy on the volume. A start of the newer image, offline,
-  # finds neither that release in its image nor a saved copy, and cannot fetch the tag: nothing from the newer image
-  # is applied and the record is kept. A start of an image that still bundles the release copies it to the volume, and
-  # later starts of the newer image keep it, offline.
-  image=$original_image
-  volume=$(docker volume create)
-  start
-  run_setup $'bundled\n\n\n\n'
-  docker exec -i "$container" python3 - <<'PYTHON'
-import json, shutil, sys
-sys.path.insert(0, "/opt/t3-boat/lib")
-import boat_profile
-state = boat_profile.read_state("claude-only")
-shutil.rmtree(state["playbook"]["path"])
-state["playbook"]["path"] = "/opt/t3-boat/playbook"
-boat_profile.prepare("claude-only", state)
-path = boat_profile.applied_path("claude-only")
-record = json.loads(path.read_text())
-label = record["playbook"]["label"]
-earlier = label[:-1] + ", commit 4fec124cb74f)"
-record["playbook"]["label"] = earlier
-record["playbook"]["roles"] = {role: text.replace(label, earlier, 1) for role, text in record["playbook"]["roles"].items()}
-path.write_text(json.dumps(record, indent=2) + "\n")
-shutil.copy(path, "/data/earlier-record.json")
-PYTHON
-  docker exec "$container" test ! -e "$kept"
-  image=$newer_image
-  restart
-  status=$(status_output "$container")
-  require 't3-boat status' "$status" '[missing] Global profile claude-only applied'
-  require 't3-boat status' "$status" 'Playbook: cannot be read: /opt/t3-boat/playbook: the bundled playbook this profile applied before the image was replaced could not be restored'
-  require 'docker logs' "$(container_logs "$container")" "could not be restored after the image was replaced"
-  docker exec "$container" cmp /data/profiles/claude-only.bundled-record.json /data/earlier-record.json
-  docker exec "$container" test ! -e /data/profiles/claude-only.applied.json
-  docker exec "$container" jq -e '.playbook.path == "/opt/t3-boat/playbook"' /data/profiles/claude-only.json >/dev/null
-  docker exec "$container" sh -c '! grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md' # Nothing from the newer image's release.
-  image=$original_image
-  restart
-  require 'docker logs' "$(container_logs "$container")" "is kept at $kept"
-  kept_status() {
-    status=$(status_output "$container")
-    require 't3-boat status' "$status" '[ok] Global profile claude-only applied'
-    require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $kept, model set claude-only, team lead follows lead"
-    docker exec "$container" test ! -e /data/profiles/claude-only.bundled-record.json
-    docker exec -i "$container" python3 - "$release_version" <<'PYTHON'
-import json, sys
-earlier = json.load(open("/data/earlier-record.json"))["playbook"]
-applied = json.load(open("/data/profiles/claude-only.applied.json"))["playbook"]
-label = f"agent-playbook (version {sys.argv[1]})"
-assert applied["label"] == label, applied["label"]
-assert applied["assignments"] == earlier["assignments"], "model assignments changed"
-assert {role: text.replace(label, earlier["label"], 1) for role, text in applied["roles"].items()} == earlier["roles"]
-PYTHON
-  }
-  kept_status
-  image=$newer_image
-  restart
-  kept_status
-  docker exec "$container" sh -c '! grep -rqs -e "version 99.0.0" /data/.claude/skills /data/.claude/CLAUDE.md' # Nothing from the newer image's release.
-  cleanup
-  container=
-  volume=
-  docker rmi "$newer_image" >/dev/null
+  docker rmi "$image" >/dev/null
   image=$original_image
 fi
 

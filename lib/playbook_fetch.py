@@ -56,10 +56,6 @@ MAX_ENTRIES = 10000     # Entries of a folder compared with a download.
 REQUEST_TIMEOUT = 30
 TIMEOUT = 300
 SHOWN = 5               # Differences named in one message.
-# The file the bundling helper of earlier T3 Boat versions wrote beside the release's files, at the top of its output,
-# to name the commit it had pinned. Only the bundling helper allows it in a folder it reuses (bundle); it is neither read
-# nor trusted, and every other file must still be exactly the release's.
-EARLIER_HELPER_FILE = ".commit"
 
 
 class FetchError(Exception):
@@ -233,11 +229,10 @@ def _read(path):
         return handle.read(MAX_TREE + 1)
 
 
-def differences(root, files, tag, allowed=()):
+def differences(root, files, tag):
     """How the folder `root` differs from a download: `files` maps each downloaded file's relative path to its
     SHA-256. Each difference is a sentence naming a path relative to `root`; none means the folder holds exactly
-    those files, each a regular file, with no link anywhere. A name in `allowed` may also be at the top of the folder,
-    as a regular file of any content."""
+    those files, each a regular file, with no link anywhere."""
     root = Path(root)
     found, seen, total = [], set(), 0
     folders = {"/".join(path.split("/")[:end]) for path in files for end in range(1, path.count("/") + 1)}
@@ -266,8 +261,6 @@ def differences(root, files, tag, allowed=()):
                 continue
             if stat.S_ISLNK(kind):
                 found.append(f"{rel} is a link")
-            elif rel in allowed and rel not in files and stat.S_ISREG(kind):
-                continue
             elif stat.S_ISDIR(kind):
                 if rel in folders:
                     pending.append(rel)
@@ -341,13 +334,12 @@ def _validate(tree, files, release):
         raise FetchError(f"release {release.tag} cannot be kept: {summary(found)}")
 
 
-def _save(target, release, fill, allowed=()):
+def _save(target, release, fill):
     """Write a release into a temporary folder next to `target` (fill(work, tree) writes it under `tree` and returns
     the SHA-256 of each file by its relative path), validate it in full, then give it its folder by a rename.
     A folder already at `target` is used only if it holds exactly those files; otherwise Mismatch names the
-    differences and the folder is never changed or replaced: it may be the owner's; `allowed` names files it may
-    also hold (differences). Returns the files. Raises FetchError naming the reason; nothing is left behind by a
-    failure."""
+    differences and the folder is never changed or replaced: it may be the owner's. Returns the files. Raises
+    FetchError naming the reason; nothing is left behind by a failure."""
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=".download-", dir=target.parent))
@@ -359,7 +351,7 @@ def _save(target, release, fill, allowed=()):
         files = fill(work, tree)
         _validate(tree, files, release)
         if target.exists() or target.is_symlink():
-            if found := differences(target, files, release.tag, allowed):
+            if found := differences(target, files, release.tag):
                 raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
         else:
             try:
@@ -373,10 +365,10 @@ def _save(target, release, fill, allowed=()):
     return files
 
 
-def _fetch(teams, target=None, allowed=(), release=None):
-    """Download the latest release, or `release` when given, and return (folder, release, files). The folder is
-    `target`, by default destination(teams, release); see _save."""
-    release = release or latest_release()
+def _fetch(teams, target=None):
+    """Download the latest release and return (folder, release, files). The folder is `target`, by default
+    destination(teams, release); see _save."""
+    release = latest_release()
     target = Path(target) if target else destination(teams, release)
 
     def download(work, tree):
@@ -385,7 +377,7 @@ def _fetch(teams, target=None, allowed=(), release=None):
         _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", REPOSITORY, "refs/tags/" + release.tag)
         tree_id = _git(work, "rev-parse", "--verify", "FETCH_HEAD^{tree}").decode().strip()
         return _write_tree(work, tree, tree_id, release.tag)
-    return target, release, _save(target, release, download, allowed)
+    return target, release, _save(target, release, download)
 
 
 def fetch(teams, target=None):
@@ -393,14 +385,14 @@ def fetch(teams, target=None):
     return _fetch(teams, target)[0]
 
 
-def _applied(target, release, files, allowed=()):
+def _applied(target, release, files):
     """The release in `target` as a loaded package, checked against `files` in the very read that is applied.
     Raises Mismatch if the folder differs from them, also when it changes after _save compared it."""
     try:
         package = playbook.load(str(target))
     except playbook.PlaybookError as error:
         raise Mismatch(f"{target} does not hold release {release.tag}: {error}") from None
-    found = differences(target, files, release.tag, allowed)
+    found = differences(target, files, release.tag)
     if not found and any(files.get(rel) != digest for rel, digest in package.files.items()):
         found = ["it changed while it was read"]
     if found:
@@ -408,22 +400,10 @@ def _applied(target, release, files, allowed=()):
     return package
 
 
-def load(teams, target=None, allowed=()):
+def load(teams, target=None):
     """The latest release as a loaded package: downloaded, and checked against the download in the very read that
     is applied (_applied)."""
-    target, release, files = _fetch(teams, target, allowed)
-    return _applied(target, release, files, allowed)
-
-
-def load_release(teams, version):
-    """The official repository's release of `version` (MAJOR.MINOR.PATCH), fetched by its tag vVERSION, not by asking
-    which release is the latest, into destination(teams, release) and loaded as load does. A release attached by an
-    earlier T3 Boat is restored this way (boat_profile.recover_bundled)."""
-    match = TAG.fullmatch("v" + (version or ""))
-    if not match:
-        raise FetchError(f"{version!r} is not a release version (MAJOR.MINOR.PATCH)")
-    target, release, files = _fetch(teams, release=Release(match[0], match[1]))
-    return _applied(target, release, files)
+    return _applied(*_fetch(teams, target))
 
 
 def _copy_tree(source, tree, tag):
@@ -476,12 +456,10 @@ def keep_bundled(teams, source):
 
 
 def bundle(path):
-    """Download the latest release into `path`, for an image built with BUNDLE_PLAYBOOK=1 (scripts/fetch-playbook).
-    An earlier output of the same release in `path` is reused, also one the earlier helper wrote with its
-    EARLIER_HELPER_FILE; anything else there is refused and left as it is."""
+    """Download the latest release into `path`, for an image built with BUNDLE_PLAYBOOK=1 (scripts/fetch-playbook)."""
     path = Path(path).absolute()
     try:
-        package = load(path.parent, path, allowed=(EARLIER_HELPER_FILE,))
+        package = load(path.parent, path)
     except FetchError as error:
         raise SystemExit(f"agent-playbook could not be bundled: {error}") from None
     print(f"Bundled {package.label()}", file=sys.stderr)
