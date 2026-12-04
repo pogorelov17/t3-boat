@@ -24,7 +24,7 @@ These rules apply to [Connect your accounts and verify a worker](setup.md#connec
 
 An AI installer must ask which path you want and wait; it must not silently defer the repository or substitute the installation repository.
 
-An AI installer must not answer the playbook, unresolved lead role, unresolved model set, lead model or repository prompts for the owner. It must pause at each undecided choice and must not ask again for a choice setup reports as inherited. After setup, it must run `docker exec t3-boat t3-boat status` and report the exact profile; playbook name, version and commit or `none`; lead role and model set when present; lead model; repository URL or an explicit defer; Boat environment and credential profile; providers and models that replied; the temporary VM ID and confirmed deletion; and whether that VM read the selected repository's refs. It must not report repository setup as complete while status says access is deferred.
+An AI installer must not answer the playbook, unresolved lead role, unresolved model set, lead model or repository prompts for the owner. It must pause at each undecided choice and must not ask again for a choice setup reports as inherited. After setup, it must run `docker exec t3-boat t3-boat status` and report the exact profile; playbook name and version, or `none`; lead role and model set when present; lead model; repository URL or an explicit defer; Boat environment and credential profile; providers and models that replied; the temporary VM ID and confirmed deletion; and whether that VM read the selected repository's refs. It must not report repository setup as complete while status says access is deferred.
 
 ## Connect your devices
 

@@ -28,8 +28,10 @@ AI installer: follow [Choose a playbook](ai-install.md#choose-a-playbook) before
 At the **Playbook** prompt, enter one of these:
 
 - **Enter** for none: a generic worker. This is the default on a fresh install.
-- `agent-playbook` to download [agent-playbook](https://github.com/pogorelov17/agent-playbook) in the version selected for this T3 Boat release.
+- `agent-playbook` to download the [latest release](https://github.com/pogorelov17/agent-playbook/releases/latest) of [agent-playbook](https://github.com/pogorelov17/agent-playbook) into `/data/teams/agent-playbook-VERSION` and attach it. Setup asks GitHub Releases over HTTPS which stable release is the latest (through GitHub's API, or through the repository's [latest-release link](https://github.com/pogorelov17/agent-playbook/releases/latest) while the API rate-limits your server's address), fetches its tag from the official repository, and attaches it only if its `team.json` names the tag's version and it is a valid package. It is read as data; nothing from it runs on your server. If the download fails, nothing is written and your current choice stays.
 - The path of a package inside the container, such as your own package under `/data/teams`.
+
+The release you attach stays attached when agent-playbook publishes a newer one: container starts and **Enter** at this prompt keep it, without the network. To move to the newest release, enter `agent-playbook` again; it lands in its own folder next to the one you had. Entering `agent-playbook` while a folder for the latest version already exists reuses it only if it holds exactly that release's files; a folder you changed is refused and left as it is.
 
 To use the current [agent-playbook main branch](https://github.com/pogorelov17/agent-playbook/tree/main) instead, run this before setup and enter `/data/teams/agent-playbook-main` at the prompt:
 

@@ -22,9 +22,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test helpers without any playbook
         run: python3 -m unittest discover -s tests -v
-      # The default image must build without the playbook repository: its address here cannot be reached.
+      # The default image never downloads a playbook: only BUNDLE_PLAYBOOK=1 runs scripts/fetch-playbook.
       - name: Build the generic image
-        run: docker build --build-arg PLAYBOOK_REPOSITORY=https://playbook.invalid/none.git -t t3-boat:test .
+        run: docker build -t t3-boat:test .
       - name: Smoke-test clean and attached installations
         run: bash tests/smoke-image.sh t3-boat:test generic
       - name: Verify optional Claude installation

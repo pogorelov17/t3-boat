@@ -50,17 +50,14 @@ class PackageTests(unittest.TestCase):
         self.assertIn("COMMON-REPORT", loaded.bundle("rigger"))
         self.assertEqual(playbook.load(active).name, "second")
 
-    def test_metadata_links_cannot_cross_the_pinned_release(self):
+    def test_metadata_links_cannot_cross_the_release(self):
         first = write_package(self.root, name="first")
         second = write_package(self.root.parent / "second", name="second")
         pointer = self.root.parent / "active"
-        for filename in ("team.json", ".commit"):
+        for filename in ("team.json",):
             with self.subTest(filename=filename):
                 pointer.symlink_to(first)
                 original = first / filename
-                if filename == ".commit":
-                    original.write_text("a" * 40)
-                    (second / filename).write_text("b" * 40)
                 target = original.with_suffix(".metadata")
                 original.rename(target)
                 (second / filename).rename(second / target.name)
@@ -210,7 +207,7 @@ class PackageTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-        # A FIFO in place of the optional commit file is ignored, not waited on.
+        # A FIFO the manifest does not name is never opened, so never waited on.
         root = write_package(self.root)
         os.mkfifo(root / ".commit")
         result = self.load_quickly(root)
@@ -293,7 +290,7 @@ class PackageTests(unittest.TestCase):
 BUNDLED = Path(os.environ.get("T3_BOAT_PLAYBOOK") or playbook.BUNDLED)
 
 
-@unittest.skipUnless((BUNDLED / "team.json").is_file(), "fetch the pinned playbook with scripts/fetch-playbook playbook")
+@unittest.skipUnless((BUNDLED / "team.json").is_file(), "fetch the latest playbook with scripts/fetch-playbook playbook")
 class BundledPackageTests(unittest.TestCase):
     """The real agent-playbook package, read without changes to it or to T3 Boat."""
 
