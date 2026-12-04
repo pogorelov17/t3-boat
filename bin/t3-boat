@@ -387,7 +387,9 @@ def choose_playbook(profile, current):
     Entering `agent-playbook` downloads the latest stable release of the suggested package into /data/teams, as
     data, and attaches it like any other path; nothing is downloaded unless the owner enters it. A failed download
     leaves the current choice in place and asks again. An attached release stays attached when a newer one is
-    published: Enter keeps the current playbook without the network.
+    published: Enter keeps the current playbook without the network. Entering `bundled` copies the image's release
+    into /data/teams the same way, offline, so it stays attached when the image is replaced by one that bundles
+    another release.
 
     The package is the read the owner saw here: its roles, counts and model sets. Setup passes it on, so the model
     suggestion and every generated file describe that same release even if the path is switched to another one
@@ -414,9 +416,11 @@ def choose_playbook(profile, current):
     choices = "Enter to keep it, 'none' to detach" if current else "Enter for none"
     choices += ", 'agent-playbook' for the suggested playbook"
     if bundled:
-        choices += f", 'bundled' for {bundled.label()}"
+        choices += (f", 'bundled' for {bundled.label()} (copied into {teams}/agent-playbook-VERSION, so it stays "
+                    "selected when the image is replaced)")
     choices += ", or the absolute path of a package directory in the container (for example under /data/teams)"
     print(choices + ".")
+    other = "Enter to keep the current playbook, 'none' to detach it" if current else "Enter for none"
     while True:
         reply = input("Playbook: ").strip()
         package = None
@@ -427,9 +431,19 @@ def choose_playbook(profile, current):
         elif reply.lower() == "none":
             return None, None
         elif reply.lower() == "bundled" and bundled:
-            path = str(bundled.root)
+            try:  # Copied to the volume: a later image may bundle another release at the same path.
+                package = playbook_fetch.keep_bundled(teams, bundled.root)
+            except playbook_fetch.Mismatch as error:
+                print(f"The bundled playbook was not attached: {error}. Nothing was changed, and the folder was left "
+                      f"as it is. Enter its path to attach it as your own package, move it away and enter 'bundled' "
+                      f"to copy the release again, {other}, or the path of another package directory in the "
+                      "container.")
+                continue
+            except playbook_fetch.FetchError as error:
+                print(f"The bundled playbook could not be copied: {error}. Nothing was changed. Enter {other}, or "
+                      "the path of a package directory in the container.")
+                continue
         elif reply.lower() == "agent-playbook":
-            other = "Enter to keep the current playbook, 'none' to detach it" if current else "Enter for none"
             print(f"Downloading the latest release of {playbook_fetch.URL} ...", flush=True)
             try:
                 package = playbook_fetch.load(teams)  # Checked against the download in the read that is applied.

@@ -48,8 +48,9 @@ RUN chmod -R a+rX,go-w /opt/t3-boat/bin /opt/t3-boat/lib /opt/t3-boat/skills && 
 
 # Optional, off by default: `--build-arg BUNDLE_PLAYBOOK=1` adds agent-playbook's latest stable release at build
 # time (scripts/fetch-playbook, the same download as setup's `agent-playbook` choice), which setup then offers as the
-# `bundled` playbook. The default image contains no playbook, and neither its build nor a running container fetches
-# or needs one.
+# `bundled` playbook: selected, it is copied into /data/teams/agent-playbook-VERSION and attached from there, so a
+# later image that bundles a newer release does not change the selection. The default image contains no playbook,
+# and neither its build nor a running container fetches or needs one.
 ARG BUNDLE_PLAYBOOK=0
 RUN --mount=type=bind,source=scripts/fetch-playbook,target=/tmp/fetch-playbook \
     case "$BUNDLE_PLAYBOOK" in 0|1) ;; *) echo 'BUNDLE_PLAYBOOK must be 0 or 1' >&2; exit 1 ;; esac; \

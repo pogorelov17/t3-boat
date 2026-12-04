@@ -70,7 +70,8 @@ class ChoosePlaybookTests(unittest.TestCase):
 
     def test_conventional_lead_and_exact_provider_set_are_inherited(self):
         result, output = self.choose("claude-only", None, "bundled")
-        self.assertEqual(result, {"path": str(self.bundled), "model_set": "claude-only", "lead_role": "lead"})
+        kept = self.home / "teams/agent-playbook-7.1.0"  # The bundled release, copied to the volume.
+        self.assertEqual(result, {"path": str(kept), "model_set": "claude-only", "lead_role": "lead"})
         self.assertIn("Team lead role: lead (inherited from agent-playbook", output)
         self.assertIn("Model set: claude-only (inherited from provider profile claude-only)", output)
         self.assertNotIn("Role the T3 team lead follows", output)
@@ -101,6 +102,56 @@ class ChoosePlaybookTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertNotIn("'bundled'", output)
         self.assertIn("bundled: enter an absolute directory path", output)
+
+    def offline(self):
+        """Fail the test if the bundled choice runs git or asks GitHub."""
+        import playbook_fetch
+        for name in ("_git", "read_https", "read_redirect"):
+            patcher = patch.object(playbook_fetch, name, side_effect=AssertionError(f"{name} ran"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def replace_image(self, version):
+        """Stand in for a newer image whose build bundled a newer release at the same path."""
+        for path in sorted(self.bundled.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        write_package(self.bundled, name="agent-playbook", roles={"lead": 1, "builder": 2}, version=version,
+                      sets={"claude-only": {"lead": {"provider": "claude", "family": "opus", "effort": "high"}}})
+
+    def test_the_bundled_release_stays_selected_when_the_image_is_replaced(self):
+        self.offline()
+        result, output = self.choose("claude-only", None, "bundled")
+        kept = self.home / "teams/agent-playbook-7.1.0"
+        self.assertEqual(result, {"path": str(kept), "model_set": "claude-only", "lead_role": "lead"})
+        self.assertIn(f"Attaching agent-playbook (version 7.1.0) at {kept}", output)
+        self.assertEqual(sorted(p.name for p in (self.home / "teams").iterdir()), ["agent-playbook-7.1.0", "harbor"])
+        self.assertEqual({str(p.relative_to(kept)): p.read_bytes() for p in kept.rglob("*") if p.is_file()},
+                         {str(p.relative_to(self.bundled)): p.read_bytes() for p in self.bundled.rglob("*")
+                          if p.is_file()})
+        self.assertFalse(any(os.access(p, os.X_OK) for p in kept.rglob("*") if p.is_file()))
+        self.replace_image("7.2.0")
+        self.assertEqual(playbook.load(result["path"]).version, "7.1.0")
+        again, output = self.choose("claude-only", result, "")  # Enter keeps the selected release.
+        self.assertEqual(again, result)
+        self.assertIn(f"Current playbook: agent-playbook (version 7.1.0) at {kept}", output)
+        self.assertIn("'bundled' for agent-playbook (version 7.2.0)", output)
+        # Choosing `bundled` again takes the newer image's release, in a folder of its own beside the first.
+        newer, output = self.choose("claude-only", result, "bundled", "")
+        self.assertEqual(newer["path"], str(self.home / "teams/agent-playbook-7.2.0"))
+        self.assertEqual(playbook.load(result["path"]).version, "7.1.0")
+
+    def test_a_bundled_copy_is_reused_only_when_unchanged(self):
+        self.offline()
+        first, _ = self.choose("claude-only", None, "bundled")
+        again, output = self.choose("claude-only", first, "bundled", "")
+        self.assertEqual(again, first)
+        kept = Path(first["path"])
+        (kept / "crew/lead/ROLE.md").write_text("EDITED\n")
+        result, output = self.choose("claude-only", first, "bundled", "")
+        self.assertEqual(result, first)  # Enter then keeps the current choice.
+        self.assertIn(f"The bundled playbook was not attached: {kept} does not hold release v7.1.0: "
+                      "crew/lead/ROLE.md differs from release v7.1.0. Nothing was changed", output)
+        self.assertEqual((kept / "crew/lead/ROLE.md").read_text(), "EDITED\n")
 
     def test_custom_path_after_an_invalid_one_with_explicit_role_choice(self):
         broken = write_package(self.home / "teams/broken")

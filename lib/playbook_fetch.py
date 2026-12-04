@@ -19,6 +19,10 @@ until the owner selects the suggested playbook again. A folder of that name is u
 the files just downloaded; a folder that differs is refused and left as it is, since the owner may have edited it on
 purpose. Every check runs on a temporary copy before the release gets that folder, so a refused release leaves
 nothing behind and changes no selection.
+
+An image built with BUNDLE_PLAYBOOK=1 holds the release that was the latest when it was built (bundle). Setup's
+`bundled` choice copies it into the same kind of folder, offline and under the same checks (keep_bundled), so it
+stays selected when the image is replaced by one that bundles a newer release.
 """
 import hashlib
 import http.client
@@ -384,6 +388,55 @@ def load(teams, target=None):
     """The latest release as a loaded package: downloaded, and checked against the download in the very read that
     is applied (_applied)."""
     return _applied(*_fetch(teams, target))
+
+
+def _copy_tree(source, tree, tag):
+    """Copy the files under `source` to `tree`: regular files only, nothing executable, within the download's
+    limits. Returns the SHA-256 of each file by its relative path."""
+    files, total, count, pending = {}, 0, 0, [""]
+    try:
+        while pending:
+            folder = pending.pop()
+            for entry in sorted(os.scandir(source / folder), key=lambda entry: entry.name):
+                rel = f"{folder}/{entry.name}" if folder else entry.name
+                count += 1
+                if count > MAX_ENTRIES:
+                    raise FetchError(f"release {tag} holds more than {MAX_ENTRIES} files and folders")
+                kind = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(kind):
+                    (tree / rel).mkdir()
+                    pending.append(rel)
+                elif stat.S_ISREG(kind):
+                    data = _read(entry.path)
+                    total += len(data)
+                    if total > MAX_TREE:
+                        raise FetchError(f"release {tag} holds more than {MAX_TREE} bytes")
+                    with open(tree / rel, "xb") as handle:
+                        handle.write(data)
+                    files[rel] = hashlib.sha256(data).hexdigest()
+                else:
+                    raise FetchError(f"{rel} in release {tag} is not a regular file")
+    except OSError as error:
+        raise FetchError(f"{source}: {error.strerror or error}") from None
+    return files
+
+
+def keep_bundled(teams, source):
+    """Copy the release an image built with BUNDLE_PLAYBOOK=1 holds at `source` into its own folder under `teams`,
+    named after its version as a download is, and return it loaded from there. The selection then names a folder on
+    the volume, so the release stays selected when the image is replaced by one that bundles a newer release. The
+    copy passes the same checks as a download, the same folder rule applies (_save), and nothing runs the network."""
+    source = Path(source)
+    try:
+        version = playbook.load(str(source)).version
+    except playbook.PlaybookError as error:
+        raise FetchError(f"the bundled playbook cannot be read: {error}") from None
+    match = TAG.fullmatch("v" + (version or ""))
+    if not match:
+        raise FetchError(f"the bundled playbook at {source} names no release version (MAJOR.MINOR.PATCH)")
+    release = Release(match[0], match[1])
+    target = destination(teams, release)
+    return _applied(target, release, _save(target, release, lambda work, tree: _copy_tree(source, tree, release.tag)))
 
 
 def bundle(path):
