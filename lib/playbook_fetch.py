@@ -56,6 +56,10 @@ MAX_ENTRIES = 10000     # Entries of a folder compared with a download.
 REQUEST_TIMEOUT = 30
 TIMEOUT = 300
 SHOWN = 5               # Differences named in one message.
+# The file the bundling helper before T3 Boat v1.0.2 wrote beside the release's files, at the top of its output, to
+# name the commit it had pinned. Only the bundling helper allows it in a folder it reuses (bundle); it is neither read
+# nor trusted, and every other file must still be exactly the release's.
+EARLIER_HELPER_FILE = ".commit"
 
 
 class FetchError(Exception):
@@ -229,10 +233,11 @@ def _read(path):
         return handle.read(MAX_TREE + 1)
 
 
-def differences(root, files, tag):
+def differences(root, files, tag, allowed=()):
     """How the folder `root` differs from a download: `files` maps each downloaded file's relative path to its
     SHA-256. Each difference is a sentence naming a path relative to `root`; none means the folder holds exactly
-    those files, each a regular file, with no link anywhere."""
+    those files, each a regular file, with no link anywhere. A name in `allowed` may also be at the top of the folder,
+    as a regular file of any content."""
     root = Path(root)
     found, seen, total = [], set(), 0
     folders = {"/".join(path.split("/")[:end]) for path in files for end in range(1, path.count("/") + 1)}
@@ -261,6 +266,8 @@ def differences(root, files, tag):
                 continue
             if stat.S_ISLNK(kind):
                 found.append(f"{rel} is a link")
+            elif rel in allowed and rel not in files and stat.S_ISREG(kind):
+                continue
             elif stat.S_ISDIR(kind):
                 if rel in folders:
                     pending.append(rel)
@@ -285,18 +292,34 @@ def summary(found):
     return shown + (f"; and {len(found) - SHOWN} more" if len(found) > SHOWN else "")
 
 
-def _schemas(tree, package, tag):
-    """agent-playbook's own rule, which its checker applies and the loader does not: team.json and every model set
-    file name `schema` as the JSON integer 1 (not true, not 1.0)."""
+def _release_rules(tree, package, tag):
+    """agent-playbook's own rules, which its checker applies and the loader does not, so an owner's own package is
+    still read as before: team.json and every model set file name `schema` as the JSON integer 1 (not true, not 1.0),
+    team.json names the package (a non-empty string), and every model set names a model for every role team.json
+    declares. The files are read again as data, the way the download reads them (_read)."""
+    def invalid(message):
+        return FetchError(f"release {tag} is not a valid playbook: {message}")
+
     for rel in ["team.json", *package.model_set_paths.values()]:
         try:
             data = json.loads(_read(tree / rel))
         except (OSError, ValueError, RecursionError) as error:
-            raise FetchError(f"release {tag} is not a valid playbook: {rel} cannot be read: {error}") from None
-        schema = data.get("schema") if isinstance(data, dict) else None
+            raise invalid(f"{rel} cannot be read: {error}") from None
+        if not isinstance(data, dict):
+            raise invalid(f"{rel}: expected a JSON object")
+        schema = data.get("schema")
         if type(schema) is not int or schema != 1:
-            raise FetchError(f"release {tag} is not a valid playbook: {rel}: schema must be the integer 1, "
-                             f"got {schema!r}")
+            raise invalid(f"{rel}: schema must be the integer 1, got {schema!r}")
+        if rel == "team.json":
+            name = data.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise invalid(f"{rel}: name must be a non-empty string, got {name!r}")
+            declared = list(data.get("roles") or ())
+        else:
+            assigned = data.get("roles") if isinstance(data.get("roles"), dict) else {}
+            for role in declared:
+                if role not in assigned:
+                    raise invalid(f"{rel}: role {role!r} has no model")
 
 
 def _validate(tree, files, release):
@@ -307,7 +330,7 @@ def _validate(tree, files, release):
         package = playbook.load(str(tree))
     except playbook.PlaybookError as error:
         raise FetchError(f"release {release.tag} is not a valid playbook: {error}") from None
-    _schemas(tree, package, release.tag)
+    _release_rules(tree, package, release.tag)
     if package.version != release.version:
         raise FetchError(f"release {release.tag} holds a team.json of version {package.version or 'none'}, "
                          f"not {release.version}")
@@ -318,12 +341,13 @@ def _validate(tree, files, release):
         raise FetchError(f"release {release.tag} cannot be kept: {summary(found)}")
 
 
-def _save(target, release, fill):
+def _save(target, release, fill, allowed=()):
     """Write a release into a temporary folder next to `target` (fill(work, tree) writes it under `tree` and returns
     the SHA-256 of each file by its relative path), validate it in full, then give it its folder by a rename.
     A folder already at `target` is used only if it holds exactly those files; otherwise Mismatch names the
-    differences and the folder is never changed or replaced: it may be the owner's. Returns the files. Raises
-    FetchError naming the reason; nothing is left behind by a failure."""
+    differences and the folder is never changed or replaced: it may be the owner's; `allowed` names files it may
+    also hold (differences). Returns the files. Raises FetchError naming the reason; nothing is left behind by a
+    failure."""
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=".download-", dir=target.parent))
@@ -335,7 +359,7 @@ def _save(target, release, fill):
         files = fill(work, tree)
         _validate(tree, files, release)
         if target.exists() or target.is_symlink():
-            if found := differences(target, files, release.tag):
+            if found := differences(target, files, release.tag, allowed):
                 raise Mismatch(f"{target} does not hold release {release.tag}: {summary(found)}")
         else:
             try:
@@ -349,7 +373,7 @@ def _save(target, release, fill):
     return files
 
 
-def _fetch(teams, target=None):
+def _fetch(teams, target=None, allowed=()):
     """Download the latest release and return (folder, release, files). The folder is `target`, by default
     destination(teams, release); see _save."""
     release = latest_release()
@@ -361,7 +385,7 @@ def _fetch(teams, target=None):
         _git(work, "fetch", "--quiet", "--depth", "1", "--no-tags", REPOSITORY, "refs/tags/" + release.tag)
         tree_id = _git(work, "rev-parse", "--verify", "FETCH_HEAD^{tree}").decode().strip()
         return _write_tree(work, tree, tree_id, release.tag)
-    return target, release, _save(target, release, download)
+    return target, release, _save(target, release, download, allowed)
 
 
 def fetch(teams, target=None):
@@ -369,14 +393,14 @@ def fetch(teams, target=None):
     return _fetch(teams, target)[0]
 
 
-def _applied(target, release, files):
+def _applied(target, release, files, allowed=()):
     """The release in `target` as a loaded package, checked against `files` in the very read that is applied.
     Raises Mismatch if the folder differs from them, also when it changes after _save compared it."""
     try:
         package = playbook.load(str(target))
     except playbook.PlaybookError as error:
         raise Mismatch(f"{target} does not hold release {release.tag}: {error}") from None
-    found = differences(target, files, release.tag)
+    found = differences(target, files, release.tag, allowed)
     if not found and any(files.get(rel) != digest for rel, digest in package.files.items()):
         found = ["it changed while it was read"]
     if found:
@@ -384,10 +408,11 @@ def _applied(target, release, files):
     return package
 
 
-def load(teams, target=None):
+def load(teams, target=None, allowed=()):
     """The latest release as a loaded package: downloaded, and checked against the download in the very read that
     is applied (_applied)."""
-    return _applied(*_fetch(teams, target))
+    target, release, files = _fetch(teams, target, allowed)
+    return _applied(target, release, files, allowed)
 
 
 def _copy_tree(source, tree, tag):
@@ -440,10 +465,12 @@ def keep_bundled(teams, source):
 
 
 def bundle(path):
-    """Download the latest release into `path`, for an image built with BUNDLE_PLAYBOOK=1 (scripts/fetch-playbook)."""
+    """Download the latest release into `path`, for an image built with BUNDLE_PLAYBOOK=1 (scripts/fetch-playbook).
+    An earlier output of the same release in `path` is reused, also one the earlier helper wrote with its
+    EARLIER_HELPER_FILE; anything else there is refused and left as it is."""
     path = Path(path).absolute()
     try:
-        package = load(path.parent, path)
+        package = load(path.parent, path, allowed=(EARLIER_HELPER_FILE,))
     except FetchError as error:
         raise SystemExit(f"agent-playbook could not be bundled: {error}") from None
     print(f"Bundled {package.label()}", file=sys.stderr)

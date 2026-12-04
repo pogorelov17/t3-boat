@@ -441,6 +441,60 @@ class FetchTests(Suggested, unittest.TestCase):
                 self.assertIn(f"release {tag} is not a valid playbook: {message}", str(caught.exception))
                 self.assert_nothing_left()
 
+    def test_a_release_without_a_package_name_or_with_a_role_missing_from_a_model_set_is_refused(self):
+        # agent-playbook's own checker, which the bundled build ran before T3 Boat validated the download itself,
+        # requires a non-empty package name and a model in every model set for every role team.json declares.
+        # T3 Boat's loader alone accepts both (it names an unnamed package "playbook" and leaves a role without a
+        # model to the team lead), so the download refuses them before the release gets its folder.
+        self.use_repository()
+        manifest = json.loads((self.repository / "team.json").read_text())
+        both = {"helm": {"provider": "codex", "family": "sol", "effort": "high"},
+                "deck": {"provider": "codex", "family": "luna", "effort": "low"}}
+        cases = (("no name", {"name": None}, both, "team.json: name must be a non-empty string, got None"),
+                 ("empty name", {"name": " "}, both, "team.json: name must be a non-empty string, got ' '"),
+                 ("number name", {"name": 7}, both, "team.json: name must be a non-empty string, got 7"),
+                 ("role without a model", {}, {"helm": both["helm"]}, "sets/solo.json: role 'deck' has no model"))
+        for number, (label, fields, assignments, message) in enumerate(cases):
+            with self.subTest(label):
+                tag = f"v7.{number + 2}.0"
+                written = dict(manifest, version=tag[1:], model_sets={"solo": "sets/solo.json"})
+                for key, value in fields.items():
+                    if value is None:
+                        del written[key]
+                    else:
+                        written[key] = value
+                (self.repository / "sets").mkdir(exist_ok=True)
+                (self.repository / "sets/solo.json").write_text(
+                    json.dumps({"schema": 1, "name": "solo", "roles": assignments}))
+                (self.repository / "team.json").write_text(json.dumps(written))
+                self.assertIsNotNone(playbook.load(str(self.repository)))  # T3 Boat's loader alone accepts it.
+                git(self.repository, "add", "-A")
+                git(self.repository, "commit", "--quiet", "-m", tag)
+                git(self.repository, "tag", tag)
+                self.publish(tag)
+                with self.assertRaises(playbook_fetch.FetchError) as caught:
+                    playbook_fetch.load(self.home / "teams")
+                self.assertIs(type(caught.exception), playbook_fetch.FetchError)
+                self.assertIn(f"release {tag} is not a valid playbook: {message}", str(caught.exception))
+                self.assert_nothing_left()
+                # The same package in an image's bundled copy is refused before it is copied or selected.
+                bundled = self.home / f"image-{number}"
+                shutil.copytree(self.repository, bundled, ignore=shutil.ignore_patterns(".git"))
+                with self.assertRaises(playbook_fetch.FetchError) as caught:
+                    playbook_fetch.keep_bundled(self.home / "teams", bundled)
+                self.assertIn(f"release {tag} is not a valid playbook: {message}", str(caught.exception))
+                self.assert_nothing_left()
+        # A complete release with the same model set is accepted.
+        (self.repository / "sets/solo.json").write_text(json.dumps({"schema": 1, "name": "solo", "roles": both}))
+        (self.repository / "team.json").write_text(json.dumps(dict(manifest, version="7.9.0",
+                                                                   model_sets={"solo": "sets/solo.json"})))
+        git(self.repository, "add", "-A")
+        git(self.repository, "commit", "--quiet", "-m", "complete")
+        git(self.repository, "tag", "v7.9.0")
+        self.publish("v7.9.0")
+        self.assertEqual(playbook_fetch.load(self.home / "teams").model_set("solo")["roles"]["deck"][0]["family"],
+                         "luna")
+
     def test_a_release_over_a_limit_is_refused_before_its_folder_is_created(self):
         # Every check the attached read runs also runs before the release gets its folder, so a refused release
         # leaves no folder of its version behind to block a later valid one of the same version.
@@ -501,6 +555,57 @@ class FetchTests(Suggested, unittest.TestCase):
         self.assertIn(f"suggested-crew (version 7.1.0) at {target}", result.stderr)
         self.assertEqual(playbook.load(str(target)).version, "7.1.0")
         self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["playbook"])
+
+    def bundle(self, target):
+        return subprocess.run(
+            [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import playbook_fetch; "
+             "playbook_fetch.REPOSITORY = sys.argv[3]; playbook_fetch.read_https = lambda url: sys.argv[4].encode(); "
+             "playbook_fetch.bundle(sys.argv[2])",
+             str(ROOT / "lib"), str(target), playbook_fetch.REPOSITORY, self.latest.decode()],
+            capture_output=True, text=True)
+
+    def test_the_bundled_build_reuses_an_earlier_helper_output_of_the_same_release(self):
+        # The helper before this change (scripts/fetch-playbook at a pinned commit) wrote a `.commit` file beside the
+        # release's files and reused its output when that file named its pin. Run again on that untouched output of
+        # the same release, the helper reuses it: every other file must still be exactly the release's, and the
+        # `.commit` file is neither read nor trusted, only allowed as a regular file at the top.
+        self.use_repository()
+        target = self.home / "image/playbook"
+        self.assertEqual(self.bundle(target).returncode, 0)
+        (target / ".commit").write_text("4fec124cb74fe4be2791db9aa04380033dc78ce4\n")
+        before = snapshot(target)
+        result = self.bundle(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"suggested-crew (version 7.1.0) at {target}", result.stderr)
+        self.assertEqual(snapshot(target), before)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["playbook"])
+        # Anything else that differs is still refused and left as it is, also beside a `.commit` file.
+        (target / "crew/helm/ROLE.md").write_text("EDITED\n")
+        before = snapshot(target)
+        result = self.bundle(target)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("crew/helm/ROLE.md differs from release v7.1.0", result.stderr)
+        self.assertEqual(snapshot(target), before)
+        (target / "crew/helm/ROLE.md").write_bytes(
+            subprocess.run(["git", "-C", str(self.repository), "show", "v7.1.0:crew/helm/ROLE.md"],
+                           capture_output=True, check=True).stdout)
+        for kind in ("folder", "link"):
+            with self.subTest(kind):
+                (target / ".commit").unlink() if not (target / ".commit").is_dir() else (target / ".commit").rmdir()
+                if kind == "folder":
+                    (target / ".commit").mkdir()
+                else:
+                    (target / ".commit").symlink_to("team.json")
+                result = self.bundle(target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(".commit", result.stderr)
+        # The setup download keeps no such allowance: its folder never held a `.commit` file.
+        (target / ".commit").unlink()
+        teams = self.home / "teams"
+        shutil.copytree(target, self.target)
+        (self.target / ".commit").write_text("4fec124cb74fe4be2791db9aa04380033dc78ce4\n")
+        with self.assertRaisesRegex(playbook_fetch.Mismatch, r"\.commit was added"):
+            playbook_fetch.load(teams)
 
     def test_the_bundle_script_uses_the_same_download(self):
         script = (ROOT / "scripts/fetch-playbook").read_text()

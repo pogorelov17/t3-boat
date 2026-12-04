@@ -46,10 +46,13 @@ class ChoosePlaybookTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.custom = write_package(self.home / "teams/harbor")
-        # A stand-in for the image's bundled copy, shaped like agent-playbook: a `lead` role and per-profile sets.
+        # A stand-in for the image's bundled copy, shaped like agent-playbook: a `lead` role and per-profile sets that,
+        # as agent-playbook's own rules require of a release, name a model for every role.
         self.bundled = write_package(self.home / "bundled", name="agent-playbook", roles={"lead": 1, "builder": 2},
-                                     sets={"codex-only": {"lead": {"provider": "codex", "family": "astra", "effort": "high"}},
-                                           "claude-only": {"lead": {"provider": "claude", "family": "opus", "effort": "high"}}})
+                                     sets={"codex-only": {"lead": {"provider": "codex", "family": "astra", "effort": "high"},
+                                                          "builder": {"provider": "codex", "family": "luna", "effort": "low"}},
+                                           "claude-only": {"lead": {"provider": "claude", "family": "opus", "effort": "high"},
+                                                           "builder": {"provider": "claude", "family": "haiku", "effort": "low"}}})
         bundled = patch.object(playbook, "BUNDLED", self.bundled)
         bundled.start()
         self.addCleanup(bundled.stop)
@@ -116,7 +119,8 @@ class ChoosePlaybookTests(unittest.TestCase):
         for path in sorted(self.bundled.rglob("*"), reverse=True):
             path.rmdir() if path.is_dir() else path.unlink()
         write_package(self.bundled, name="agent-playbook", roles={"lead": 1, "builder": 2}, version=version,
-                      sets={"claude-only": {"lead": {"provider": "claude", "family": "opus", "effort": "high"}}})
+                      sets={"claude-only": {"lead": {"provider": "claude", "family": "opus", "effort": "high"},
+                                            "builder": {"provider": "claude", "family": "haiku", "effort": "low"}}})
 
     def test_the_bundled_release_stays_selected_when_the_image_is_replaced(self):
         self.offline()
