@@ -24,16 +24,19 @@ remove_host_dir() {  # Files the container user wrote into a bind mount may belo
   rm -rf "$host_dir"
 }
 trap 'cleanup; remove_host_dir' EXIT
-# The suggested playbook's real pinned release, for the generic image: downloaded on this host by the same code the
-# image runs, because the containers here have no network. The bundled image already holds it.
+# The suggested playbook's real latest release, for the generic image: downloaded on this host by the same code the
+# image runs, because the containers here have no network. The bundled image already holds the release that was the
+# latest when it was built.
 lib=$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)
-pinned_commit=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import playbook_pin; print(playbook_pin.COMMIT)' "$lib")
-release_name=agent-playbook-${pinned_commit:0:12}
 if [[ $kind == generic ]]; then
-  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import playbook_fetch; playbook_fetch.load(sys.argv[2])' \
-    "$lib" "$host_dir"
-  [[ -f $host_dir/$release_name/.commit ]]
+  release_version=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import playbook_fetch
+print(playbook_fetch.load(sys.argv[2]).version)' "$lib" "$host_dir")
+else
+  release_version=$(docker run --rm --network none --entrypoint jq "$image" -r .version /opt/t3-boat/playbook/team.json)
 fi
+[[ $release_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "the latest release names version '$release_version'" >&2; exit 1; }
+release_name=agent-playbook-$release_version
+[[ $kind == bundled || -f $host_dir/$release_name/team.json ]]
 
 # The image contains a playbook exactly when it was built to bundle one.
 if docker run --rm --network none --entrypoint test "$image" -e /opt/t3-boat/playbook; then
@@ -281,55 +284,67 @@ for profile in codex-only claude-only codex+claude; do
         exit 1
       fi
       require 't3-boat status' "$status" 'Playbook: none'
-      require 't3-boat setup' "$setup_output" "Suggested: agent-playbook, https://github.com/pogorelov17/agent-playbook at commit 4fec124cb74f."
+      require 't3-boat setup' "$setup_output" "Suggested: agent-playbook, the latest release of https://github.com/pogorelov17/agent-playbook."
       require 't3-boat setup' "$setup_output" "Enter for none, 'agent-playbook' for the suggested playbook"
-      require 't3-boat setup' "$setup_output" 'agent-playbook could not be downloaded: git fetch failed'
+      require 't3-boat setup' "$setup_output" 'agent-playbook could not be downloaded: https://api.github.com/repos/pogorelov17/agent-playbook/releases/latest cannot be read: '
       require 't3-boat setup' "$setup_output" "Nothing was changed. Check this server's network and enter 'agent-playbook' to retry"
       [[ -z $(docker exec "$container" ls /data/teams) ]] || { echo "a failed download left files in /data/teams" >&2; exit 1; }
-      # The image's git downloads a pinned commit as plain data, here from a repository inside the container.
+      # The image's code downloads the latest release as plain data, here from a repository inside the container and
+      # a stand-in for GitHub's latest-release answer. A newer release is taken without any change to T3 Boat, a tag
+      # that differs from its package version is refused, and a changed folder is refused and left as it is.
       docker exec "$container" sh -eu <<'SH'
 repository=$(mktemp -d)
 mkdir "$repository/guides"
 printf '# deckhand\n\nINSTRUCTIONS-FOR-deckhand\n' > "$repository/guides/deckhand.md"
 printf '#!/bin/sh\ntouch /data/package-code-ran\n' > "$repository/check.sh"
 chmod 755 "$repository/check.sh"
-printf '{"schema": 1, "name": "deck-crew", "roles": {"deckhand": {"instances": 1, "bundle": ["guides/deckhand.md"]}}}' > "$repository/team.json"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-git -C "$repository" init --quiet && git -C "$repository" add -A && git -C "$repository" commit --quiet -m package
-commit=$(git -C "$repository" rev-parse HEAD)
+release() {  # VERSION TAG
+  printf '{"schema": 1, "name": "deck-crew", "version": "%s", "roles": {"deckhand": {"instances": 1, "bundle": ["guides/deckhand.md"]}}}' "$1" > "$repository/team.json"
+  git -C "$repository" add -A && git -C "$repository" commit --quiet --allow-empty -m "$1" && git -C "$repository" tag "$2"
+}
+git -C "$repository" init --quiet
+release 3.1.0 v3.1.0
+release 3.2.0 v3.2.0
+release 3.2.0 v3.3.0
 teams=$(mktemp -d)
-python3 - "$teams" "$repository" "$commit" <<'PYTHON'
-import hashlib, os, subprocess, sys
+python3 - "$teams" "$repository" <<'PYTHON'
+import json, os, sys
 sys.path.insert(0, "/opt/t3-boat/lib")
-import playbook, playbook_fetch, playbook_pin
-teams, repository, commit = sys.argv[1:]
-def git(*args):
-    return subprocess.run(["git", "-C", repository, *args], check=True, capture_output=True).stdout
-files = {}
-for entry in filter(None, git("ls-tree", "-r", "-z", commit).split(b"\0")):
-    meta, _, name = entry.partition(b"\t")
-    mode, _, blob = meta.decode().split()
-    files[name.decode()] = (mode, blob, hashlib.sha256(git("cat-file", "blob", blob)).hexdigest())
-pin = playbook_pin.Pin(commit, git("rev-parse", commit + "^{tree}").decode().strip(), files)
-package = playbook_fetch.load(teams, repository="file://" + repository, pin=pin)
+import playbook, playbook_fetch
+teams, repository = sys.argv[1:]
+playbook_fetch.REPOSITORY = "file://" + repository
+def publish(tag):
+    answer = json.dumps({"tag_name": tag, "draft": False, "prerelease": False}).encode()
+    playbook_fetch.read_https = lambda url: answer
+publish("v3.1.0")
+package = playbook_fetch.load(teams)
 target = package.root
-assert package.pin == commit and list(package.roles) == ["deckhand"], package.label()
+assert target.name == "agent-playbook-3.1.0" and list(package.roles) == ["deckhand"], package.label()
+assert package.label() == f"deck-crew (version 3.1.0) at {target}", package.label()
 assert "INSTRUCTIONS-FOR-deckhand" in package.bundle("deckhand")
 assert not os.access(target / "check.sh", os.X_OK)
+assert not (target / ".commit").exists()
 assert sorted(os.listdir(teams)) == [target.name]
-# Reuse runs no git; a changed file is then refused, named, and left as it is.
-def offline(*args, **kwargs):
-    raise AssertionError("git ran")
-playbook_fetch._git = offline
-assert playbook_fetch.load(teams, pin=pin).pin == commit
+assert playbook_fetch.load(teams).root == target  # Selected again: the same files, reused.
+publish("v3.2.0")  # A newer compatible release, published upstream only.
+assert playbook_fetch.load(teams).root.name == "agent-playbook-3.2.0"
+publish("v3.3.0")  # Its package names version 3.2.0.
+try:
+    playbook_fetch.load(teams)
+    raise AssertionError("a release whose tag differs from its package version was accepted")
+except playbook_fetch.FetchError as error:
+    assert "release v3.3.0 holds a team.json of version 3.2.0, not 3.3.0" in str(error), error
+assert sorted(os.listdir(teams)) == ["agent-playbook-3.1.0", "agent-playbook-3.2.0"]
+publish("v3.1.0")
 (target / "guides/deckhand.md").write_text("EDITED\n")
 try:
-    playbook_fetch.load(teams, pin=pin)
+    playbook_fetch.load(teams)
     raise AssertionError("a changed release was accepted")
 except playbook_fetch.Mismatch as error:
-    assert "guides/deckhand.md differs from the pinned commit" in str(error), error
+    assert "guides/deckhand.md differs from release v3.1.0" in str(error), error
 assert (target / "guides/deckhand.md").read_text() == "EDITED\n"
-assert f"unverified commit {commit[:12]}" in playbook.load(str(target), pin).label()
+assert sorted(os.listdir(teams)) == ["agent-playbook-3.1.0", "agent-playbook-3.2.0"]
 PYTHON
 test ! -e /data/package-code-ran
 rm -rf "$repository" "$teams"
@@ -346,8 +361,7 @@ SH
         done
         docker exec "$container" grep -Fq '## Attached playbook' "$skill"
         docker exec "$container" grep -Eq 'load and follow its lead guide at /data/.claude/skills/playbook-agent-playbook-lead-[0-9a-f]{8}/SKILL.md' "$note"
-        require 't3-boat status' "$status" 'Playbook: agent-playbook (version '
-        require 't3-boat status' "$status" 'commit 4fec124cb74f) at /opt/t3-boat/playbook, model set claude-only, team lead follows lead'
+        require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at /opt/t3-boat/playbook, model set claude-only, team lead follows lead"
         worker_role=$(docker exec "$container" jq -r '.roles | keys_unsorted | map(select(. != "lead"))[0]' /opt/t3-boat/playbook/team.json)
         worker_text=$(docker exec "$container" jq -r --arg role "$worker_role" '.roles[$role].bundle[0]' /opt/t3-boat/playbook/team.json)
         worker_text="<!-- file: $worker_text -->"
@@ -537,9 +551,8 @@ SH
   volume=
 done
 
-# The real pinned release in a fresh codex-only volume, offline: setup checks every file against the pin and
-# attaches it without git. A changed copy is refused and left as it is; attached by its path it is labelled
-# unverified.
+# The real latest release in a fresh codex-only volume, offline: the container has no network, so setup's
+# `agent-playbook` choice fails and changes nothing; the release copied in attaches by its path, and restarts keep it.
 profile=codex-only
 volume=$(docker volume create)
 start
@@ -549,28 +562,18 @@ if [[ $kind == generic ]]; then
 else
   docker exec "$container" cp -R /opt/t3-boat/playbook "$release"
 fi
-run_setup $'agent-playbook\n\n\n\n'
+run_setup $'agent-playbook\n'"$release"$'\n\n\n\n'
 setup_output=$(docker exec "$container" cat /data/setup-output)
-require 't3-boat setup' "$setup_output" "Checking $release against the pinned commit $pinned_commit (offline)"
-require 't3-boat setup' "$setup_output" "Attaching agent-playbook (version 1.0.0, commit ${pinned_commit:0:12}) at $release"
-[[ $setup_output != *Downloading* ]] || { echo "setup downloaded although the release was there" >&2; exit 1; }
+require 't3-boat setup' "$setup_output" 'agent-playbook could not be downloaded: '
+require 't3-boat setup' "$setup_output" "Attaching agent-playbook (version $release_version) at $release"
 status=$(status_output "$container")
 require 't3-boat status' "$status" '[ok] Global profile codex-only applied'
-require 't3-boat status' "$status" "Playbook: agent-playbook (version 1.0.0, commit ${pinned_commit:0:12}) at $release, model set codex-only, team lead follows lead"
-docker exec "$container" sh -c 'printf "TAMPERED\n" >> "$1/roles/lead/ROLE.md"' _ "$release"
-listing='cd "$1" && find . -printf "%y %m %p %l\n" | sort && find . -type f -exec sha256sum {} + | sort'
-before=$(docker exec "$container" sh -c "$listing" _ "$release")
-refused=$(printf 'agent-playbook\n\n' | docker exec -i "$container" python3 -c \
-  'import runpy; print(runpy.run_path("/opt/t3-boat/bin/t3-boat")["choose_playbook"]("codex-only", None))')
-require 'choose_playbook' "$refused" "agent-playbook was not attached: $release does not hold the pinned commit ${pinned_commit:0:12}: roles/lead/ROLE.md differs from the pinned commit"
-require 'choose_playbook' "$refused" '(None, None)'
-[[ $(docker exec "$container" sh -c "$listing" _ "$release") == "$before" ]] ||
-  { echo "the changed release was modified" >&2; exit 1; }
+require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $release, model set codex-only, team lead follows lead"
 restart
 status=$(status_output "$container")
 require 't3-boat status' "$status" '[ok] Global profile codex-only applied'
-require 't3-boat status' "$status" "Playbook: agent-playbook (version 1.0.0, unverified commit ${pinned_commit:0:12}) at $release"
-docker exec "$container" grep -Fq "unverified commit ${pinned_commit:0:12}" /data/.codex/skills/t3-boat/SKILL.md
+require 't3-boat status' "$status" "Playbook: agent-playbook (version $release_version) at $release, model set codex-only, team lead follows lead"
+docker exec "$container" grep -Fq "agent-playbook (version $release_version)" /data/.codex/skills/t3-boat/SKILL.md
 cleanup
 container=
 volume=
