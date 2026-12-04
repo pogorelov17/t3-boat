@@ -373,10 +373,10 @@ def _save(target, release, fill, allowed=()):
     return files
 
 
-def _fetch(teams, target=None, allowed=()):
-    """Download the latest release and return (folder, release, files). The folder is `target`, by default
-    destination(teams, release); see _save."""
-    release = latest_release()
+def _fetch(teams, target=None, allowed=(), release=None):
+    """Download the latest release, or `release` when given, and return (folder, release, files). The folder is
+    `target`, by default destination(teams, release); see _save."""
+    release = release or latest_release()
     target = Path(target) if target else destination(teams, release)
 
     def download(work, tree):
@@ -413,6 +413,17 @@ def load(teams, target=None, allowed=()):
     is applied (_applied)."""
     target, release, files = _fetch(teams, target, allowed)
     return _applied(target, release, files, allowed)
+
+
+def load_release(teams, version):
+    """The official repository's release of `version` (MAJOR.MINOR.PATCH), fetched by its tag vVERSION, not by asking
+    which release is the latest, into destination(teams, release) and loaded as load does. A release attached by an
+    earlier T3 Boat is restored this way (boat_profile.recover_bundled)."""
+    match = TAG.fullmatch("v" + (version or ""))
+    if not match:
+        raise FetchError(f"{version!r} is not a release version (MAJOR.MINOR.PATCH)")
+    target, release, files = _fetch(teams, release=Release(match[0], match[1]))
+    return _applied(target, release, files)
 
 
 def _copy_tree(source, tree, tag):

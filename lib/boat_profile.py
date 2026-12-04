@@ -50,6 +50,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import playbook
+import playbook_fetch
 import playbook_skills
 import role_models
 import vm_lifetime
@@ -200,6 +201,8 @@ def check_attachment(name, attachment, package=None):
     if attachment is None:
         return None, None, None
     if package is None:
+        if (reason := held(name, attachment)) is not None:
+            raise playbook.PlaybookError(reason)
         package = playbook.load(attachment["path"])
     elif str(package.root) != attachment["path"]:
         raise ValueError(f"the loaded package {package.root} is not the attached {attachment['path']}")
@@ -218,6 +221,141 @@ def check_attachment(name, attachment, package=None):
     except ValueError as error:
         raise playbook.PlaybookError(f"{package.manifest_path}: {error}") from None
     return package, chosen, lead_role
+
+
+def held_path(name, home=None):
+    """The record of the last applied run of a profile whose bundled release could not be restored after the image
+    was replaced (recover_bundled). It is kept until a container start restores that release or setup saves another
+    choice."""
+    return Path(home or Path.home()) / "profiles" / (name + ".bundled-record.json")
+
+
+def held(name, attachment, home=None):
+    """Why `attachment` must not be applied, or None. An earlier T3 Boat attached the bundled release at the image's
+    own folder; when the image is replaced, that folder holds another release, and a container start restores the
+    applied one from the volume (recover_bundled). While it could not, the attachment is held: the release the new
+    image bundles is never applied in its place."""
+    if attachment is None or attachment["path"] != str(playbook.BUNDLED):
+        return None
+    path = held_path(name, home)
+    if not os.path.lexists(path):
+        return None
+    return (f"{playbook.BUNDLED}: the bundled playbook this profile applied before the image was replaced could not be "
+            f"restored, so the release this image bundles is not used in its place; {path} keeps the record of the "
+            "release it applied. Restart the container to try again, or rerun t3-boat setup to choose a playbook")
+
+
+# The version in an applied record's label: `NAME (version X.Y.Z)`, or `NAME (version X.Y.Z, commit ...)` as an earlier
+# T3 Boat labelled the release it had pinned.
+RECORDED_VERSION = re.compile(r"[^()]* \(version ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:, [^()]*)?\)")
+
+
+def _renders(name, attachment, package, recorded):
+    """Whether `package` gives `attachment` what an applied record's `playbook` section holds: the same package name,
+    version, roles, role instructions and model assignments, and a valid choice. A worker guide is compared by the
+    role's instructions that end it, since T3 Boat's own lines before them name the label and may change."""
+    try:
+        check_attachment(name, dict(attachment, path=str(package.root)), package)
+        assignments = role_models.effective(package, attachment["model_set"], attachment.get("role_overrides", {}))
+    except playbook.PlaybookError:
+        return False
+    match = RECORDED_VERSION.fullmatch(recorded.get("label") or "")
+    roles = recorded.get("roles")
+    return (match is not None and match[1] == package.version and recorded.get("name") == package.name
+            and isinstance(roles, dict) and set(roles) == set(package.roles)
+            and all(isinstance(roles[role], str) and roles[role].endswith("\n\n" + package.bundle(role))
+                    for role in package.roles)
+            and recorded.get("assignments") == json.loads(json.dumps(assignments)))
+
+
+def _restore(name, attachment, recorded, version, home):
+    """The release an applied record names, in its own folder on the volume, loaded: (package, None), or (None, the
+    reasons it was not found). It is the saved copy of that version when there is one; otherwise the image's release
+    when it is still that one, copied offline; otherwise the official repository's tag of that version."""
+    teams = home / "teams"
+    saved_copy = teams / f"{playbook_fetch.NAME}-{version}"
+    differ = "does not hold the instructions and model assignments the profile applied"
+    if os.path.lexists(saved_copy):  # Any other source would have to be checked against this folder anyway.
+        try:
+            package = playbook.load(str(saved_copy))
+        except playbook.PlaybookError as error:
+            return None, [str(error)]
+        return (package, None) if _renders(name, attachment, package, recorded) else (None, [f"{saved_copy} {differ}"])
+    reasons = []
+    try:
+        image = playbook.load(str(playbook.BUNDLED))
+    except playbook.PlaybookError:
+        image = None
+    if image is not None and _renders(name, attachment, image, recorded):
+        try:
+            package = playbook_fetch.keep_bundled(teams, playbook.BUNDLED)
+        except playbook_fetch.FetchError as error:
+            reasons.append(f"the image's copy could not be kept: {error}")
+        else:
+            if _renders(name, attachment, package, recorded):
+                return package, None
+            reasons.append(f"{package.root} {differ}")
+    else:
+        reasons.append(f"this image bundles {image.label(where=False) if image else 'no readable playbook'}")
+    try:
+        package = playbook_fetch.load_release(teams, version)
+    except playbook_fetch.FetchError as error:
+        reasons.append(f"release v{version} of {playbook_fetch.URL} could not be downloaded: {error}")
+    else:
+        if _renders(name, attachment, package, recorded):
+            return package, None
+        reasons.append(f"release v{version} of {playbook_fetch.URL} {differ}")
+    return None, reasons
+
+
+def recover_bundled(name, home):
+    """At a container start, before anything overwrites the applied record: keep the bundled release an earlier
+    T3 Boat attached at the image's own folder (playbook.BUNDLED), which a replaced image fills with another release.
+
+    The record of the last applied run that matches the saved choice names that release: its version, worker guides
+    and model assignments. The release is found by that record (_restore), the saved choice is moved to its folder on
+    the volume, and the start applies it from there; later starts read it offline. The record is first saved to
+    held_path, which keeps it while no matching release is found: the attachment is then held (held), so nothing from
+    the new image is applied, and the next start tries again. Call it under state_lock."""
+    state = read_state(name, missing=None)
+    attachment = state.get("playbook") if state else None
+    if attachment is None or attachment["path"] != str(playbook.BUNDLED):
+        return
+    kept = held_path(name, home)
+    if not os.path.lexists(kept):
+        try:
+            evidence = playbook.read_regular(applied_path(name, home)).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            evidence = json.dumps({"profile": state, "lead": None, "playbook": None}, indent=2) + "\n"
+        write(kept, evidence)
+    try:
+        record = saved(kept)
+    except ProfileError as error:
+        record = None
+        reasons = [str(error)]
+    else:
+        reasons = ["no record of the release it applied matches the saved choice"]
+    recorded = record.get("playbook") if isinstance(record, dict) and record.get("profile") == state else None
+    package = None
+    label = recorded.get("label") if isinstance(recorded, dict) else None
+    if isinstance(recorded, dict):
+        match = RECORDED_VERSION.fullmatch(label or "")
+        if match is None:
+            reasons = [f"its record names no release version ({label!r})"]
+        else:
+            package, reasons = _restore(name, attachment, recorded, match[1], home)
+    what = f"the bundled playbook the {name} profile applied" + (f", {label}," if isinstance(label, str) else "")
+    if package is None:
+        print(f"T3 Boat: {what} could not be restored after the image was replaced: {'; '.join(reasons)}. The release "
+              f"this image bundles is not used in its place, and {kept} keeps the record of the release it applied; "
+              "the next container start tries again, or rerun t3-boat setup to choose a playbook.", file=sys.stderr)
+        return
+    write(profile_path(name, home), json.dumps(dict(state, playbook=dict(attachment, path=str(package.root))),
+                                               indent=2) + "\n")
+    write(run_path(home), uuid.uuid4().hex + "\n")  # The saved choice changed, as when setup saves one.
+    kept.unlink()
+    print(f"T3 Boat: {what} is kept at {package.root}, so the release this image bundles does not replace it.",
+          file=sys.stderr)
 
 
 def check_state(name, state):
@@ -677,7 +815,7 @@ def applied(name):
 ANY_RUN = object()  # Use the given model list, whatever was applied since it was read.
 
 
-def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
+def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN, start=False):
     """Write the saved choices (when setup passes `state`) and regenerate every file derived from them.
 
     The applied record is removed before anything changes. The profile file is then written in one atomic step:
@@ -690,6 +828,8 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
     provider it lacks is read from the running T3, and only for a family override of the team lead.
     `run` is what last_run returned before T3 was asked for `available`. If it has changed since, nothing is written
     and StaleCatalog is raised.
+    `start` is a container start: before anything else, it keeps a bundled release that an earlier T3 Boat attached at
+    the image's own folder (recover_bundled). A saved choice (`state`) ends a hold of that release (held).
 
     Returns (before, after, known): `before` and `after` are what a VM check covered just before and just after this
     run, a lead_check, or None for a profile that is not applied. `known` is `before`, or for a profile that was not
@@ -711,6 +851,8 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
     with state_lock(home):
         if run is not ANY_RUN and last_run(name, home) != run:
             raise StaleCatalog
+        if start and state is None and name is not None:
+            recover_bundled(name, home)
         check_before = covered()
         known_before = check_before or (read_ledger(name, home) if name is not None else None)
         if state is not None:
@@ -739,6 +881,10 @@ def prepare(name=None, state=None, loaded=None, available=None, run=ANY_RUN):
                 raise ProfileError(f"{record}: cannot be removed: {error.strerror or error}") from None
         if state is not None:
             write(profile_path(name, home), json.dumps(state, indent=2) + "\n")
+            try:  # The owner chose again; a held bundled release is no longer the choice (held).
+                held_path(name, home).unlink(missing_ok=True)
+            except OSError as error:
+                raise ProfileError(f"{held_path(name, home)}: cannot be removed: {error.strerror or error}") from None
         if state is not None or any(found is not None for found in used):
             # Before the generated files, so an interrupted run also outdates the lists that were asked for before it.
             # A container start that reads no list changes no choice, and repeating it changes no file.
@@ -846,6 +992,6 @@ if __name__ == "__main__":
             if (line := resolve_after_start(arguments[0])) is not None:
                 print(f"T3 Boat: {line}.", file=sys.stderr)
         else:
-            prepare(arguments[0] if arguments else None)
+            prepare(arguments[0] if arguments else None, start=True)
     except (ProfileError, playbook.PlaybookError) as exc:  # Anything else is a defect and keeps its traceback.
         sys.exit(f"T3 Boat profile: {exc}")
